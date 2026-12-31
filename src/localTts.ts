@@ -7,7 +7,7 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
  * every call is a safe "not available".
  */
 
-export type LocalVoiceEngine = 'piper' | 'kokoro' | 'supertonic' | 'pocket';
+export type LocalVoiceEngine = 'piper' | 'kokoro' | 'supertonic' | 'pocket' | 'zipvoice';
 
 export interface LocalVoiceModelInfo {
   engine: LocalVoiceEngine;
@@ -41,7 +41,7 @@ interface LocalTtsPlugin {
 
 const Native = registerPlugin<LocalTtsPlugin>('LocalTts');
 
-/** A Pocket voice clone: reference recording + what was said in it, stored on-device. */
+/** A voice clone (Pocket + ZipVoice share these): reference recording + what was said in it, stored on-device. */
 export interface ClonedVoice {
   id: string;
   name: string;
@@ -88,6 +88,13 @@ export const LOCAL_VOICE_ENGINES: {
     size: '~94 MB',
     blurb:
       'Record or import 5–30 seconds of a voice and Pocket learns to speak in it — your own voice, or someone who said yes. Free, unlimited and offline; the audio never leaves your phone.',
+  },
+  {
+    engine: 'zipvoice',
+    label: 'ZipVoice — clone a voice (uses transcript)',
+    size: '~163 MB',
+    blurb:
+      'Second cloning engine, uses the same saved clones as Pocket. It also reads the transcript of your recording, which can make the clone steadier — the words must match the audio exactly. Slower to start than Pocket.',
   },
 ];
 
@@ -198,7 +205,7 @@ export function stopLocalSpeech() {
   if (hasLocalVoices()) Native.stop().catch(() => {});
 }
 
-/* ---------------- Pocket voice clones ---------------- */
+/* ---------------- Voice clones (Pocket + ZipVoice) ---------------- */
 
 export async function listClonedVoices(): Promise<ClonedVoice[]> {
   if (!hasLocalVoices()) return [];
@@ -270,8 +277,11 @@ export async function startCloneRecording(maxSec = 30): Promise<{
       let off = 0;
       for (const c of chunks) { merged.set(c, off); off += c.length; }
       const durationSec = total / sampleRate;
-      const best = pickBestWindow(merged, sampleRate);
-      return { wavBase64: await encodeWavBase64(best.samples, sampleRate, 24000), durationSec: best.samples.length / sampleRate };
+      // Keep the FULL take: ZipVoice needs the audio to match the
+      // transcript word for word (a trimmed window breaks that and
+      // degrades/truncates its output). Pocket picks its cleanest 12s
+      // window natively at speak time.
+      return { wavBase64: await encodeWavBase64(merged, sampleRate, 24000), durationSec };
     },
     cancel: () => {
       if (done) return;
@@ -287,15 +297,16 @@ export interface ImportedCloneAudio {
   durationSec: number;
   /** Seconds in the file the user picked. */
   originalDurationSec: number;
-  /** True when the file was longer than 12s and the cleanest 12s window was kept. */
+  /** True when the file was longer than 30s and only the first 30s was kept. */
   trimmed: boolean;
 }
 
 /**
- * Import an audio file (mp3/wav/m4a/ogg/…) as a Pocket clone reference:
- * decode with WebAudio, downmix to mono, keep the cleanest 12 seconds
- * (Pocket clones best from 10–12s; longer references dilute the voice),
- * resample to Pocket's 24 kHz and encode the same 16-bit WAV the mic
+ * Import an audio file (mp3/wav/m4a/ogg/…) as a clone reference:
+ * decode with WebAudio, downmix to mono, keep up to 30 seconds WHOLE
+ * (ZipVoice needs the audio to match the transcript word for word;
+ * Pocket picks its cleanest 12s window natively at speak time),
+ * resample to 24 kHz and encode the same 16-bit WAV the mic
  * recording path produces, so saving goes through the identical native path.
  */
 export async function importCloneAudioFile(file: File): Promise<ImportedCloneAudio> {
@@ -315,7 +326,7 @@ export async function importCloneAudioFile(file: File): Promise<ImportedCloneAud
     const originalDurationSec = buffer.duration;
     if (originalDurationSec < 5) {
       throw new Error(
-        `That file is only ${originalDurationSec.toFixed(1)}s — a clone needs at least 5 seconds of clear speech (10–12s works best).`,
+        `That file is only ${originalDurationSec.toFixed(1)}s — a clone needs at least 5 seconds of clear speech (10–20s works best).`,
       );
     }
     // Downmix every channel to mono (average).
@@ -324,46 +335,17 @@ export async function importCloneAudioFile(file: File): Promise<ImportedCloneAud
       const data = buffer.getChannelData(ch);
       for (let i = 0; i < buffer.length; i++) mono[i] += data[i] / buffer.numberOfChannels;
     }
-    const best = pickBestWindow(mono, buffer.sampleRate);
+    const maxFrames = Math.floor(30 * buffer.sampleRate);
+    const kept = mono.length > maxFrames ? mono.subarray(0, maxFrames) : mono;
     return {
-      wavBase64: await encodeWavBase64(best.samples, buffer.sampleRate, 24000),
-      durationSec: best.samples.length / buffer.sampleRate,
+      wavBase64: await encodeWavBase64(kept, buffer.sampleRate, 24000),
+      durationSec: kept.length / buffer.sampleRate,
       originalDurationSec,
-      trimmed: best.trimmed,
+      trimmed: kept.length < mono.length,
     };
   } finally {
     ctx.close().catch(() => {});
   }
-}
-
-/**
- * Pocket clones best from 10–12s of clean, loud speech; a 30s reference
- * dilutes the voice (quiet, robotic output). Keep the loudest,
- * least-silent 12s window.
- */
-function pickBestWindow(
-  samples: Float32Array,
-  sampleRate: number,
-  maxSec = 12,
-): { samples: Float32Array; trimmed: boolean } {
-  const win = Math.floor(maxSec * sampleRate);
-  if (samples.length <= win) return { samples, trimmed: false };
-  const hop = Math.floor(sampleRate / 2);
-  let bestStart = 0;
-  let bestScore = -1;
-  for (let start = 0; start + win <= samples.length; start += hop) {
-    let sumSq = 0;
-    let silent = 0;
-    let n = 0;
-    for (let i = start; i < start + win; i += 4) {
-      sumSq += samples[i] * samples[i];
-      if (Math.abs(samples[i]) < 0.01) silent++;
-      n++;
-    }
-    const score = Math.sqrt(sumSq / n) * (1 - silent / n);
-    if (score > bestScore) { bestScore = score; bestStart = start; }
-  }
-  return { samples: samples.subarray(bestStart, bestStart + win), trimmed: true };
 }
 
 /** Resample float PCM to targetRate and encode a 16-bit mono WAV as base64. */

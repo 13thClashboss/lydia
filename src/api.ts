@@ -1,4 +1,4 @@
-import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, GEMINI_IMAGE_MODELS, LOCAL_TTS_KOKORO_ID, LOCAL_TTS_PIPER_ID, LOCAL_TTS_POCKET_ID, LOCAL_TTS_SUPERTONIC_ID, Lane, Message, Provider, Settings } from './types';
+import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, GEMINI_IMAGE_MODELS, LOCAL_TTS_KOKORO_ID, LOCAL_TTS_PIPER_ID, LOCAL_TTS_POCKET_ID, LOCAL_TTS_SUPERTONIC_ID, LOCAL_TTS_ZIPVOICE_ID, Lane, Message, Provider, Settings } from './types';
 import {
   getCachedPreview,
   hasDeviceRecognition,
@@ -534,13 +534,16 @@ export const localEngineForLane = (providerId: string): LocalVoiceEngine | null 
         ? 'supertonic'
         : providerId === LOCAL_TTS_POCKET_ID
           ? 'pocket'
-          : null;
+          : providerId === LOCAL_TTS_ZIPVOICE_ID
+            ? 'zipvoice'
+            : null;
 
 const LOCAL_ENGINE_LABEL: Record<LocalVoiceEngine, string> = {
   kokoro: 'Kokoro voice (local, free)',
   piper: 'Piper voice (local, free)',
   supertonic: 'Supertonic voice (local, free)',
   pocket: 'Cloned voice (Pocket, local, free)',
+  zipvoice: 'Cloned voice (ZipVoice, local, free)',
 };
 
 /**
@@ -562,7 +565,7 @@ export async function synthesizeSpeech(settings: Settings, text: string): Promis
     const localEngine = localEngineForLane(lane.providerId);
     if (localEngine) {
       if (hasLocalVoices() && localVoiceDownloaded(localEngine) &&
-          (localEngine !== 'pocket' || lane.model || settings.pocketCloneId)) {
+          ((localEngine !== 'pocket' && localEngine !== 'zipvoice') || lane.model || settings.pocketCloneId)) {
         return {
           kind: 'local',
           engine: localEngine,
@@ -572,7 +575,7 @@ export async function synthesizeSpeech(settings: Settings, text: string): Promis
               ? String(settings.kokoroVoice ?? 1)
               : localEngine === 'supertonic'
                 ? String(settings.supertonicVoice ?? 0)
-                : localEngine === 'pocket'
+                : localEngine === 'pocket' || localEngine === 'zipvoice'
                   ? (settings.pocketCloneId ?? '')
                   : ''),
           laneLabel: LOCAL_ENGINE_LABEL[localEngine],

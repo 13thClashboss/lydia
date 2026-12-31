@@ -55,7 +55,7 @@ export interface Settings {
   kokoroVoice: number;
   /** Supertonic local-voice speaker id (0-9: F1-F5, M1-M5). Default 0 = F1. */
   supertonicVoice: number;
-  /** Pocket cloned-voice id ('' = none recorded/picked yet). */
+  /** Picked cloned-voice id, shared by Pocket + ZipVoice ('' = none yet). */
   pocketCloneId: string;
   /** Local neural voice (Kokoro/Piper/Supertonic) speaking speed (1 = normal). */
   localVoiceSpeed: number;
@@ -75,6 +75,8 @@ export const LOCAL_TTS_PIPER_ID = 'local-tts-piper';
 export const LOCAL_TTS_SUPERTONIC_ID = 'local-tts-supertonic';
 /** Lane providerId for the Pocket cloned voice (Android app, downloaded model + recorded/imported clone). */
 export const LOCAL_TTS_POCKET_ID = 'local-tts-pocket';
+/** Lane providerId for the ZipVoice cloned voice (Android app, downloaded model + recorded/imported clone). */
+export const LOCAL_TTS_ZIPVOICE_ID = 'local-tts-zipvoice';
 
 export interface Message {
   id: string;

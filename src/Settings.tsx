@@ -6,6 +6,7 @@ import {
   LOCAL_TTS_PIPER_ID,
   LOCAL_TTS_SUPERTONIC_ID,
   LOCAL_TTS_POCKET_ID,
+  LOCAL_TTS_ZIPVOICE_ID,
   GEMINI_CHAT_MODELS,
   GEMINI_STT_MODELS,
   GEMINI_TTS_MODELS,
@@ -745,7 +746,7 @@ function LaneEditor({
   }, [lane.providerId]);
   const [clones, setClones] = useState<ClonedVoice[]>([]);
   useEffect(() => {
-    if (lane.providerId !== LOCAL_TTS_POCKET_ID) return;
+    if (lane.providerId !== LOCAL_TTS_POCKET_ID && lane.providerId !== LOCAL_TTS_ZIPVOICE_ID) return;
     let cancelled = false;
     listClonedVoices()
       .then((c) => { if (!cancelled) setClones(c); })
@@ -807,7 +808,7 @@ function LaneEditor({
       onLane({ providerId, model: String(settings.supertonicVoice ?? 0) });
       return;
     }
-    if (providerId === LOCAL_TTS_POCKET_ID) {
+    if (providerId === LOCAL_TTS_POCKET_ID || providerId === LOCAL_TTS_ZIPVOICE_ID) {
       onLane({ providerId, model: settings.pocketCloneId ?? '' });
       return;
     }
@@ -845,6 +846,9 @@ function LaneEditor({
           )}
           {role === 'tts' && hasLocalVoices() && (
             <option value={LOCAL_TTS_POCKET_ID}>Cloned voice — Pocket (local, free, unlimited)</option>
+          )}
+          {role === 'tts' && hasLocalVoices() && (
+            <option value={LOCAL_TTS_ZIPVOICE_ID}>Cloned voice — ZipVoice (local, free, unlimited)</option>
           )}
           {role === 'tts' && hasDeviceTts() && (
             <option value={DEVICE_TTS_ID}>Device voice (free, offline)</option>
@@ -923,7 +927,7 @@ function LaneEditor({
             ))}
           </select>
         </div>
-      ) : lane.providerId === LOCAL_TTS_POCKET_ID ? (
+      ) : lane.providerId === LOCAL_TTS_POCKET_ID || lane.providerId === LOCAL_TTS_ZIPVOICE_ID ? (
         <div>
           <label className="block text-xs font-semibold text-slate-400 mb-1">
             Cloned voice — record/import/manage clones under “Local voices” in the dropdown at the top
@@ -943,7 +947,7 @@ function LaneEditor({
             </select>
           ) : (
             <p className={hintCls}>
-              No cloned voices yet — download Pocket and record or import one under “Local voices” first.
+              No cloned voices yet — download Pocket or ZipVoice and record or import one under “Local voices” first.
               Only clone a voice you have permission to use.
             </p>
           )}
@@ -1119,20 +1123,24 @@ function GeminiVoicePicker({
 
 /** Local neural voices (Piper + Kokoro + Supertonic): download once, free + unlimited after. */
 /**
- * Pocket voice-clone manager: record or import 5–30s of a voice, save it
- * named on the phone, pick/test/delete clones. The audio never leaves the
- * device.
+ * Voice-clone manager shared by Pocket + ZipVoice: record or import
+ * 5–30s of a voice, save it named on the phone, pick/test/delete clones.
+ * The same clones work in both engines. The audio never leaves the device.
  */
-function PocketClones({
+function CloneManager({
   settings,
   onChange,
   toast,
+  pocketDownloaded,
+  zipvoiceDownloaded,
   onUseAsVoice,
 }: {
   settings: Settings;
   onChange: (s: Settings) => void;
   toast: (msg: string) => void;
-  onUseAsVoice: (cloneId: string) => void;
+  pocketDownloaded: boolean;
+  zipvoiceDownloaded: boolean;
+  onUseAsVoice: (engine: 'pocket' | 'zipvoice', cloneId: string) => void;
 }) {
   const [clones, setClones] = useState<ClonedVoice[]>([]);
   const [name, setName] = useState('');
@@ -1151,7 +1159,7 @@ function PocketClones({
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [previewing, setPreviewing] = useState(false);
-  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null); // `${engine}:${cloneId}`
   const [error, setError] = useState('');
   const recorderRef = useRef<Awaited<ReturnType<typeof startCloneRecording>> | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1323,30 +1331,33 @@ function PocketClones({
     }
   };
 
-  const testClone = async (clone: ClonedVoice) => {
-    if (testingId === clone.id) {
+  const testClone = async (engine: 'pocket' | 'zipvoice', clone: ClonedVoice) => {
+    const key = `${engine}:${clone.id}`;
+    if (testingId === key) {
       stopLocalSpeech();
       setTestingId(null);
       return;
     }
-    setTestingId(clone.id);
+    setTestingId(key);
     setError('');
     const { ok, error: speakError } = await speakLocalDetailed(
-      'pocket',
+      engine,
       `Hi, I'm Lydia, speaking in the cloned voice called ${clone.name}. How does it sound?`,
       { voice: clone.id, speed: settings.localVoiceSpeed },
     );
     if (!ok) setError(speakError ?? 'That clone could not speak.');
-    setTestingId((cur) => (cur === clone.id ? null : cur));
+    setTestingId((cur) => (cur === key ? null : cur));
   };
 
   return (
     <div className="mt-3 rounded-xl bg-night-850 border border-blue-500/15 p-3">
       <p className="font-semibold text-sm">Your cloned voices</p>
       <p className={hintCls + ' mt-1'}>
-        Record or import 5–30 seconds of a voice and Pocket learns to speak in it. Only clone
-        your own voice, or someone who said yes — never use a clone to pretend to be somebody.
-        The audio stays on this phone.
+        Record or import 5–30 seconds of a voice and Pocket / ZipVoice learn to speak in it —
+        the same clones work in both. Only clone your own voice, or someone who said yes — never
+        use a clone to pretend to be somebody. The audio stays on this phone. Clones saved before
+        ZipVoice existed were trimmed to 12s, so their transcript no longer matches the audio —
+        re-import those for ZipVoice to sound right.
       </p>
 
       {clones.length > 0 && (
@@ -1368,17 +1379,32 @@ function PocketClones({
                   )}
                 </span>
                 <span className="flex gap-2 ml-auto flex-wrap">
-                  <button
-                    className={btnGhost + ' inline-flex items-center gap-2'}
-                    disabled={testingId !== null && testingId !== clone.id}
-                    onClick={() => testClone(clone)}
-                  >
-                    {testingId === clone.id ? (
-                      <><StopIcon size={15} /> Stop</>
-                    ) : (
-                      <><PlayIcon size={16} /> Hear it</>
-                    )}
-                  </button>
+                  {pocketDownloaded && (
+                    <button
+                      className={btnGhost + ' inline-flex items-center gap-2'}
+                      disabled={testingId !== null && testingId !== `pocket:${clone.id}`}
+                      onClick={() => testClone('pocket', clone)}
+                    >
+                      {testingId === `pocket:${clone.id}` ? (
+                        <><StopIcon size={15} /> Stop</>
+                      ) : (
+                        <><PlayIcon size={16} /> Hear Pocket</>
+                      )}
+                    </button>
+                  )}
+                  {zipvoiceDownloaded && (
+                    <button
+                      className={btnGhost + ' inline-flex items-center gap-2'}
+                      disabled={testingId !== null && testingId !== `zipvoice:${clone.id}`}
+                      onClick={() => testClone('zipvoice', clone)}
+                    >
+                      {testingId === `zipvoice:${clone.id}` ? (
+                        <><StopIcon size={15} /> Stop</>
+                      ) : (
+                        <><PlayIcon size={16} /> Hear ZipVoice</>
+                      )}
+                    </button>
+                  )}
                   {!picked && (
                     <button
                       className={btnGhost}
@@ -1387,9 +1413,16 @@ function PocketClones({
                       Pick
                     </button>
                   )}
-                  <button className={btnPrimary} onClick={() => onUseAsVoice(clone.id)}>
-                    Use as my voice
-                  </button>
+                  {pocketDownloaded && (
+                    <button className={btnPrimary} onClick={() => onUseAsVoice('pocket', clone.id)}>
+                      Use Pocket as my voice
+                    </button>
+                  )}
+                  {zipvoiceDownloaded && (
+                    <button className={btnPrimary} onClick={() => onUseAsVoice('zipvoice', clone.id)}>
+                      Use ZipVoice as my voice
+                    </button>
+                  )}
                   <button
                     className={btnGhost}
                     onClick={async () => {
@@ -1490,7 +1523,7 @@ function PocketClones({
                 {take.source === 'imported'
                   ? `${take.fileName ?? 'Audio file'} — ${take.durationSec.toFixed(1)}s` +
                     (take.trimmed
-                      ? ` kept (file was ${take.originalDurationSec?.toFixed(1)}s, cleanest 12s kept — Pocket clones best from a short, clean clip)`
+                      ? ` kept (file was ${take.originalDurationSec?.toFixed(1)}s, first 30s kept — make sure the transcript matches only that part)`
                       : '')
                   : `Got ${take.durationSec.toFixed(0)}s — sounds good?`}
               </span>
@@ -1522,7 +1555,7 @@ function PocketClones({
           )}
         </div>
         <p className={hintCls}>
-          10–12 seconds, one clear voice, quiet room. Transcript must match exactly.
+          10–20 seconds, one clear voice, quiet room. Transcript must match exactly — ZipVoice needs it word for word.
         </p>
         {error && <p className="text-sm text-red-300">{error}</p>}
       </div>
@@ -1590,7 +1623,9 @@ function LocalVoicesSection({
         ? LOCAL_TTS_SUPERTONIC_ID
         : engine === 'pocket'
           ? LOCAL_TTS_POCKET_ID
-          : LOCAL_TTS_PIPER_ID;
+          : engine === 'zipvoice'
+            ? LOCAL_TTS_ZIPVOICE_ID
+            : LOCAL_TTS_PIPER_ID;
   const engineName = (engine: LocalVoiceEngine) =>
     engine === 'kokoro'
       ? 'Kokoro'
@@ -1598,13 +1633,15 @@ function LocalVoicesSection({
         ? 'Supertonic'
         : engine === 'pocket'
           ? 'Pocket'
-          : 'Piper';
+          : engine === 'zipvoice'
+            ? 'ZipVoice'
+            : 'Piper';
   const defaultVoiceModel = (engine: LocalVoiceEngine) =>
     engine === 'kokoro'
       ? String(settings.kokoroVoice ?? 1)
       : engine === 'supertonic'
         ? String(settings.supertonicVoice ?? 0)
-        : engine === 'pocket'
+        : engine === 'pocket' || engine === 'zipvoice'
           ? (settings.pocketCloneId ?? '')
           : '';
   const inChain = (engine: LocalVoiceEngine) =>
@@ -1690,7 +1727,7 @@ function LocalVoicesSection({
         </h3>
         <p className={hintCls + ' mt-1'}>
           In the Android app you can download Piper (~64 MB, fast), Supertonic (~129 MB,
-          clean), Kokoro (~320 MB, best quality) or Pocket (~94 MB, voice cloning) neural voices that run on the phone —
+          clean), Kokoro (~320 MB, best quality), Pocket (~94 MB, voice cloning) or ZipVoice (~163 MB, voice cloning) neural voices that run on the phone —
           free, unlimited, offline, no quota
           ever. They need the installed app, so they don't show up in the browser version.
         </p>
@@ -1769,23 +1806,6 @@ function LocalVoicesSection({
                   </select>
                 </div>
               )}
-              {spec.engine === 'pocket' && downloaded && (
-                <PocketClones
-                  settings={settings}
-                  onChange={onChange}
-                  toast={toast}
-                  onUseAsVoice={(cloneId) => {
-                    const lane = { providerId: LOCAL_TTS_POCKET_ID, model: cloneId };
-                    const rest = settings.roles.tts.filter((l) => l.providerId !== LOCAL_TTS_POCKET_ID);
-                    onChange({
-                      ...settings,
-                      pocketCloneId: cloneId,
-                      roles: { ...settings.roles, tts: [lane, ...rest] },
-                    });
-                    toast('Cloned voice is now the 1st voice try — free, unlimited');
-                  }}
-                />
-              )}
               {isDownloading && (
                 <div className="mt-2">
                   <div className="h-2.5 rounded-full bg-night-800 overflow-hidden">
@@ -1855,6 +1875,28 @@ function LocalVoicesSection({
           );
         })}
       </div>
+      {(infoFor('pocket')?.downloaded || infoFor('zipvoice')?.downloaded) && (
+        <CloneManager
+          settings={settings}
+          onChange={onChange}
+          toast={toast}
+          pocketDownloaded={infoFor('pocket')?.downloaded ?? false}
+          zipvoiceDownloaded={infoFor('zipvoice')?.downloaded ?? false}
+          onUseAsVoice={(engine, cloneId) => {
+            const laneId = engine === 'pocket' ? LOCAL_TTS_POCKET_ID : LOCAL_TTS_ZIPVOICE_ID;
+            const lane = { providerId: laneId, model: cloneId };
+            const rest = settings.roles.tts.filter((l) => l.providerId !== laneId);
+            onChange({
+              ...settings,
+              pocketCloneId: cloneId,
+              roles: { ...settings.roles, tts: [lane, ...rest] },
+            });
+            toast(
+              `Cloned voice (${engine === 'pocket' ? 'Pocket' : 'ZipVoice'}) is now the 1st voice try — free, unlimited`,
+            );
+          }}
+        />
+      )}
       <label className="block mt-3">
         <span className="text-sm font-semibold text-slate-200">
           Local voice speed — {(Number(settings.localVoiceSpeed) || 1).toFixed(2)}×
