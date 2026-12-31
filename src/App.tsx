@@ -19,7 +19,7 @@ import { classifyIntent, prefersCloud } from './router';
 import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
 import { ensureLocalReady, isNativeApp } from './localModel';
-import { speakLocal, stopLocalSpeech } from './localTts';
+import { hasLocalVoices, refreshLocalVoiceState, speakLocal, stopLocalSpeech } from './localTts';
 import {
   loadChats,
   loadMemories,
@@ -30,7 +30,7 @@ import {
   saveSettings,
   wipeAll,
 } from './storage';
-import { Chat, Memory, Message, OrbState, Settings, uid } from './types';
+import { Chat, DEVICE_TTS_ID, LOCAL_TTS_ZIPVOICE_ID, Memory, Message, OrbState, Settings, uid } from './types';
 import { BrainIcon, DownloadIcon, MenuIcon, MicIcon, PhoneIcon, PlusIcon, SendIcon, SettingsIcon, StopIcon, TrashIcon, VolumeIcon, XIcon } from './icons';
 
 const MEMORY_MARKER = /\[\[REMEMBER:\s*([^\]]+)\]\]/g;
@@ -125,6 +125,45 @@ export default function App() {
   }, []);
 
   useEffect(() => saveSettings(settings), [settings]);
+
+  // Pocket was removed as a cloning engine. Rewrite any saved Pocket
+  // voice-out lane once, on launch: ZipVoice if it's downloaded (the same
+  // saved clones work there), otherwise the device voice. Dedupe so the
+  // chain never ends up with the replacement twice.
+  useEffect(() => {
+    if (!settingsRef.current.roles.tts.some((l) => l.providerId === 'local-tts-pocket')) return;
+    let cancelled = false;
+    (async () => {
+      let zipvoiceReady = false;
+      if (hasLocalVoices()) {
+        const models = await refreshLocalVoiceState().catch(() => []);
+        zipvoiceReady = models.some((m) => m.engine === 'zipvoice' && m.downloaded);
+      }
+      if (cancelled) return;
+      setSettings((s) => {
+        if (!s.roles.tts.some((l) => l.providerId === 'local-tts-pocket')) return s;
+        const seen = new Set<string>();
+        const tts = s.roles.tts
+          .map((l) =>
+            l.providerId === 'local-tts-pocket'
+              ? zipvoiceReady
+                ? { providerId: LOCAL_TTS_ZIPVOICE_ID, model: l.model || s.cloneId }
+                : { providerId: DEVICE_TTS_ID, model: '' }
+              : l,
+          )
+          .filter((l) => {
+            if (seen.has(l.providerId)) return false;
+            seen.add(l.providerId);
+            return true;
+          });
+        return { ...s, roles: { ...s.roles, tts } };
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Voice fallback heads-ups ("Gemini free limit hit — switched to device voice").
   useEffect(() => onVoiceNotice((msg) => setNotice(msg)), []);

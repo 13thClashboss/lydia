@@ -15,7 +15,6 @@ import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsPocketModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsZipVoiceModelConfig
@@ -41,7 +40,7 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * Local neural voices (Kokoro-82M + Piper + Supertonic 3 + Pocket/ZipVoice
+ * Local neural voices (Kokoro-82M + Piper + Supertonic 3 + ZipVoice
  * voice cloning) via sherpa-onnx — free, unlimited,
  * offline, no key and no quota. Models are downloaded on demand from the
  * official sherpa-onnx GitHub releases (never bundled in the APK), extracted
@@ -86,20 +85,6 @@ class LocalTtsPlugin : Plugin() {
             archiveBytes = 319_625_534L,
             required = listOf("model.onnx", "voices.bin", "tokens.txt", "espeak-ng-data"),
         ),
-        // Pocket TTS (Kyutai, CC-BY-4.0 weights): zero-shot voice cloning
-        // from a short reference recording. No preset voices — it speaks
-        // in a cloned voice saved on the phone.
-        "pocket" to EngineSpec(
-            id = "pocket",
-            label = "Pocket (clone a voice)",
-            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2",
-            archiveBytes = 98_337_865L,
-            required = listOf(
-                "lm_flow.int8.onnx", "lm_main.int8.onnx", "encoder.onnx",
-                "decoder.int8.onnx", "text_conditioner.onnx",
-                "vocab.json", "token_scores.json",
-            ),
-        ),
         "supertonic" to EngineSpec(
             id = "supertonic",
             label = "Supertonic (clean, fast)",
@@ -111,8 +96,8 @@ class LocalTtsPlugin : Plugin() {
                 "tts.json", "unicode_indexer.bin", "voice.bin",
             ),
         ),
-        // ZipVoice (distilled int8, zh+en): zero-shot cloning that, unlike
-        // Pocket, conditions on the reference transcript too. The archive
+        // ZipVoice (distilled int8, zh+en): zero-shot cloning that
+        // conditions on the reference audio AND its transcript. The archive
         // has no vocoder — vocos_24khz.onnx is a separate sherpa-onnx
         // release file, downloaded alongside (54 MB). Int8 distill chosen
         // over fp32 (478 MB) / full (635 MB): sandbox synthesis was clean.
@@ -245,7 +230,7 @@ class LocalTtsPlugin : Plugin() {
     fun listVoices(call: PluginCall) {
         val engine = call.getString("engine") ?: "kokoro"
         val arr = JSArray()
-        if (engine == "pocket" || engine == "zipvoice") {
+        if (engine == "zipvoice") {
             for (clone in readClones()) {
                 val o = JSObject()
                 o.put("id", clone.optString("id"))
@@ -569,21 +554,6 @@ class LocalTtsPlugin : Plugin() {
                     provider = "cpu",
                 )
             )
-            "pocket" -> OfflineTtsConfig(
-                model = OfflineTtsModelConfig(
-                    pocket = OfflineTtsPocketModelConfig(
-                        lmFlow = "$dir/lm_flow.int8.onnx",
-                        lmMain = "$dir/lm_main.int8.onnx",
-                        encoder = "$dir/encoder.onnx",
-                        decoder = "$dir/decoder.int8.onnx",
-                        textConditioner = "$dir/text_conditioner.onnx",
-                        vocabJson = "$dir/vocab.json",
-                        tokenScoresJson = "$dir/token_scores.json",
-                    ),
-                    numThreads = 4,
-                    provider = "cpu",
-                )
-            )
             "zipvoice" -> OfflineTtsConfig(
                 model = OfflineTtsModelConfig(
                     zipvoice = OfflineTtsZipVoiceModelConfig(
@@ -651,19 +621,20 @@ class LocalTtsPlugin : Plugin() {
     }
 
     /**
-     * Cloning engines generate at roughly real-time speed on a phone, so feeding them
-     * one short sentence at a time starves playback between sentences
-     * (choppy gaps) and restarts prosody every sentence (robotic). Merge
-     * sentences into ~280-char chunks so a typical reply is ONE generate
-     * call with continuous prosody.
+     * ZipVoice generates slower than real-time on a phone and NO sound
+     * plays until a whole chunk finishes generating, so one big merged
+     * chunk means a long silent wait that looks like nothing happened.
+     * Merge only up to ~160 chars: the first chunk finishes (and starts
+     * playing, after the prebuffer) sooner, and the producer generates
+     * the next chunk while it plays.
      */
-    private fun splitForClone(text: String): List<String> {
+    private fun splitForZipVoice(text: String): List<String> {
         val out = mutableListOf<String>()
         var cur = ""
         for (part in splitSentences(text)) {
             cur = when {
                 cur.isEmpty() -> part
-                cur.length + 1 + part.length <= 280 -> "$cur $part"
+                cur.length + 1 + part.length <= 160 -> "$cur $part"
                 else -> { out.add(cur); part }
             }
         }
@@ -702,8 +673,8 @@ class LocalTtsPlugin : Plugin() {
                     // Cloning engines condition on the reference recording
                     // every utterance; load it once per speak, before
                     // generating. ZipVoice also needs the transcript.
-                    val isCloneEngine = engine == "pocket" || engine == "zipvoice"
-                    val cloneRef = if (isCloneEngine) loadCloneReference(engine, voice) else null
+                    val isCloneEngine = engine == "zipvoice"
+                    val cloneRef = if (isCloneEngine) loadCloneReference(voice) else null
                     if (engine == "zipvoice" && cloneRef!!.third.isBlank()) {
                         throw IllegalStateException(
                             "ZipVoice needs the exact transcript of that recording — " +
@@ -745,7 +716,7 @@ class LocalTtsPlugin : Plugin() {
                     }
                     audioTrack = track
                     // Playback starts after prebuffering (see consumer):
-                    // Pocket generates near real-time, so playing the first
+                    // ZipVoice generates near real-time, so playing the first
                     // chunk instantly guarantees starved, choppy gaps while
                     // the next chunk generates.
                     setSpeaking(true, engine)
@@ -766,35 +737,9 @@ class LocalTtsPlugin : Plugin() {
                     val consumerDone = AtomicBoolean(false)
                     producer = Thread {
                         try {
-                            for (sentence in if (isCloneEngine) splitForClone(text) else splitSentences(text)) {
+                            for (sentence in if (isCloneEngine) splitForZipVoice(text) else splitSentences(text)) {
                                 if (speakGeneration.get() != generation) break
-                                val audio = if (engine == "pocket" && cloneRef != null) {
-                                    synth.generateWithConfig(
-                                        sentence,
-                                        GenerationConfig(
-                                            speed = speed,
-                                            referenceAudio = cloneRef.first,
-                                            referenceSampleRate = cloneRef.second,
-                                            // Pocket ignores referenceText
-                                            // (verified: identical output with
-                                            // and without it) — don't pass a
-                                            // transcript that no longer matches
-                                            // the trimmed reference window.
-                                            numSteps = 5,
-                                            extra = mapOf(
-                                                // Fixed seed per clone: without
-                                                // it Pocket re-rolls the voice
-                                                // every call and it drifts.
-                                                "seed" to (voice.hashCode() and 0x7fffffff).toString(),
-                                                // Model's own default. Sherpa's
-                                                // 0.7 default adds artifacts /
-                                                // robotic roughness.
-                                                "temperature" to "0.3",
-                                                "max_reference_audio_len" to "12",
-                                            ),
-                                        ),
-                                    )
-                                } else if (engine == "zipvoice" && cloneRef != null) {
+                                val audio = if (engine == "zipvoice" && cloneRef != null) {
                                     // ZipVoice conditions on BOTH the
                                     // reference audio and its exact
                                     // transcript (sandbox: a mismatched
@@ -826,6 +771,12 @@ class LocalTtsPlugin : Plugin() {
                                     )
                                 } else {
                                     synth.generate(sentence, sid, speed)
+                                }
+                                if (audio.samples.isEmpty()) {
+                                    throw IllegalStateException(
+                                        "ZipVoice generated no audio — the recording and its " +
+                                            "transcript may not match. Re-import with the exact words."
+                                    )
                                 }
                                 val pcm = ShortArray(audio.samples.size)
                                 for (i in audio.samples.indices) {
@@ -874,12 +825,11 @@ class LocalTtsPlugin : Plugin() {
                     // from inside the write loop once 3s was written —
                     // but AudioTrack.write() in MODE_STREAM is BLOCKING:
                     // it does not return until every sample is copied in,
-                    // and a merged Pocket chunk (up to ~280 chars, well
+                    // and a merged clone chunk (well
                     // over the 6s track buffer) fills the buffer and
                     // blocks forever waiting for playback that was never
-                    // started. That deadlock is why Pocket stopped working
-                    // entirely after the prebuffer change: no sound, speak
-                    // promise never resolved.
+                    // started. That deadlock meant no sound and a speak
+                    // promise that never resolved.
                     var framesWritten = 0L
                     var writeError: String? = null
                     var playing = false
@@ -985,10 +935,10 @@ class LocalTtsPlugin : Plugin() {
     }
 
 
-    /* ---------------- Voice clones (Pocket + ZipVoice) ----------------
+    /* ---------------- Voice clones (ZipVoice) ----------------
      * A clone is a reference WAV + transcript stored app-private under
-     * local-tts/clones/. The recording never leaves the phone; Pocket
-     * condition on it at generate time. Index is clones.json. */
+     * local-tts/clones/. The recording never leaves the phone; ZipVoice
+     * conditions on it at generate time. Index is clones.json. */
 
     private fun clonesDir() = File(context.filesDir, "local-tts/clones")
     private fun clonesIndex() = File(clonesDir(), "clones.json")
@@ -1047,7 +997,7 @@ class LocalTtsPlugin : Plugin() {
             try {
                 val bytes = Base64.decode(wavBase64, Base64.DEFAULT)
                 // Validate before saving: a corrupt/short reference makes
-                // Pocket produce garbage or fail natively.
+                // ZipVoice produce garbage or fail natively.
                 val (samples, sampleRate) = parseWav(bytes)
                 val durationSec = samples.size.toDouble() / sampleRate
                 if (durationSec < 4.0) {
@@ -1089,7 +1039,7 @@ class LocalTtsPlugin : Plugin() {
 
     /**
      * Parse a PCM16 WAV (mono or stereo) into mono float samples in [-1, 1]
-     * plus its sample rate — the shape Pocket's referenceAudio wants.
+     * plus its sample rate — the shape ZipVoice's referenceAudio wants.
      * Throws with a plain message on anything else.
      */
     private fun parseWav(bytes: ByteArray): Pair<FloatArray, Int> {
@@ -1141,57 +1091,13 @@ class LocalTtsPlugin : Plugin() {
         return samples to sampleRate
     }
 
-    /** Load a saved clone's reference audio + transcript for Pocket. */
     /**
-     * Pocket clones best from 10–12s of clean, loud speech. A 30s quiet
-     * reference dilutes the voice and produces quiet, robotic output
-     * (sandbox-verified: normalizing alone raised output RMS ~70% with no
-     * clipping). Pick the loudest, least-silent 12s window, trim edge
-     * silence, peak-normalize. Runs on every speak, so clones saved before
-     * this fix improve without re-importing.
+     * Load a saved clone's reference audio + transcript for ZipVoice.
+     * The audio must match the transcript word for word, so NO window
+     * trim — only peak normalization, which doesn't change what was said
+     * (a quiet reference otherwise produces quiet, rough output).
      */
-    private fun prepareReference(samples: FloatArray, sampleRate: Int): FloatArray {
-        if (samples.isEmpty() || sampleRate <= 0) return samples
-        var seg = samples
-        val win = sampleRate * 12
-        if (seg.size > win) {
-            val hop = sampleRate / 2
-            var bestStart = 0
-            var bestScore = -1.0
-            var start = 0
-            while (start + win <= seg.size) {
-                var sumSq = 0.0
-                var silent = 0
-                var i = start
-                while (i < start + win) { // stride 4: plenty for scoring
-                    val v = seg[i].toDouble()
-                    sumSq += v * v
-                    if (kotlin.math.abs(v) < 0.01) silent++
-                    i += 4
-                }
-                val n = win / 4
-                val rms = kotlin.math.sqrt(sumSq / n)
-                val score = rms * (1.0 - silent.toDouble() / n)
-                if (score > bestScore) { bestScore = score; bestStart = start }
-                start += hop
-            }
-            seg = seg.copyOfRange(bestStart, bestStart + win)
-        }
-        var lo = 0
-        var hi = seg.size
-        while (lo < hi && kotlin.math.abs(seg[lo]) < 0.01f) lo++
-        while (hi > lo && kotlin.math.abs(seg[hi - 1]) < 0.01f) hi--
-        if (hi - lo >= sampleRate * 3) seg = seg.copyOfRange(lo, hi)
-        var peak = 0f
-        for (v in seg) peak = maxOf(peak, kotlin.math.abs(v))
-        if (peak in 0.001f..0.89f) {
-            val gain = minOf(0.89f / peak, 4f)
-            seg = FloatArray(seg.size) { (seg[it] * gain).coerceIn(-1f, 1f) }
-        }
-        return seg
-    }
-
-    private fun loadCloneReference(engine: String, cloneId: String): Triple<FloatArray, Int, String> {
+    private fun loadCloneReference(cloneId: String): Triple<FloatArray, Int, String> {
         val entry = readClones().firstOrNull { it.optString("id") == cloneId }
             ?: throw IllegalStateException(
                 "No cloned voice picked yet — record one in Settings → Models & Voice → Local voices."
@@ -1201,21 +1107,89 @@ class LocalTtsPlugin : Plugin() {
             throw IllegalStateException("That cloned voice's recording is missing — record it again.")
         }
         val (samples, sampleRate) = parseWav(wav.readBytes())
-        // Pocket: cleanest-12s window + normalize (it ignores the
-        // transcript). ZipVoice: the reference audio must match the
-        // transcript word for word, so NO window trim — only peak
-        // normalization, which doesn't change what was said.
-        val prepared = if (engine == "zipvoice") {
-            var peak = 0f
-            for (v in samples) peak = maxOf(peak, kotlin.math.abs(v))
-            if (peak in 0.001f..0.89f) {
-                val gain = minOf(0.89f / peak, 4f)
-                FloatArray(samples.size) { (samples[it] * gain).coerceIn(-1f, 1f) }
-            } else samples
-        } else {
-            prepareReference(samples, sampleRate)
+        var peak = 0f
+        for (v in samples) peak = maxOf(peak, kotlin.math.abs(v))
+        val normalized = if (peak in 0.001f..0.89f) {
+            val gain = minOf(0.89f / peak, 4f)
+            FloatArray(samples.size) { (samples[it] * gain).coerceIn(-1f, 1f) }
+        } else samples
+        val (prepared, transcript) = trimReferenceForZipVoice(
+            normalized, sampleRate, entry.optString("transcript")
+        )
+        return Triple(prepared, sampleRate, transcript)
+    }
+
+    /**
+     * ZipVoice re-processes the whole reference for EVERY chunk, and no
+     * audio exists until a chunk finishes generating — sandbox-measured
+     * (sherpa-onnx 1.13.8, Lydia reference): a 28.5s reference took
+     * 27-44s of silence before the first sound, a 10s reference 10s, same
+     * output quality. That dead silence is why the clone test "didn't
+     * work". So cap long references at ~10s, cut in a silence gap (a
+     * sentence boundary), and trim the transcript to the matching whole
+     * sentences. Short references pass through untouched. Runs at speak
+     * time, so existing clones get faster without re-importing.
+     */
+    private fun trimReferenceForZipVoice(
+        samples: FloatArray,
+        sampleRate: Int,
+        transcript: String,
+    ): Pair<FloatArray, String> {
+        val durationSec = samples.size.toDouble() / sampleRate
+        if (durationSec <= 12.0 || transcript.isBlank()) return samples to transcript
+
+        // Find the longest silence gap (>=250ms) whose centre lands in
+        // 6-14s: that is a sentence boundary near the 10s target.
+        val frame = maxOf(1, sampleRate / 50) // 20ms frames
+        var bestCut = -1
+        var bestGap = 0
+        var gapStart = -1
+        var i = 0
+        while (i + frame <= samples.size) {
+            var sumSq = 0.0
+            for (j in i until i + frame) {
+                val v = samples[j].toDouble()
+                sumSq += v * v
+            }
+            val rms = kotlin.math.sqrt(sumSq / frame)
+            if (rms < 0.01) {
+                if (gapStart < 0) gapStart = i
+            } else {
+                if (gapStart >= 0) {
+                    val gapLen = i - gapStart
+                    val centreSec = (gapStart + gapLen / 2).toDouble() / sampleRate
+                    if (gapLen >= sampleRate / 4 && centreSec in 6.0..14.0 && gapLen > bestGap) {
+                        bestGap = gapLen
+                        bestCut = gapStart + gapLen / 2
+                    }
+                    gapStart = -1
+                }
+            }
+            i += frame
         }
-        return Triple(prepared, sampleRate, entry.optString("transcript"))
+        val cut = if (bestCut > 0) bestCut else minOf(samples.size, sampleRate * 10)
+        val cutFraction = cut.toDouble() / samples.size
+
+        // Keep the whole sentences whose share of the transcript best
+        // matches the share of audio kept (speaking rate is roughly
+        // uniform; the silence cut keeps both sides sentence-aligned).
+        val sentences = transcript.split(Regex("(?<=[.!?…])\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (sentences.size < 2) return samples.copyOfRange(0, cut) to transcript
+        val totalChars = sentences.sumOf { it.length }.toDouble()
+        var bestCount = 1
+        var bestDiff = Double.MAX_VALUE
+        var cumChars = 0
+        for (k in 1 until sentences.size) {
+            cumChars += sentences[k - 1].length
+            val diff = kotlin.math.abs(cumChars / totalChars - cutFraction)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestCount = k
+            }
+        }
+        return samples.copyOfRange(0, cut) to sentences.take(bestCount).joinToString(" ")
     }
 
     private fun stopSpeakingInternal() {

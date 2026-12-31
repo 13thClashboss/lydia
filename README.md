@@ -47,7 +47,7 @@ into chat and works out of the box — Kilo Gateway (free, no key) for chat,
 the device Google voice for speaking, device listening for voice-in, and
 the free local call mode. Everything else is an optional upgrade in
 Settings: free provider presets (OpenRouter, Requesty, NVIDIA NIM, Groq,
-Cloudflare), an on-device model, Piper/Kokoro/Supertonic/Pocket/ZipVoice local voices (auto-added to
+Cloudflare), an on-device model, Piper/Kokoro/Supertonic/ZipVoice local voices (auto-added to
 the voice-out chain when downloaded), or a Gemini key (only needed for
 image generation and Gemini Live calls).
 
@@ -68,11 +68,10 @@ Live optional, free tier ~20 sessions/day — see below).
 downloads Piper (~64 MB, fast — start here), Supertonic 3 (~129 MB, clean
 44.1 kHz, 10 voices) or Kokoro-82M full-quality fp32 (~320 MB, best
 quality, 11 voices; the old int8 pack sounded scratchy on Android and is
-migrated by re-download), Pocket TTS (~94 MB, voice cloning) or ZipVoice
-(~163 MB incl. vocoder, voice cloning that also uses the transcript) —
+migrated by re-download) or ZipVoice
+(~163 MB incl. vocoder, voice cloning that also uses the transcript —
 record or import 5–30s of a voice you have permission to use, with the
-exact transcript typed in; the same saved clones work in both cloning
-engines and the audio stays on the phone) neural TTS
+exact transcript typed in; the audio stays on the phone) neural TTS
 models via sherpa-onnx. They run on
 the phone: free, unlimited, offline, no quota. Any can sit anywhere in the
 voice-out fallback chain. **Local call mode** (same settings tab) is a
@@ -85,7 +84,7 @@ first) → local/device voice, tap the orb to interrupt.
   first when downloaded + enabled; coding/hard questions route to cloud
   lanes (smart routing)
 - Voice out: device Google voice (free, offline); a downloaded
-  Piper/Kokoro/Supertonic/Pocket/ZipVoice local voice auto-joins as 1st try
+  Piper/Kokoro/Supertonic/ZipVoice local voice auto-joins as 1st try
 - Voice in: device listening (free, no key)
 - Calls: local call (free, unlimited) by default; Gemini Live optional
 - Gemini is never a default — it is an optional provider the user can
@@ -109,7 +108,7 @@ first) → local/device voice, tap the orb to interrupt.
 - `src/localModel.ts` — bridge to the native on-device model plugin (Android)
 - `src/LiveCall.tsx` — Gemini Live voice-call mode
 - `src/LocalCall.tsx` — free turn-based local call mode
-- `src/localTts.ts` — bridge to the native Kokoro/Piper/Supertonic/Pocket/ZipVoice voice plugin (Android)
+- `src/localTts.ts` — bridge to the native Kokoro/Piper/Supertonic/ZipVoice voice plugin (Android)
 - `android/` — Capacitor Android app; `LocalModelPlugin.kt` is the LiteRT-LM
   native plugin (download/load/stream chat)
 - `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` — PWA pieces

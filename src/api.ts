@@ -1,4 +1,4 @@
-import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, GEMINI_IMAGE_MODELS, LOCAL_TTS_KOKORO_ID, LOCAL_TTS_PIPER_ID, LOCAL_TTS_POCKET_ID, LOCAL_TTS_SUPERTONIC_ID, LOCAL_TTS_ZIPVOICE_ID, Lane, Message, Provider, Settings } from './types';
+import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, GEMINI_IMAGE_MODELS, LOCAL_TTS_KOKORO_ID, LOCAL_TTS_PIPER_ID, LOCAL_TTS_SUPERTONIC_ID, LOCAL_TTS_ZIPVOICE_ID, Lane, Message, Provider, Settings } from './types';
 import {
   getCachedPreview,
   hasDeviceRecognition,
@@ -532,17 +532,14 @@ export const localEngineForLane = (providerId: string): LocalVoiceEngine | null 
       ? 'piper'
       : providerId === LOCAL_TTS_SUPERTONIC_ID
         ? 'supertonic'
-        : providerId === LOCAL_TTS_POCKET_ID
-          ? 'pocket'
-          : providerId === LOCAL_TTS_ZIPVOICE_ID
-            ? 'zipvoice'
-            : null;
+        : providerId === LOCAL_TTS_ZIPVOICE_ID || providerId === 'local-tts-pocket'
+          ? 'zipvoice' // legacy Pocket lane migrates to ZipVoice (App rewrites it on launch)
+          : null;
 
 const LOCAL_ENGINE_LABEL: Record<LocalVoiceEngine, string> = {
   kokoro: 'Kokoro voice (local, free)',
   piper: 'Piper voice (local, free)',
   supertonic: 'Supertonic voice (local, free)',
-  pocket: 'Cloned voice (Pocket, local, free)',
   zipvoice: 'Cloned voice (ZipVoice, local, free)',
 };
 
@@ -565,7 +562,7 @@ export async function synthesizeSpeech(settings: Settings, text: string): Promis
     const localEngine = localEngineForLane(lane.providerId);
     if (localEngine) {
       if (hasLocalVoices() && localVoiceDownloaded(localEngine) &&
-          ((localEngine !== 'pocket' && localEngine !== 'zipvoice') || lane.model || settings.pocketCloneId)) {
+          (localEngine !== 'zipvoice' || lane.model || settings.cloneId)) {
         return {
           kind: 'local',
           engine: localEngine,
@@ -575,8 +572,8 @@ export async function synthesizeSpeech(settings: Settings, text: string): Promis
               ? String(settings.kokoroVoice ?? 1)
               : localEngine === 'supertonic'
                 ? String(settings.supertonicVoice ?? 0)
-                : localEngine === 'pocket' || localEngine === 'zipvoice'
-                  ? (settings.pocketCloneId ?? '')
+                : localEngine === 'zipvoice'
+                  ? (settings.cloneId ?? '')
                   : ''),
           laneLabel: LOCAL_ENGINE_LABEL[localEngine],
         };

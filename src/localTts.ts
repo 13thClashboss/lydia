@@ -7,7 +7,7 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
  * every call is a safe "not available".
  */
 
-export type LocalVoiceEngine = 'piper' | 'kokoro' | 'supertonic' | 'pocket' | 'zipvoice';
+export type LocalVoiceEngine = 'piper' | 'kokoro' | 'supertonic' | 'zipvoice';
 
 export interface LocalVoiceModelInfo {
   engine: LocalVoiceEngine;
@@ -41,7 +41,7 @@ interface LocalTtsPlugin {
 
 const Native = registerPlugin<LocalTtsPlugin>('LocalTts');
 
-/** A voice clone (Pocket + ZipVoice share these): reference recording + what was said in it, stored on-device. */
+/** A ZipVoice voice clone: reference recording + what was said in it, stored on-device. */
 export interface ClonedVoice {
   id: string;
   name: string;
@@ -83,18 +83,11 @@ export const LOCAL_VOICE_ENGINES: {
       'Very clean 44.1 kHz voice (Supertonic 3), 10 voices, and faster than Kokoro on most phones. Great middle ground between Piper and Kokoro.',
   },
   {
-    engine: 'pocket',
-    label: 'Pocket — clone a voice',
-    size: '~94 MB',
-    blurb:
-      'Record or import 5–30 seconds of a voice and Pocket learns to speak in it — your own voice, or someone who said yes. Free, unlimited and offline; the audio never leaves your phone.',
-  },
-  {
     engine: 'zipvoice',
     label: 'ZipVoice — clone a voice (uses transcript)',
     size: '~163 MB',
     blurb:
-      'Second cloning engine, uses the same saved clones as Pocket. It also reads the transcript of your recording, which can make the clone steadier — the words must match the audio exactly. Slower to start than Pocket.',
+      'Record or import 5–30 seconds of a voice and ZipVoice learns to speak in it — your own voice, or someone who said yes. It reads the transcript of your recording too, so the words must match the audio exactly. Free, unlimited and offline; the audio never leaves your phone.',
   },
 ];
 
@@ -205,7 +198,7 @@ export function stopLocalSpeech() {
   if (hasLocalVoices()) Native.stop().catch(() => {});
 }
 
-/* ---------------- Voice clones (Pocket + ZipVoice) ---------------- */
+/* ---------------- Voice clones (ZipVoice) ---------------- */
 
 export async function listClonedVoices(): Promise<ClonedVoice[]> {
   if (!hasLocalVoices()) return [];
@@ -233,7 +226,7 @@ export const CLONE_PROMPT_TEXT =
   'with good music. The quick brown fox jumps over the lazy dog near the river bank.';
 
 /**
- * Record the mic to a 24 kHz mono 16-bit WAV (Pocket's native rate).
+ * Record the mic to a 24 kHz mono 16-bit WAV (ZipVoice's native rate).
  * Returns a handle: stop() resolves the WAV as base64 + duration, cancel()
  * throws the take away. Auto-stops at maxSec so a forgotten recording
  * can't run forever.
@@ -279,8 +272,7 @@ export async function startCloneRecording(maxSec = 30): Promise<{
       const durationSec = total / sampleRate;
       // Keep the FULL take: ZipVoice needs the audio to match the
       // transcript word for word (a trimmed window breaks that and
-      // degrades/truncates its output). Pocket picks its cleanest 12s
-      // window natively at speak time.
+      // degrades/truncates its output).
       return { wavBase64: await encodeWavBase64(merged, sampleRate, 24000), durationSec };
     },
     cancel: () => {
@@ -304,8 +296,7 @@ export interface ImportedCloneAudio {
 /**
  * Import an audio file (mp3/wav/m4a/ogg/…) as a clone reference:
  * decode with WebAudio, downmix to mono, keep up to 30 seconds WHOLE
- * (ZipVoice needs the audio to match the transcript word for word;
- * Pocket picks its cleanest 12s window natively at speak time),
+ * (ZipVoice needs the audio to match the transcript word for word),
  * resample to 24 kHz and encode the same 16-bit WAV the mic
  * recording path produces, so saving goes through the identical native path.
  */

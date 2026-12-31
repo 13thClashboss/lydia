@@ -125,7 +125,8 @@ export function normalizeSettings(raw: unknown): Settings {
     smartRouting: asBool(s.smartRouting, true),
     kokoroVoice: asNumber(s.kokoroVoice, d.kokoroVoice),
     supertonicVoice: asNumber(s.supertonicVoice, d.supertonicVoice),
-    pocketCloneId: asString(s.pocketCloneId),
+    // Renamed from pocketCloneId when Pocket was removed; old saves keep their clone.
+    cloneId: asString(s.cloneId) || asString((s as { pocketCloneId?: unknown }).pocketCloneId),
     localVoiceSpeed: asNumber(s.localVoiceSpeed, d.localVoiceSpeed),
     callMode:
       s.callMode === 'auto' || s.callMode === 'local' || s.callMode === 'gemini'
