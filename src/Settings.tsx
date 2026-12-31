@@ -67,6 +67,7 @@ import {
   deleteClonedVoice,
   downloadLocalVoice,
   hasLocalVoices,
+  importCloneAudioFile,
   listClonedVoices,
   saveClonedVoice,
   startCloneRecording,
@@ -925,7 +926,7 @@ function LaneEditor({
       ) : lane.providerId === LOCAL_TTS_POCKET_ID ? (
         <div>
           <label className="block text-xs font-semibold text-slate-400 mb-1">
-            Cloned voice — record/manage clones under “Local voices” in the dropdown at the top
+            Cloned voice — record/import/manage clones under “Local voices” in the dropdown at the top
           </label>
           {clones.length > 0 ? (
             <select
@@ -942,7 +943,7 @@ function LaneEditor({
             </select>
           ) : (
             <p className={hintCls}>
-              No cloned voices yet — download Pocket and record one under “Local voices” first.
+              No cloned voices yet — download Pocket and record or import one under “Local voices” first.
               Only clone a voice you have permission to use.
             </p>
           )}
@@ -1118,8 +1119,9 @@ function GeminiVoicePicker({
 
 /** Local neural voices (Piper + Kokoro + Supertonic): download once, free + unlimited after. */
 /**
- * Pocket voice-clone manager: record 5–30s of a voice, save it named on the
- * phone, pick/test/delete clones. The recording never leaves the device.
+ * Pocket voice-clone manager: record or import 5–30s of a voice, save it
+ * named on the phone, pick/test/delete clones. The audio never leaves the
+ * device.
  */
 function PocketClones({
   settings,
@@ -1135,14 +1137,26 @@ function PocketClones({
   const [clones, setClones] = useState<ClonedVoice[]>([]);
   const [name, setName] = useState('');
   const [transcript, setTranscript] = useState(CLONE_PROMPT_TEXT);
+  const [inputMode, setInputMode] = useState<'record' | 'import'>('record');
   const [recording, setRecording] = useState(false);
   const [elapsed, setElapsed] = useState(0);
-  const [take, setTake] = useState<{ wavBase64: string; durationSec: number } | null>(null);
+  const [take, setTake] = useState<{
+    wavBase64: string;
+    durationSec: number;
+    source: 'recorded' | 'imported';
+    fileName?: string;
+    originalDurationSec?: number;
+    trimmed?: boolean;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const recorderRef = useRef<Awaited<ReturnType<typeof startCloneRecording>> | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewRef = useRef<HTMLAudioElement | null>(null);
 
   const refreshClones = () => {
     listClonedVoices().then(setClones).catch(() => {});
@@ -1150,12 +1164,47 @@ function PocketClones({
   useEffect(refreshClones, []);
   useEffect(
     () => () => {
-      // Leaving mid-recording must release the mic.
+      // Leaving mid-recording must release the mic; leaving mid-preview
+      // must stop the audio.
       recorderRef.current?.cancel();
       if (timerRef.current) clearInterval(timerRef.current);
+      previewRef.current?.pause();
+      previewRef.current = null;
     },
     [],
   );
+
+  const stopPreview = () => {
+    previewRef.current?.pause();
+    previewRef.current = null;
+    setPreviewing(false);
+  };
+
+  const togglePreview = () => {
+    if (!take) return;
+    if (previewing) {
+      stopPreview();
+      return;
+    }
+    stopLocalSpeech();
+    const audio = new Audio(`data:audio/wav;base64,${take.wavBase64}`);
+    previewRef.current = audio;
+    audio.onended = () => {
+      if (previewRef.current === audio) previewRef.current = null;
+      setPreviewing(false);
+    };
+    audio.onerror = () => {
+      if (previewRef.current === audio) previewRef.current = null;
+      setPreviewing(false);
+      setError('That preview could not play — the audio may be damaged. Try again.');
+    };
+    setPreviewing(true);
+    audio.play().catch(() => {
+      if (previewRef.current === audio) previewRef.current = null;
+      setPreviewing(false);
+      setError('That preview could not play — tap Preview again.');
+    });
+  };
 
   const stopTimer = () => {
     if (timerRef.current) clearInterval(timerRef.current);
@@ -1164,7 +1213,12 @@ function PocketClones({
 
   const startRecording = async () => {
     setError('');
+    stopPreview();
     setTake(null);
+    setInputMode('record');
+    // Coming back from an import (empty transcript): restore the read-aloud
+    // prompt so the recording and its transcript match again.
+    if (!transcript.trim()) setTranscript(CLONE_PROMPT_TEXT);
     try {
       recorderRef.current = await startCloneRecording(30);
     } catch {
@@ -1195,9 +1249,44 @@ function PocketClones({
         );
         return;
       }
-      setTake(result);
+      setTake({ ...result, source: 'recorded' });
     } catch (e: any) {
       setError(e?.message ?? 'Recording failed — try again.');
+    }
+  };
+
+  const pickImportFile = () => {
+    setError('');
+    setInputMode('import');
+    // The read-aloud prompt is not what an imported file says — clear it so
+    // the exact words get typed in. A transcript the user already typed
+    // (anything that isn't the prompt) is kept.
+    if (transcript === CLONE_PROMPT_TEXT) setTranscript('');
+    fileInputRef.current?.click();
+  };
+
+  const onImportFile = async (file: File | undefined) => {
+    if (!file) return;
+    setError('');
+    stopPreview();
+    setTake(null);
+    setImporting(true);
+    try {
+      const imported = await importCloneAudioFile(file);
+      setTake({ ...imported, source: 'imported', fileName: file.name });
+      if (!name.trim()) {
+        // Suggest a name from the file ("lydia-voice.mp3" -> "lydia voice").
+        const suggested = file.name
+          .replace(/\.[^.]+$/, '')
+          .replace(/[-_]+/g, ' ')
+          .trim()
+          .slice(0, 60);
+        if (suggested) setName(suggested);
+      }
+    } catch (e: any) {
+      setError(e?.message ?? 'That file could not be imported — try another audio file.');
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -1207,12 +1296,23 @@ function PocketClones({
       setError('Give the cloned voice a name first (e.g. “My voice”).');
       return;
     }
+    if (!transcript.trim()) {
+      setError(
+        take.source === 'imported'
+          ? 'Type exactly what was said in the recording first — the clone learns from matching the words to the voice.'
+          : 'The transcript is empty — type exactly what you said in the recording first.',
+      );
+      return;
+    }
     setBusy(true);
     setError('');
+    stopPreview();
     try {
       const clone = await saveClonedVoice(name.trim(), transcript.trim(), take.wavBase64);
       setTake(null);
       setName('');
+      setInputMode('record');
+      setTranscript(CLONE_PROMPT_TEXT);
       refreshClones();
       onChange({ ...settings, pocketCloneId: clone.id });
       toast(`Cloned voice “${clone.name}” saved on this phone`);
@@ -1244,9 +1344,9 @@ function PocketClones({
     <div className="mt-3 rounded-xl bg-night-850 border border-blue-500/15 p-3">
       <p className="font-semibold text-sm">Your cloned voices</p>
       <p className={hintCls + ' mt-1'}>
-        Record 5–30 seconds of a voice and Pocket learns to speak in it. Only clone your own
-        voice, or someone who said yes — never use a clone to pretend to be somebody. Recordings
-        stay on this phone.
+        Record or import 5–30 seconds of a voice and Pocket learns to speak in it. Only clone
+        your own voice, or someone who said yes — never use a clone to pretend to be somebody.
+        The audio stays on this phone.
       </p>
 
       {clones.length > 0 && (
@@ -1309,7 +1409,7 @@ function PocketClones({
       )}
 
       <div className="mt-3 space-y-2">
-        <p className="text-sm font-semibold text-slate-200">Record a new clone</p>
+        <p className="text-sm font-semibold text-slate-200">Add a new clone</p>
         <label className="block">
           <span className="text-xs font-semibold text-slate-400">Name</span>
           <input
@@ -1323,21 +1423,59 @@ function PocketClones({
         </label>
         <label className="block">
           <span className="text-xs font-semibold text-slate-400">
-            Read this out loud while recording (edit it if you say something else)
+            {inputMode === 'import'
+              ? 'Type exactly what was said in the recording (word for word)'
+              : 'Read this out loud while recording (edit it if you say something else)'}
           </span>
           <textarea
             className={inputCls + ' mt-1'}
             value={transcript}
             onChange={(e) => setTranscript(e.target.value)}
             rows={3}
-            aria-label="What you will read aloud"
+            placeholder="Type exactly what was said in the recording"
+            aria-label={
+              inputMode === 'import'
+                ? 'Exactly what was said in the recording'
+                : 'What you will read aloud'
+            }
           />
         </label>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="audio/*"
+          className="hidden"
+          aria-label="Import an audio file for the clone"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            // Reset so picking the same file again still fires onChange.
+            e.target.value = '';
+            void onImportFile(file);
+          }}
+        />
         <div className="flex flex-wrap items-center gap-2">
           {!recording ? (
-            <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={startRecording}>
-              <MicIcon size={16} /> {take ? 'Record again' : 'Record voice'}
-            </button>
+            <>
+              <button
+                className={btnPrimary + ' inline-flex items-center gap-2'}
+                disabled={busy || importing}
+                onClick={startRecording}
+              >
+                <MicIcon size={16} /> {take?.source === 'recorded' ? 'Record again' : 'Record voice'}
+              </button>
+              <button
+                className={btnGhost + ' inline-flex items-center gap-2'}
+                disabled={busy || importing}
+                onClick={pickImportFile}
+              >
+                <DownloadIcon size={16} />{' '}
+                {importing
+                  ? 'Importing…'
+                  : take?.source === 'imported'
+                    ? 'Import a different file'
+                    : 'Import audio file'}
+              </button>
+            </>
           ) : (
             <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={stopRecording}>
               <StopIcon size={15} /> Stop — {elapsed.toFixed(0)}s / 30s
@@ -1349,19 +1487,45 @@ function PocketClones({
           {take && !recording && (
             <>
               <span className="text-sm text-emerald-300 font-semibold">
-                Got {take.durationSec.toFixed(0)}s — sounds good?
+                {take.source === 'imported'
+                  ? `${take.fileName ?? 'Audio file'} — ${take.durationSec.toFixed(1)}s` +
+                    (take.trimmed
+                      ? ` kept (file was ${take.originalDurationSec?.toFixed(1)}s, first 30s used)`
+                      : '')
+                  : `Got ${take.durationSec.toFixed(0)}s — sounds good?`}
               </span>
+              <button
+                className={btnGhost + ' inline-flex items-center gap-2'}
+                disabled={busy}
+                onClick={togglePreview}
+              >
+                {previewing ? (
+                  <><StopIcon size={15} /> Stop preview</>
+                ) : (
+                  <><PlayIcon size={16} /> Preview</>
+                )}
+              </button>
               <button className={btnPrimary} disabled={busy} onClick={saveTake}>
                 {busy ? 'Saving…' : 'Save cloned voice'}
               </button>
-              <button className={btnGhost} disabled={busy} onClick={() => setTake(null)}>
+              <button
+                className={btnGhost}
+                disabled={busy}
+                onClick={() => {
+                  stopPreview();
+                  setTake(null);
+                }}
+              >
                 Throw away
               </button>
             </>
           )}
         </div>
         <p className={hintCls}>
-          Quiet room, phone a hand's length away, normal speaking voice. 10–20 seconds clones best.
+          Recording: quiet room, phone a hand's length away, normal speaking voice. Importing:
+          mp3, wav, m4a or ogg, 5–30 seconds of one clear voice (longer files keep the first
+          30s). Either way, 10–20 seconds clones best — and the transcript above must match the
+          audio word for word.
         </p>
         {error && <p className="text-sm text-red-300">{error}</p>}
       </div>

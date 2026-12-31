@@ -87,7 +87,7 @@ export const LOCAL_VOICE_ENGINES: {
     label: 'Pocket — clone a voice',
     size: '~94 MB',
     blurb:
-      'Record 5–30 seconds of a voice and Pocket learns to speak in it — your own voice, or someone who said yes. Free, unlimited and offline; the recording never leaves your phone.',
+      'Record or import 5–30 seconds of a voice and Pocket learns to speak in it — your own voice, or someone who said yes. Free, unlimited and offline; the audio never leaves your phone.',
   },
 ];
 
@@ -280,7 +280,63 @@ export async function startCloneRecording(maxSec = 30): Promise<{
   };
 }
 
-/** Downsample float PCM to targetRate and encode a 16-bit mono WAV as base64. */
+export interface ImportedCloneAudio {
+  wavBase64: string;
+  /** Seconds actually kept for the clone (5–30). */
+  durationSec: number;
+  /** Seconds in the file the user picked. */
+  originalDurationSec: number;
+  /** True when the file was longer than 30s and only the first 30s was kept. */
+  trimmed: boolean;
+}
+
+/**
+ * Import an audio file (mp3/wav/m4a/ogg/…) as a Pocket clone reference:
+ * decode with WebAudio, downmix to mono, keep the first 30 seconds,
+ * resample to Pocket's 24 kHz and encode the same 16-bit WAV the mic
+ * recording path produces, so saving goes through the identical native path.
+ */
+export async function importCloneAudioFile(file: File): Promise<ImportedCloneAudio> {
+  const Ctx: typeof AudioContext | undefined =
+    window.AudioContext ?? (window as any).webkitAudioContext;
+  if (!Ctx) throw new Error('This device cannot decode audio files — record the voice instead.');
+  const ctx = new Ctx();
+  try {
+    let buffer: AudioBuffer;
+    try {
+      buffer = await ctx.decodeAudioData(await file.arrayBuffer());
+    } catch {
+      throw new Error(
+        `Could not read “${file.name}” — try an mp3, wav, m4a or ogg file with clear speech.`,
+      );
+    }
+    const originalDurationSec = buffer.duration;
+    if (originalDurationSec < 5) {
+      throw new Error(
+        `That file is only ${originalDurationSec.toFixed(1)}s — a clone needs at least 5 seconds of clear speech (10–30s works best).`,
+      );
+    }
+    const trimmed = originalDurationSec > 30;
+    const keepSec = Math.min(30, originalDurationSec);
+    const keepFrames = Math.min(buffer.length, Math.floor(keepSec * buffer.sampleRate));
+    // Downmix every channel to mono (average), first keepFrames only.
+    const mono = new Float32Array(keepFrames);
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const data = buffer.getChannelData(ch);
+      for (let i = 0; i < keepFrames; i++) mono[i] += data[i] / buffer.numberOfChannels;
+    }
+    return {
+      wavBase64: encodeWavBase64(mono, buffer.sampleRate, 24000),
+      durationSec: keepFrames / buffer.sampleRate,
+      originalDurationSec,
+      trimmed,
+    };
+  } finally {
+    ctx.close().catch(() => {});
+  }
+}
+
+/** Resample float PCM to targetRate and encode a 16-bit mono WAV as base64. */
 function encodeWavBase64(samples: Float32Array, fromRate: number, targetRate: number): string {
   const ratio = fromRate / targetRate;
   const outLen = Math.floor(samples.length / ratio);
@@ -302,12 +358,24 @@ function encodeWavBase64(samples: Float32Array, fromRate: number, targetRate: nu
   writeStr(36, 'data');
   view.setUint32(40, outLen * 2, true);
   for (let i = 0; i < outLen; i++) {
-    // Average the source window instead of point-sampling (less aliasing).
-    const start = Math.floor(i * ratio);
-    const end = Math.min(samples.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    for (let j = start; j < end; j++) sum += samples[j];
-    const v = Math.max(-1, Math.min(1, sum / Math.max(1, end - start)));
+    let sample: number;
+    if (ratio >= 1) {
+      // Downsampling: average the source window instead of point-sampling
+      // (less aliasing).
+      const start = Math.floor(i * ratio);
+      const end = Math.min(samples.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += samples[j];
+      sample = sum / Math.max(1, end - start);
+    } else {
+      // Upsampling (e.g. a 16 kHz voice note): linear-interpolate between
+      // source samples — a window average would produce silence here.
+      const pos = i * ratio;
+      const lo = Math.floor(pos);
+      const hi = Math.min(samples.length - 1, lo + 1);
+      sample = samples[lo] + (samples[hi] - samples[lo]) * (pos - lo);
+    }
+    const v = Math.max(-1, Math.min(1, sample));
     view.setInt16(44 + i * 2, Math.round(v * 32767), true);
   }
   const bytes = new Uint8Array(buffer);

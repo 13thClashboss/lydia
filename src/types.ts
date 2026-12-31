@@ -73,7 +73,7 @@ export const LOCAL_TTS_KOKORO_ID = 'local-tts-kokoro';
 export const LOCAL_TTS_PIPER_ID = 'local-tts-piper';
 /** Lane providerId for the Supertonic local neural voice (Android app, downloaded model). */
 export const LOCAL_TTS_SUPERTONIC_ID = 'local-tts-supertonic';
-/** Lane providerId for the Pocket cloned voice (Android app, downloaded model + recorded clone). */
+/** Lane providerId for the Pocket cloned voice (Android app, downloaded model + recorded/imported clone). */
 export const LOCAL_TTS_POCKET_ID = 'local-tts-pocket';
 
 export interface Message {

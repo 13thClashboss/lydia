@@ -68,9 +68,11 @@ Live optional, free tier ~20 sessions/day — see below).
 downloads Piper (~64 MB, fast — start here), Supertonic 3 (~129 MB, clean
 44.1 kHz, 10 voices) or Kokoro-82M full-quality fp32 (~320 MB, best
 quality, 11 voices; the old int8 pack sounded scratchy on Android and is
-migrated by re-download) or Pocket TTS (~94 MB, voice cloning: record
-5–30s of a voice you have permission to use, it speaks in that voice;
-recordings stay on the phone) neural TTS models via sherpa-onnx. They run on
+migrated by re-download) or Pocket TTS (~94 MB, voice cloning: record or
+import 5–30s of a voice you have permission to use — imported mp3/wav/m4a/ogg
+is decoded, downmixed and trimmed on-device, with the exact transcript typed
+in — and it speaks in that voice; the audio stays on the phone) neural TTS
+models via sherpa-onnx. They run on
 the phone: free, unlimited, offline, no quota. Any can sit anywhere in the
 voice-out fallback chain. **Local call mode** (same settings tab) is a
 turn-based free call: device listening → chat brain (on-device model
