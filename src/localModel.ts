@@ -15,6 +15,8 @@ export interface LocalModelInfo {
   blurb: string;
   sizeBytes: number;
   downloaded: boolean;
+  downloading?: boolean;
+  downloadPercent?: number;
   downloadedBytes: number;
   loaded: boolean;
   backend: string | null;

@@ -27,7 +27,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -54,6 +53,16 @@ class LocalModelPlugin : Plugin() {
     )
 
     private companion object {
+        // Download scope/state are process-wide: leaving the page or
+        // swiping the app away destroys the Activity and this plugin, but
+        // the download (kept alive by DownloadService) must continue, and
+        // a recreated plugin must report its true state.
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val downloading = AtomicBoolean(false)
+        @Volatile var downloadCancelled = false
+        @Volatile var activeTier: String? = null
+        @Volatile var activePercent: Int = 0
+
         val TIERS = listOf(
             Tier(
                 id = "low",
@@ -87,14 +96,12 @@ class LocalModelPlugin : Plugin() {
 
     private val engineExecutor = Executors.newSingleThreadExecutor()
     private val engineScope = CoroutineScope(SupervisorJob() + engineExecutor.asCoroutineDispatcher())
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
 
     @Volatile private var engine: Engine? = null
     @Volatile private var loadedTier: String? = null
     @Volatile private var loadedBackend: String? = null
     @Volatile private var chatJob: Job? = null
-    private val downloading = AtomicBoolean(false)
-    @Volatile private var downloadCancelled = false
 
     private fun modelsDir(): File =
         File(context.filesDir, "models").apply { mkdirs() }
@@ -145,6 +152,8 @@ class LocalModelPlugin : Plugin() {
             o.put("sizeBytes", tier.expectedBytes)
             o.put("downloaded", isDownloaded(tier))
             o.put("downloadedBytes", if (f.exists()) f.length() else if (part.exists()) part.length() else 0L)
+            o.put("downloading", activeTier == tier.id)
+            o.put("downloadPercent", if (activeTier == tier.id) activePercent else 0)
             o.put("loaded", loadedTier == tier.id && engine != null)
             o.put("backend", if (loadedTier == tier.id) loadedBackend else null)
             arr.put(o)
@@ -170,6 +179,11 @@ class LocalModelPlugin : Plugin() {
             return call.reject("Another model download is already running.")
         }
         downloadCancelled = false
+        activeTier = tier.id
+        activePercent = 0
+        requestNotificationPermission(activity)
+        DownloadService.begin(context, "model-${tier.id}", "${tier.modelName} brain")
+        val appContext = context.applicationContext
         ioScope.launch {
             try {
                 downloadTier(tier)
@@ -179,6 +193,9 @@ class LocalModelPlugin : Plugin() {
                 call.reject(e.message ?: "Download failed. Check your connection and try again.")
             } finally {
                 downloading.set(false)
+                activeTier = null
+                activePercent = 0
+                DownloadService.finish(appContext, "model-${tier.id}")
             }
         }
     }
@@ -257,11 +274,14 @@ class LocalModelPlugin : Plugin() {
     }
 
     private fun emitProgress(tier: String, done: Long, total: Long) {
+        val percent = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else 0
+        if (activeTier == tier) activePercent = percent
+        DownloadService.update(context, "model-$tier", percent, "downloading")
         val o = JSObject()
         o.put("tier", tier)
         o.put("downloadedBytes", done)
         o.put("totalBytes", total)
-        o.put("percent", if (total > 0) (done * 100 / total).toInt() else 0)
+        o.put("percent", percent)
         notifyListeners("downloadProgress", o)
     }
 
@@ -452,7 +472,8 @@ class LocalModelPlugin : Plugin() {
 
     override fun handleOnDestroy() {
         engineScope.launch { closeEngineLocked() }
-        ioScope.cancel()
+        // Deliberately NOT cancelling the download scope: a background
+        // download outlives this Activity/plugin instance by design.
         super.handleOnDestroy()
     }
 }

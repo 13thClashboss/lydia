@@ -83,9 +83,19 @@ class LocalTtsPlugin : Plugin() {
         10 to "Lewis (British male)",
     )
 
-    private val ioExecutor = Executors.newSingleThreadExecutor()
     private val speakExecutor = Executors.newSingleThreadExecutor()
-    private val downloadCancelled = AtomicBoolean(false)
+
+    // Download state is process-wide (companion), not per plugin instance:
+    // leaving the page or swiping the app away destroys the Activity and
+    // this plugin, but the download — kept alive by DownloadService — must
+    // continue, and a recreated plugin must report its true state.
+    private companion object {
+        val ioExecutor = Executors.newSingleThreadExecutor()
+        val downloadCancelled = AtomicBoolean(false)
+        @Volatile var activeDownloadEngine: String? = null
+        @Volatile var activeDownloadPercent: Int = 0
+        @Volatile var activeDownloadPhase: String = ""
+    }
     private val speakGeneration = AtomicInteger(0)
     @Volatile private var speaking = false
     @Volatile private var audioTrack: AudioTrack? = null
@@ -134,6 +144,9 @@ class LocalTtsPlugin : Plugin() {
             o.put("downloaded", isDownloaded(spec))
             o.put("downloadedBytes", dirBytes(modelDir(spec.id)) + partFile(spec.id).length())
             o.put("sizeBytes", spec.archiveBytes)
+            o.put("downloading", activeDownloadEngine == spec.id)
+            o.put("downloadPercent", if (activeDownloadEngine == spec.id) activeDownloadPercent else 0)
+            o.put("downloadPhase", if (activeDownloadEngine == spec.id) activeDownloadPhase else "")
             arr.put(o)
         }
         val ret = JSObject()
@@ -170,7 +183,13 @@ class LocalTtsPlugin : Plugin() {
         o.put("phase", phase)
         o.put("downloadedBytes", done)
         o.put("totalBytes", total)
-        o.put("percent", if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0)
+        val percent = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+        o.put("percent", percent)
+        if (activeDownloadEngine == engine) {
+            activeDownloadPercent = percent
+            activeDownloadPhase = phase
+        }
+        DownloadService.update(context, "tts-$engine", percent, phase)
         notifyListeners("downloadProgress", o)
     }
 
@@ -188,7 +207,17 @@ class LocalTtsPlugin : Plugin() {
             call.resolve(ret)
             return
         }
+        if (activeDownloadEngine != null) {
+            call.reject("A voice download is already running — it keeps going in the background.")
+            return
+        }
         downloadCancelled.set(false)
+        activeDownloadEngine = spec.id
+        activeDownloadPercent = 0
+        activeDownloadPhase = "downloading"
+        requestNotificationPermission(activity)
+        DownloadService.begin(context, "tts-${spec.id}", spec.label)
+        val appContext = context.applicationContext
         ioExecutor.execute {
             try {
                 downloadArchive(spec)
@@ -209,6 +238,11 @@ class LocalTtsPlugin : Plugin() {
                 call.resolve(ret)
             } catch (e: Throwable) {
                 call.reject(e.message ?: "Voice download failed.")
+            } finally {
+                activeDownloadEngine = null
+                activeDownloadPercent = 0
+                activeDownloadPhase = ""
+                DownloadService.finish(appContext, "tts-${spec.id}")
             }
         }
     }
@@ -396,11 +430,23 @@ class LocalTtsPlugin : Plugin() {
         val parts = text.split(Regex("(?<=[.!?…])\\s+"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        // Keep chunks modest so the first audio starts quickly.
+        // Keep chunks modest so the first audio starts quickly, splitting
+        // long sentences at clause/word boundaries — never mid-word, which
+        // garbles pronunciation and can swallow the tail of a chunk.
         val out = mutableListOf<String>()
         for (part in parts) {
-            if (part.length <= 220) out.add(part)
-            else part.chunked(220).forEach { out.add(it) }
+            var rest = part
+            while (rest.length > 220) {
+                val window = rest.substring(0, 220)
+                val cut = maxOf(
+                    window.lastIndexOf(", "), window.lastIndexOf("; "),
+                    window.lastIndexOf(" — "), window.lastIndexOf(' '),
+                )
+                if (cut < 80) break
+                out.add(rest.substring(0, cut + 1).trim())
+                rest = rest.substring(cut + 1).trim()
+            }
+            if (rest.isNotEmpty()) out.add(rest)
         }
         return if (out.isEmpty()) listOf(text) else out
     }
@@ -477,7 +523,7 @@ class LocalTtsPlugin : Plugin() {
                     // That NPE escaped the producer thread uncaught and Android
                     // killed the whole app every time a local voice finished
                     // generating. Use an empty-array sentinel instead.
-                    val queue = LinkedBlockingQueue<ShortArray>()
+                    val queue = LinkedBlockingQueue<ShortArray>(4)
                     val doneSentinel = ShortArray(0)
                     val producerError = arrayOfNulls<Throwable>(1)
                     producer = Thread {
@@ -490,12 +536,20 @@ class LocalTtsPlugin : Plugin() {
                                     val v = audio.samples[i].coerceIn(-1f, 1f)
                                     pcm[i] = (v * 32767f).toInt().toShort()
                                 }
-                                if (pcm.isNotEmpty()) queue.put(pcm)
+                                // Offer with timeout so Stop can never
+                                // leave the producer parked on a full queue.
+                                while (pcm.isNotEmpty() &&
+                                    speakGeneration.get() == generation &&
+                                    !queue.offer(pcm, 200, TimeUnit.MILLISECONDS)
+                                ) { /* wait for consumer / interrupt */ }
                             }
                         } catch (e: Throwable) {
                             producerError[0] = e
                         } finally {
-                            queue.put(doneSentinel)
+                            // Sentinel must always land, even if the queue
+                            // is full of audio nobody will play (interrupt):
+                            // make room rather than block forever.
+                            while (!queue.offer(doneSentinel)) queue.poll()
                         }
                     }
                     producer.setUncaughtExceptionHandler { _, e ->
@@ -504,44 +558,73 @@ class LocalTtsPlugin : Plugin() {
                     }
                     producer.start()
 
-                    var producedAny = false
-                    while (true) {
-                        if (speakGeneration.get() != generation) break
+                    // Consumer: write every produced frame to the track.
+                    // write() returns once samples are COPIED INTO the
+                    // track buffer (here ~0.5s of audio), not when they
+                    // have been heard — so finishing here does not mean
+                    // the speech is done. framesWritten is the contract
+                    // the drain-wait below holds the track to.
+                    var framesWritten = 0L
+                    var writeError: String? = null
+                    while (speakGeneration.get() == generation) {
                         // Poll (not take) so Stop interrupts promptly even
                         // while Kokoro is still generating sentence one.
-                        val pcm = queue.poll(200, TimeUnit.MILLISECONDS)
-                        if (pcm == null) {
-                            if (!producer.isAlive && queue.isEmpty()) break
-                            continue
-                        }
-                        if (pcm.isEmpty()) break // done sentinel
-                        producedAny = true
+                        val pcm = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        if (pcm.isEmpty()) break // done sentinel: producer finished
                         var offset = 0
                         while (offset < pcm.size && speakGeneration.get() == generation) {
                             val written = track.write(pcm, offset, pcm.size - offset)
-                            if (written <= 0) break
+                            if (written <= 0) {
+                                // Never silently drop the rest of a sentence.
+                                writeError = "Audio output stopped (code $written)."
+                                break
+                            }
                             offset += written
+                            framesWritten += written
                         }
+                        if (writeError != null) break
                     }
                     // Never release the lock (or the track) while generate()
                     // may still be running in the producer.
                     producer.join()
-                    if (!producedAny && speakGeneration.get() == generation) {
-                        val why = producerError[0]?.message
-                        call.reject(
-                            if (why.isNullOrBlank()) "The local voice couldn't generate speech."
-                            else "The local voice couldn't generate speech: $why"
-                        )
-                    } else {
-                        call.resolve()
+
+                    if (speakGeneration.get() == generation && writeError == null && framesWritten > 0) {
+                        // Drain: wait until the playback head has actually
+                        // played every written frame. Releasing/flushing
+                        // before this point discards whatever is still in
+                        // the buffer — that was the cut-off ending.
+                        while (speakGeneration.get() == generation &&
+                            track.playbackHeadPosition.toLong() < framesWritten
+                        ) {
+                            Thread.sleep(20)
+                        }
+                    }
+
+                    when {
+                        speakGeneration.get() != generation -> call.resolve() // interrupted on purpose
+                        framesWritten == 0L -> {
+                            val why = writeError ?: producerError[0]?.message
+                            call.reject(
+                                if (why.isNullOrBlank()) "The local voice couldn't generate speech."
+                                else "The local voice couldn't generate speech: $why"
+                            )
+                        }
+                        writeError != null -> call.reject(writeError)
+                        else -> call.resolve()
                     }
                 } catch (e: Throwable) {
                     try { producer?.join() } catch (_: Throwable) {}
                     call.reject(e.message ?: "Local voice failed.")
                 } finally {
                     setSpeaking(false, engine)
-                    try { track?.pause() } catch (_: Throwable) {}
-                    try { track?.flush() } catch (_: Throwable) {}
+                    // Flush ONLY on explicit interrupt: flushing after a
+                    // natural finish throws away buffered, unplayed audio.
+                    if (speakGeneration.get() != generation) {
+                        try { track?.pause() } catch (_: Throwable) {}
+                        try { track?.flush() } catch (_: Throwable) {}
+                    } else {
+                        try { track?.stop() } catch (_: Throwable) {}
+                    }
                     try { track?.release() } catch (_: Throwable) {}
                     if (audioTrack === track) audioTrack = null
                 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import Orb from './Orb';
@@ -91,6 +92,36 @@ export default function App() {
   settingsRef.current = settings;
   const memoriesRef = useRef(memories);
   memoriesRef.current = memories;
+  // Latest navigation state for the Android back-button handler, which is
+  // registered once and must never act on stale closures.
+  const navRef = useRef({ showSettings, showChats, inCall });
+  navRef.current = { showSettings, showChats, inCall };
+
+  // Android back button: go back INSIDE the app first — hang up a call,
+  // close the chat drawer, close Settings — and only exit from the root
+  // chat screen with nothing open. (Without this listener Capacitor exits
+  // the app on every back press.)
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    let handle: { remove: () => Promise<void> } | undefined;
+    CapacitorApp.addListener('backButton', () => {
+      const nav = navRef.current;
+      if (nav.inCall) {
+        window.dispatchEvent(new Event('lydia:hang-up'));
+      } else if (nav.showChats) {
+        setShowChats(false);
+      } else if (nav.showSettings) {
+        setShowSettings(false);
+      } else {
+        CapacitorApp.exitApp();
+      }
+    }).then((h) => {
+      handle = h;
+    });
+    return () => {
+      handle?.remove().catch(() => {});
+    };
+  }, []);
 
   useEffect(() => saveSettings(settings), [settings]);
 

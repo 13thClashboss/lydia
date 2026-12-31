@@ -176,6 +176,15 @@ export default function LiveCall({
     onClose(turnsRef.current);
   };
 
+  // Android back button hangs up (saving the transcript) instead of
+  // exiting the app mid-call. App.tsx dispatches this event.
+  useEffect(() => {
+    const hangUp = () => finish();
+    window.addEventListener('lydia:hang-up', hangUp);
+    return () => window.removeEventListener('lydia:hang-up', hangUp);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
 

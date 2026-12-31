@@ -1054,12 +1054,45 @@ function LocalVoicesSection({
   const [downloading, setDownloading] = useState<LocalVoiceEngine | null>(null);
   const [progress, setProgress] = useState<{ percent: number; phase: string }>({ percent: 0, phase: '' });
   const [testing, setTesting] = useState<LocalVoiceEngine | null>(null);
+  const sawBackgroundDownload = useRef(false);
   const [error, setError] = useState('');
 
-  const refresh = () => refreshLocalVoiceState().then(setModels).catch(() => {});
+  // Re-sync with native state on mount and while a download runs: downloads
+  // continue in the background (foreground service) when this page or the
+  // whole app is left, so the truth lives in the plugin, not this component.
+  const refresh = async () => {
+    try {
+      const list = await refreshLocalVoiceState();
+      setModels(list);
+      const active = list.find((m) => m.downloading);
+      if (active) {
+        sawBackgroundDownload.current = true;
+        setDownloading(active.engine);
+        setProgress({ percent: active.downloadPercent ?? 0, phase: active.downloadPhase ?? 'downloading' });
+      } else if (sawBackgroundDownload.current) {
+        // A download we re-attached to has finished (or failed) natively.
+        sawBackgroundDownload.current = false;
+        setDownloading(null);
+      }
+    } catch {
+      /* native bridge unavailable */
+    }
+  };
   useEffect(() => {
     refresh();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useEffect(() => {
+    if (!downloading) return;
+    const t = setInterval(refresh, 1000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [downloading]);
 
   const infoFor = (engine: LocalVoiceEngine) => models.find((m) => m.engine === engine);
   const laneIdFor = (engine: LocalVoiceEngine) =>
@@ -1174,7 +1207,7 @@ function LocalVoicesSection({
       <p className={hintCls + ' mt-1'}>
         Neural voices that run right on your phone — download once, then they speak free and
         unlimited, offline, with no quota. New here? Get <strong>Piper first</strong> (small
-        and fast); Kokoro is the quality upgrade. Keep the app open while downloading.
+        and fast); Kokoro is the quality upgrade. Downloads keep going in the background if you leave.
       </p>
       <div className="mt-3 space-y-3">
         {LOCAL_VOICE_ENGINES.map((spec) => {
@@ -1927,10 +1960,24 @@ function LocalModelTab({
   const [progress, setProgress] = useState<{ tier: LocalTier; percent: number } | null>(null);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
+  const sawBackgroundDownload = useRef(false);
 
+  // Re-sync with native state: downloads run in a foreground service and
+  // continue when this page/app is left, so the plugin holds the truth.
   const refresh = async () => {
     try {
-      setModels(await refreshLocalState());
+      const list = await refreshLocalState();
+      setModels(list);
+      const active = list.find((m) => m.downloading);
+      if (active) {
+        sawBackgroundDownload.current = true;
+        setBusyTier(active.tier);
+        setProgress({ tier: active.tier, percent: active.downloadPercent ?? 0 });
+      } else if (sawBackgroundDownload.current) {
+        sawBackgroundDownload.current = false;
+        setBusyTier(null);
+        setProgress(null);
+      }
     } catch {
       /* native bridge unavailable */
     }
@@ -1940,8 +1987,19 @@ function LocalModelTab({
     if (!native) return;
     getDeviceInfo().then(setDevice);
     refresh();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [native]);
+  useEffect(() => {
+    if (!progress) return;
+    const t = setInterval(refresh, 1000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [progress?.tier]);
 
   if (!native) {
     return (

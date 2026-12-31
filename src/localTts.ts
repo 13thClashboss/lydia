@@ -13,6 +13,9 @@ export interface LocalVoiceModelInfo {
   engine: LocalVoiceEngine;
   label: string;
   downloaded: boolean;
+  downloading?: boolean;
+  downloadPercent?: number;
+  downloadPhase?: string;
   downloadedBytes: number;
   sizeBytes: number;
 }
