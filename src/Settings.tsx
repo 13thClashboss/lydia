@@ -30,6 +30,12 @@ import {
 } from './deviceVoice';
 import { isIos, useInstallPrompt } from './pwa';
 import {
+  ArrowLeftIcon, ArrowUpRightIcon, BrainIcon, CheckIcon, CpuIcon, DatabaseIcon,
+  DownloadIcon, EyeIcon, GripIcon, KeyIcon, MessageIcon, MicIcon, PlayIcon,
+  PlugIcon, PlusIcon, SlidersIcon, SmartphoneIcon, SparklesIcon, StopIcon,
+  UserIcon, VolumeIcon, XIcon,
+} from './icons';
+import {
   DeviceInfo,
   LOCAL_TIERS,
   LocalModelInfo,
@@ -73,9 +79,9 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
         <div
           key={toast.id}
           role="status"
-          className="fade-up fixed left-1/2 -translate-x-1/2 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[70] max-w-[92vw] rounded-full bg-emerald-600 text-white font-semibold text-sm px-5 py-3 shadow-lg shadow-emerald-950/50 text-center"
+          className="fade-up fixed left-1/2 -translate-x-1/2 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[70] max-w-[92vw] rounded-full bg-emerald-600 text-white font-semibold text-sm px-5 py-3 shadow-lg shadow-emerald-950/50 text-center inline-flex items-center gap-2"
         >
-          ✓ {toast.msg}
+          <CheckIcon size={16} className="shrink-0" /> {toast.msg}
         </div>
       )}
     </ToastContext.Provider>
@@ -83,7 +89,7 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
 }
 
 /** "Get API key" link — opens the provider's exact key page in a new tab / external browser. */
-function GetKeyLink({ url, label = 'Get API key ↗' }: { url: string; label?: string }) {
+function GetKeyLink({ url, label = 'Get API key' }: { url: string; label?: string }) {
   return (
     <a
       className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-200 text-sm font-semibold px-3.5 py-1.5 hover:bg-sky-500/25"
@@ -91,7 +97,7 @@ function GetKeyLink({ url, label = 'Get API key ↗' }: { url: string; label?: s
       target="_blank"
       rel="noreferrer"
     >
-      🔑 {label}
+      <KeyIcon size={15} /> {label} <ArrowUpRightIcon size={14} />
     </a>
   );
 }
@@ -280,7 +286,7 @@ export function Wizard({
       <div className="fade-up w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-night-850 border border-blue-500/25 p-6 max-h-[92dvh] overflow-y-auto">
         {step === 'welcome' && (
           <div>
-            <h2 className="text-2xl font-bold">Hey, I'm Lydia 👋</h2>
+            <h2 className="text-2xl font-bold">Hey, I'm Lydia</h2>
             <p className="mt-3 text-slate-300 leading-relaxed">
               This is your own AI app. No subscription, no ads — it runs on an API key
               <em> you</em> own, so nobody can paywall me. You pick the provider:
@@ -290,7 +296,7 @@ export function Wizard({
                 className="w-full text-left rounded-2xl border border-blue-400/40 bg-blue-600/15 hover:bg-blue-600/25 px-4 py-3.5"
                 onClick={() => setStep('gemini')}
               >
-                <span className="font-bold block">✨ Google Gemini — free</span>
+                <span className="font-bold flex items-center gap-2"><SparklesIcon size={18} className="text-sky-300" /> Google Gemini — free</span>
                 <span className="text-sm text-slate-300">
                   Easiest start. Free key, no credit card, includes voice.
                 </span>
@@ -299,7 +305,7 @@ export function Wizard({
                 className="w-full text-left rounded-2xl border border-blue-500/30 hover:bg-blue-500/10 px-4 py-3.5"
                 onClick={() => setStep('other')}
               >
-                <span className="font-bold block">🔌 Another provider</span>
+                <span className="font-bold flex items-center gap-2"><PlugIcon size={18} className="text-sky-300" /> Another provider</span>
                 <span className="text-sm text-slate-300">
                   Free options like Kilo (no key at all), OpenRouter, Groq and more —
                   or any OpenAI-style API you already have a key for.
@@ -309,7 +315,7 @@ export function Wizard({
                 className="w-full text-left rounded-2xl border border-slate-500/30 hover:bg-slate-500/10 px-4 py-3.5"
                 onClick={onDone}
               >
-                <span className="font-bold block">👀 Skip — look around first</span>
+                <span className="font-bold flex items-center gap-2"><EyeIcon size={18} className="text-slate-300" /> Skip — look around first</span>
                 <span className="text-sm text-slate-300">
                   Explore the app now, add a provider whenever you're ready in Settings.
                 </span>
@@ -512,13 +518,13 @@ export function SettingsScreen({
   onImport: (data: any) => boolean;
 }) {
   const [tab, setTab] = useState<Tab>('providers');
-  const tabs: { id: Tab; label: string }[] = [
-    { id: 'providers', label: 'Providers' },
-    { id: 'local', label: 'On-device model' },
-    { id: 'roles', label: 'Models & Voice' },
-    { id: 'character', label: 'Character' },
-    { id: 'memory', label: 'Memory' },
-    { id: 'data', label: 'Your Data' },
+  const tabs: { id: Tab; label: string; icon: React.ReactNode }[] = [
+    { id: 'providers', label: 'Providers', icon: <PlugIcon size={15} /> },
+    { id: 'local', label: 'On-device model', icon: <CpuIcon size={15} /> },
+    { id: 'roles', label: 'Models & Voice', icon: <SlidersIcon size={15} /> },
+    { id: 'character', label: 'Character', icon: <UserIcon size={15} /> },
+    { id: 'memory', label: 'Memory', icon: <BrainIcon size={15} /> },
+    { id: 'data', label: 'Your Data', icon: <DatabaseIcon size={15} /> },
   ];
   return (
     <ToastProvider>
@@ -526,10 +532,10 @@ export function SettingsScreen({
       <div className="flex items-center gap-3 px-4 py-3 border-b border-blue-500/20 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <button
           onClick={onClose}
-          className="rounded-full border border-blue-500/30 w-9 h-9 grid place-items-center text-lg"
+          className="rounded-full border border-blue-500/30 w-9 h-9 grid place-items-center text-slate-200 hover:bg-blue-500/10 transition-colors"
           aria-label="Back to chat"
         >
-          ←
+          <ArrowLeftIcon size={18} />
         </button>
         <h2 className="text-lg font-bold">Settings</h2>
       </div>
@@ -539,13 +545,13 @@ export function SettingsScreen({
             key={t.id}
             onClick={() => setTab(t.id)}
             className={
-              'whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold border ' +
+              'whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold border inline-flex items-center gap-1.5 transition-colors ' +
               (tab === t.id
                 ? 'bg-blue-600 border-blue-500 text-white'
                 : 'border-blue-500/30 text-slate-300')
             }
           >
-            {t.label}
+            {t.icon} {t.label}
           </button>
         ))}
       </div>
@@ -661,14 +667,14 @@ function ProvidersTab({
               >
                 <span className="flex-1 min-w-[140px] font-medium text-[15px] break-words">
                   {preset.name}
-                  {added && <span className="text-emerald-300 text-sm font-semibold"> · Added ✓</span>}
+                  {added && <span className="text-emerald-300 text-sm font-semibold inline-flex items-center gap-1"> · Added <CheckIcon size={14} /></span>}
                 </span>
                 {preset.keyUrl && <GetKeyLink url={preset.keyUrl} />}
                 <button
                   className={btnPrimary + ' shrink-0 !px-3.5 !py-1.5 text-sm'}
                   onClick={() => addPreset(preset)}
                 >
-                  {added ? 'Add again' : '+ Add'}
+                  {added ? 'Add again' : <span className="inline-flex items-center gap-1"><PlusIcon size={14} /> Add</span>}
                 </button>
               </div>
             );
@@ -823,7 +829,7 @@ function LaneChain({
   onChange,
   children,
 }: {
-  title: string;
+  title: React.ReactNode;
   explain: string;
   role: Role;
   settings: Settings;
@@ -835,7 +841,7 @@ function LaneChain({
   const setLanes = (next: Lane[]) =>
     onChange({ ...settings, roles: { ...settings.roles, [role]: next } });
 
-  // Drag-to-reorder: hold the ⠿ handle (or long-press the row label) and drag.
+  // Drag-to-reorder: hold the grip handle (or long-press the row label) and drag.
   const [drag, setDrag] = useState<{ from: number; over: number; dy: number } | null>(null);
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
   const dragState = useRef<{ from: number; startY: number; heights: number[] } | null>(null);
@@ -883,7 +889,7 @@ function LaneChain({
     <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 min-w-0">
       <h3 className="font-bold">{title}</h3>
       <p className={hintCls + ' mt-1'}>{explain}</p>
-      <p className={hintCls + ' mt-1'}>Hold the ⠿ handle and drag to reorder — top is tried first.</p>
+      <p className={hintCls + ' mt-1 flex items-center gap-1.5'}>Hold the <GripIcon size={14} className="inline shrink-0" /> handle and drag to reorder — top is tried first.</p>
       <div className="mt-3 space-y-2">
         {lanes.map((lane, i) => {
           const isDragged = drag?.from === i;
@@ -919,7 +925,7 @@ function LaneChain({
             >
               <div className="flex items-center gap-2 min-w-0">
                 <button
-                  className="shrink-0 cursor-grab active:cursor-grabbing text-slate-400 text-lg leading-none px-1.5 py-2 select-none"
+                  className="shrink-0 cursor-grab active:cursor-grabbing text-slate-500 hover:text-slate-300 px-1 py-2 select-none transition-colors"
                   style={{ touchAction: 'none' }}
                   onPointerDown={onHandleDown(i)}
                   onPointerMove={onHandleMove}
@@ -928,21 +934,21 @@ function LaneChain({
                   aria-label="Drag to reorder"
                   title="Hold and drag to reorder"
                 >
-                  ⠿
+                  <GripIcon size={18} />
                 </button>
                 <span className="shrink-0 text-xs font-bold text-sky-300">
                   {i === 0 ? '1st try' : `Backup ${i}`}
                 </span>
                 <span className="flex-1" />
                 <button
-                  className="shrink-0 px-2.5 py-1.5 rounded-lg border border-red-500/30 text-red-300 text-sm"
+                  className="shrink-0 p-1.5 rounded-lg border border-red-500/30 text-red-300 hover:bg-red-500/10 transition-colors"
                   onClick={() => {
                     setLanes(lanes.filter((_, j) => j !== i));
                     toast('Backup removed');
                   }}
                   aria-label="Remove backup"
                 >
-                  ✕
+                  <XIcon size={15} />
                 </button>
               </div>
               <LaneEditor
@@ -1072,10 +1078,10 @@ function LaneEditor({
             </option>
           ))}
           {role === 'tts' && hasDeviceTts() && (
-            <option value={DEVICE_TTS_ID}>📱 Device voice (free, offline)</option>
+            <option value={DEVICE_TTS_ID}>Device voice (free, offline)</option>
           )}
           {role === 'stt' && hasDeviceRecognition() && (
-            <option value={DEVICE_STT_ID}>📱 Device listening (free)</option>
+            <option value={DEVICE_STT_ID}>Device listening (free)</option>
           )}
         </select>
       </div>
@@ -1265,14 +1271,14 @@ function RolesTab({
         she automatically switches to the backup — you never have to switch by hand. Pick a provider, then pick its model from the dropdown — no typing needed.
       </p>
       <LaneChain
-        title="💬 Chat brain"
+        title={<span className="inline-flex items-center gap-2"><MessageIcon size={18} className="text-sky-300" /> Chat brain</span>}
         explain="The model that writes replies. Your on-device model or a free provider can carry this — Gemini's free tier runs out fast, so save it for voice."
         role="chat"
         settings={settings}
         onChange={onChange}
       />
       <LaneChain
-        title="🔊 Voice out (speaking)"
+        title={<span className="inline-flex items-center gap-2"><VolumeIcon size={18} className="text-sky-300" /> Voice out (speaking)</span>}
         explain="Turns Lydia's replies into speech. Gemini sounds best but its free tier runs out — when it does, she switches to the free device voice automatically instead of going silent."
         role="tts"
         settings={settings}
@@ -1280,7 +1286,7 @@ function RolesTab({
       >
         {hasDeviceTts() && !ttsLanes.some((l) => l.providerId === DEVICE_TTS_ID) && (
           <button
-            className={btnGhost + ' mt-2 w-full'}
+            className={btnGhost + ' mt-2 w-full inline-flex items-center justify-center gap-2'}
             onClick={() => {
               const deviceLane = { providerId: DEVICE_TTS_ID, model: '' };
               setRoleLanes('tts', hasGeminiKey ? [...ttsLanes, deviceLane] : [deviceLane, ...ttsLanes]);
@@ -1291,12 +1297,12 @@ function RolesTab({
               );
             }}
           >
-            📱 {hasGeminiKey ? 'Add device voice (free, offline) as backup' : 'Use device voice first (free, offline)'}
+            <SmartphoneIcon size={17} /> {hasGeminiKey ? 'Add device voice (free, offline) as backup' : 'Use device voice first (free, offline)'}
           </button>
         )}
       </LaneChain>
       <LaneChain
-        title="🎙️ Voice in (listening)"
+        title={<span className="inline-flex items-center gap-2"><MicIcon size={18} className="text-sky-300" /> Voice in (listening)</span>}
         explain="Turns your speech into text when you tap the microphone. Groq Whisper is free and accurate; device listening is free with no key at all."
         role="stt"
         settings={settings}
@@ -1306,7 +1312,7 @@ function RolesTab({
           {groqProvider &&
             !sttLanes.some((l) => l.providerId === groqProvider.id) && (
               <button
-                className={btnGhost + ' w-full'}
+                className={btnGhost + ' w-full inline-flex items-center justify-center gap-2'}
                 onClick={() => {
                   setRoleLanes('stt', [
                     ...sttLanes,
@@ -1315,19 +1321,19 @@ function RolesTab({
                   toast('Groq Whisper added for voice-in — free');
                 }}
               >
-                🎙️ Add Groq Whisper (free) as voice-in backup
+                <MicIcon size={17} /> Add Groq Whisper (free) as voice-in backup
               </button>
             )}
           {hasDeviceRecognition() &&
             !sttLanes.some((l) => l.providerId === DEVICE_STT_ID) && (
               <button
-                className={btnGhost + ' w-full'}
+                className={btnGhost + ' w-full inline-flex items-center justify-center gap-2'}
                 onClick={() => {
                   setRoleLanes('stt', [...sttLanes, { providerId: DEVICE_STT_ID, model: '' }]);
                   toast('Device listening added — free, no key');
                 }}
               >
-                📱 Add device listening (free) as backup
+                <SmartphoneIcon size={17} /> Add device listening (free) as backup
               </button>
             )}
         </div>
@@ -1350,16 +1356,18 @@ function RolesTab({
             {GEMINI_VOICES.map((v) => (
               <option key={v.name} value={v.name}>
                 {v.name} — {v.desc}
-                {cachedVoices.has(v.name) ? ' · saved ✓' : ''}
+                {cachedVoices.has(v.name) ? ' · saved' : ''}
               </option>
             ))}
           </select>
-          <button className={btnPrimary} disabled={voiceTest === 'loading'} onClick={testVoice}>
-            {voiceTest === 'loading'
-              ? 'Loading…'
-              : selectedCached
-                ? '▶ Test voice (saved, free)'
-                : '▶ Test voice'}
+          <button className={btnPrimary + ' inline-flex items-center gap-2'} disabled={voiceTest === 'loading'} onClick={testVoice}>
+            {voiceTest === 'loading' ? (
+              'Loading…'
+            ) : (
+              <>
+                <PlayIcon size={16} /> {selectedCached ? 'Test voice (saved, free)' : 'Test voice'}
+              </>
+            )}
           </button>
         </div>
         {voiceMsg && (
@@ -1371,7 +1379,7 @@ function RolesTab({
 
       {hasDeviceTts() && (
         <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
-          <h3 className="font-bold">📱 Device voice (free, offline)</h3>
+          <h3 className="font-bold flex items-center gap-2"><SmartphoneIcon size={18} className="text-sky-300" /> Device voice (free, offline)</h3>
           <p className={hintCls + ' mt-1'}>
             These are Google's own voices from your phone's Google Speech Services — the nice
             ones, built in and free. They run on the phone, so they never touch your Gemini
@@ -1442,8 +1450,12 @@ function RolesTab({
                 aria-label="Device voice pitch"
               />
             </label>
-            <button className={btnGhost} onClick={testDeviceVoice}>
-              {deviceTest === 'playing' ? '⏹ Stop' : '▶ Hear the device voice (free)'}
+            <button className={btnGhost + ' inline-flex items-center gap-2'} onClick={testDeviceVoice}>
+              {deviceTest === 'playing' ? (
+                <><StopIcon size={15} /> Stop</>
+              ) : (
+                <><PlayIcon size={16} /> Hear the device voice (free)</>
+              )}
             </button>
             {deviceVoices.length === 0 && (
               <p className={hintCls}>
@@ -1671,7 +1683,7 @@ function DataTab({
   return (
     <div className="space-y-4">
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
-        <h3 className="font-bold">📲 Install app</h3>
+        <h3 className="font-bold flex items-center gap-2"><DownloadIcon size={18} className="text-sky-300" /> Install app</h3>
         {installed ? (
           <p className={hintCls}>You're using the installed app. Nice.</p>
         ) : canInstall ? (
@@ -1680,15 +1692,15 @@ function DataTab({
               Install Lydia on this device — home-screen icon, full-screen, works offline
               for opening and reading your chats.
             </p>
-            <button className={btnPrimary} onClick={install}>
-              Install app
+            <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={install}>
+              <DownloadIcon size={16} /> Install app
             </button>
           </>
         ) : (
           <p className={hintCls}>
             {isIos()
               ? 'On iPhone/iPad: open this page in Safari, tap the Share button, then “Add to Home Screen”.'
-              : 'On Android: open this page in Chrome, tap the ⋮ menu, then “Install app” or “Add to Home screen”. On a computer: look for the install icon in Chrome’s address bar.'}{' '}
+              : 'On Android: open this page in Chrome, tap the three-dot menu, then “Install app” or “Add to Home screen”. On a computer: look for the install icon in Chrome’s address bar.'}{' '}
             Installing needs the app to be hosted over HTTPS — if you opened it as a
             downloaded file, host it first (or ask whoever shared it for the link).
           </p>
@@ -1709,8 +1721,8 @@ function DataTab({
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
         <h3 className="font-bold">Backup</h3>
         <div className="flex flex-wrap gap-3">
-          <button className={btnPrimary} onClick={exportData}>
-            Download backup
+          <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={exportData}>
+            <DownloadIcon size={16} /> Download backup
           </button>
           <button className={btnGhost} onClick={() => fileRef.current?.click()}>
             Restore from backup
@@ -1786,7 +1798,7 @@ function LocalModelTab({
     return (
       <div className="space-y-4">
         <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
-          <h3 className="font-bold">🧠 A brain that lives on your phone</h3>
+          <h3 className="font-bold flex items-center gap-2"><BrainIcon size={18} className="text-sky-300" /> A brain that lives on your phone</h3>
           <p className={hintCls}>
             The Android app can download an AI model that runs entirely on your phone —
             free forever, private, and it works with no internet and no API key. Chat and
@@ -1947,8 +1959,8 @@ function LocalModelTab({
             )}
             <div className="flex flex-wrap gap-2.5">
               {!info?.downloaded && !downloading && (
-                <button className={btnPrimary} disabled={busyTier !== null} onClick={() => download(t.tier)}>
-                  ⬇ Download {t.size}
+                <button className={btnPrimary + ' inline-flex items-center gap-2'} disabled={busyTier !== null} onClick={() => download(t.tier)}>
+                  <DownloadIcon size={16} /> Download {t.size}
                 </button>
               )}
               {downloading && (

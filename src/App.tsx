@@ -25,6 +25,7 @@ import {
   wipeAll,
 } from './storage';
 import { Chat, Memory, Message, OrbState, Settings, uid } from './types';
+import { BrainIcon, DownloadIcon, MenuIcon, MicIcon, PhoneIcon, PlusIcon, SendIcon, SettingsIcon, StopIcon, TrashIcon, VolumeIcon, XIcon } from './icons';
 
 const MEMORY_MARKER = /\[\[REMEMBER:\s*([^\]]+)\]\]/g;
 
@@ -262,7 +263,7 @@ export default function App() {
           patchAssistant({
             content:
               streamed ||
-              `⚠️ ${e?.message ?? 'Something went wrong.'}\n\nYou can check your key and models in Settings (the gear icon).`,
+              `${e?.message ?? 'Something went wrong.'}\n\nYou can check your key and models in Settings (the gear icon).`,
           });
         }
       }
@@ -417,7 +418,7 @@ export default function App() {
     } else {
       const chat: Chat = {
         id: uid(),
-        title: `📞 ${messages[0].content.slice(0, 44)}`,
+        title: `Call · ${messages[0].content.slice(0, 44)}`,
         messages,
         updatedAt: Date.now(),
       };
@@ -456,11 +457,11 @@ export default function App() {
       {/* Header */}
       <header className="flex items-center gap-2 px-3 pb-2 pt-[max(0.6rem,env(safe-area-inset-top))]">
         <button
-          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-lg"
+          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-slate-200 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
           onClick={() => setShowChats(true)}
           aria-label="Your chats"
         >
-          ☰
+          <MenuIcon size={20} />
         </button>
         <div className="flex-1 min-w-0">
           <h1 className="font-bold text-[17px] leading-tight truncate">{settings.character.name}</h1>
@@ -477,25 +478,25 @@ export default function App() {
           </p>
         </div>
         <button
-          className="w-10 h-10 grid place-items-center rounded-full border border-emerald-400/40 bg-emerald-500/10 text-lg"
+          className="w-10 h-10 grid place-items-center rounded-full border border-emerald-400/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 active:bg-emerald-500/30 transition-colors"
           onClick={startCall}
           aria-label={`Live voice call with ${settings.character.name}`}
           title="Live voice call"
         >
-          📞
+          <PhoneIcon size={19} />
         </button>
         <button
-          className="h-10 px-3.5 rounded-full border border-blue-500/25 text-sm font-semibold"
+          className="h-10 px-3.5 rounded-full border border-blue-500/25 text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
           onClick={newChat}
         >
-          + New
+          <PlusIcon size={16} /> New
         </button>
         <button
-          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-lg"
+          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-slate-200 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
           onClick={() => setShowSettings(true)}
           aria-label="Settings"
         >
-          ⚙️
+          <SettingsIcon size={20} />
         </button>
       </header>
 
@@ -532,10 +533,10 @@ export default function App() {
             {canInstall && (
               <div className="mt-4">
                 <button
-                  className="rounded-2xl border border-blue-400/40 text-sky-200 font-semibold px-5 py-3"
+                  className="rounded-2xl border border-blue-400/40 text-sky-200 font-semibold px-5 py-3 inline-flex items-center gap-2 hover:bg-blue-500/10 transition-colors"
                   onClick={install}
                 >
-                  📲 Install app
+                  <DownloadIcon size={18} /> Install app
                 </button>
                 <p className="mt-2 text-xs text-slate-500">
                   Adds Lydia to your home screen like a real app.
@@ -585,17 +586,19 @@ export default function App() {
                     <p className="whitespace-pre-wrap">{m.content}</p>
                   )}
                   {m.savedMemories && m.savedMemories.length > 0 && (
-                    <p className="mt-2 text-xs text-sky-200 bg-blue-500/15 rounded-lg px-2.5 py-1.5">
-                      🧠 Remembered: {m.savedMemories.join(' · ')}
+                    <p className="mt-2 text-xs text-sky-200 bg-blue-500/15 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
+                      <BrainIcon size={14} className="shrink-0" /> Remembered: {m.savedMemories.join(' · ')}
                     </p>
                   )}
                   {m.role === 'assistant' && m.content && (
                     <div className="mt-2 flex items-center gap-3">
                       <button
-                        className="text-xs text-sky-300 font-medium"
+                        className="text-xs text-sky-300 font-medium inline-flex items-center gap-1.5 rounded-full border border-sky-400/25 px-2.5 py-1 hover:bg-sky-500/10 active:bg-sky-500/20 transition-colors"
                         onClick={() => (orbState === 'speaking' ? stopSpeaking() : speak(m.content))}
+                        aria-label={orbState === 'speaking' ? 'Stop speaking' : 'Listen to this message'}
                       >
-                        {orbState === 'speaking' ? '⏹ Stop' : '🔊 Listen'}
+                        {orbState === 'speaking' ? <StopIcon size={13} /> : <VolumeIcon size={14} />}
+                        {orbState === 'speaking' ? 'Stop' : 'Listen'}
                       </button>
                       {m.lane && <span className="text-[11px] text-slate-500">{m.lane}</span>}
                     </div>
@@ -618,13 +621,13 @@ export default function App() {
         <div className="flex items-end gap-2 rounded-3xl bg-night-850 border border-blue-500/25 p-2">
           <button
             className={
-              'w-11 h-11 shrink-0 grid place-items-center rounded-full text-xl transition-colors ' +
-              (recording ? 'bg-red-500 text-white animate-pulse' : 'border border-blue-500/30')
+              'w-11 h-11 shrink-0 grid place-items-center rounded-full transition-colors ' +
+              (recording ? 'bg-red-500 text-white animate-pulse' : 'border border-blue-500/30 text-slate-200 hover:bg-blue-500/10 active:bg-blue-500/20')
             }
             onClick={() => (recording ? stopRecording() : startRecording())}
             aria-label={recording ? 'Stop and send voice message' : 'Talk to Lydia'}
           >
-            🎙️
+            <MicIcon size={21} />
           </button>
           <textarea
             className="flex-1 bg-transparent outline-none resize-none max-h-32 py-2.5 px-1 text-[16px] placeholder:text-slate-500"
@@ -641,20 +644,20 @@ export default function App() {
           />
           {busy ? (
             <button
-              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-red-500/85 text-white text-lg"
+              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-red-500/85 hover:bg-red-500 text-white transition-colors"
               onClick={() => abortRef.current?.abort()}
               aria-label="Stop generating"
             >
-              ⏹
+              <StopIcon size={18} />
             </button>
           ) : (
             <button
-              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-lg"
+              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:opacity-40 text-white transition-colors"
               disabled={!input.trim()}
               onClick={() => send(input)}
               aria-label="Send message"
             >
-              ↑
+              <SendIcon size={20} />
             </button>
           )}
         </div>
@@ -669,15 +672,15 @@ export default function App() {
           >
             <div className="flex items-center justify-between">
               <h2 className="font-bold text-lg">Your chats</h2>
-              <button className="text-xl px-2" onClick={() => setShowChats(false)} aria-label="Close">
-                ✕
+              <button className="w-9 h-9 grid place-items-center rounded-full text-slate-300 hover:bg-blue-500/10 transition-colors" onClick={() => setShowChats(false)} aria-label="Close">
+                <XIcon size={19} />
               </button>
             </div>
             <button
-              className="mt-4 w-full rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-semibold py-3"
+              className="mt-4 w-full rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-semibold py-3 inline-flex items-center justify-center gap-2 transition-colors"
               onClick={newChat}
             >
-              + New chat
+              <PlusIcon size={18} /> New chat
             </button>
             <ul className="mt-4 space-y-1.5">
               {sortedChats.map((c) => (
@@ -707,13 +710,13 @@ export default function App() {
                     </span>
                   </button>
                   <button
-                    className="text-red-300 px-1.5 py-1"
+                    className="text-red-300/80 hover:text-red-200 p-2 rounded-full hover:bg-red-500/10 transition-colors"
                     aria-label="Delete chat"
                     onClick={() => {
                       if (confirm('Delete this chat?')) deleteChat(c.id);
                     }}
                   >
-                    🗑
+                    <TrashIcon size={17} />
                   </button>
                 </li>
               ))}

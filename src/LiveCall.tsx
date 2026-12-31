@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb';
 import { OrbState } from './types';
+import { MicIcon, MicOffIcon, PhoneOffIcon } from './icons';
 
 export interface CallTurn {
   role: 'user' | 'assistant';
@@ -425,20 +426,20 @@ export default function LiveCall({
       <div className="mt-5 flex items-center gap-5">
         <button
           className={
-            'w-14 h-14 grid place-items-center rounded-full text-2xl border ' +
-            (muted ? 'bg-amber-500/20 border-amber-400/50' : 'border-blue-500/35')
+            'w-14 h-14 grid place-items-center rounded-full border transition-colors ' +
+            (muted ? 'bg-amber-500/20 border-amber-400/50 text-amber-200' : 'border-blue-500/35 text-slate-200 hover:bg-blue-500/10')
           }
           onClick={toggleMute}
           aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
         >
-          {muted ? '🔇' : '🎙️'}
+          {muted ? <MicOffIcon size={24} /> : <MicIcon size={24} />}
         </button>
         <button
-          className="w-16 h-16 grid place-items-center rounded-full bg-red-500 hover:bg-red-400 text-white text-3xl shadow-lg shadow-red-500/30"
+          className="w-16 h-16 grid place-items-center rounded-full bg-red-500 hover:bg-red-400 active:bg-red-600 text-white shadow-lg shadow-red-500/30 transition-colors"
           onClick={finish}
           aria-label="End call"
         >
-          📞
+          <PhoneOffIcon size={27} />
         </button>
       </div>
       <p className="mt-3 text-xs text-slate-500">Free tier: about 20 live sessions a day.</p>
