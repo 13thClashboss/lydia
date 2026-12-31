@@ -3,7 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import Orb from './Orb';
 import LiveCall, { CallTurn } from './LiveCall';
-import { SettingsScreen, Wizard } from './Settings';
+import { SettingsScreen, SettingsTab } from './Settings';
 import {
   chatWithFallback,
   hasUsableChatProvider,
@@ -64,6 +64,11 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('providers');
+  const openSettings = useCallback((tab: SettingsTab = 'providers') => {
+    setSettingsTab(tab);
+    setShowSettings(true);
+  }, []);
   const [showChats, setShowChats] = useState(false);
   const [recording, setRecording] = useState(false);
   const [inCall, setInCall] = useState(false);
@@ -163,8 +168,7 @@ export default function App() {
       const text = rawText.trim();
       if (!text || busy) return;
       if (!hasUsableChatProvider(settingsRef.current)) {
-        setNotice('Add a provider first so I have a brain — tap the gear, then Providers. Gemini is free, or connect one you already use.');
-        setShowSettings(true);
+        setNotice('Set up a provider to start chatting — use the card above, or tap the gear, then Providers.');
         return;
       }
       stopSpeaking();
@@ -517,17 +521,34 @@ export default function App() {
           <div className="fade-up text-center pt-4 px-2">
             <p className="text-xl font-semibold leading-snug">{settings.character.greeting}</p>
             {!hasProvider && (
-              <div className="mt-5">
-                <p className="text-slate-300 text-[15px] leading-relaxed">
-                  I need a provider to think with — Gemini is free, or connect one you
-                  already use. It takes about a minute.
+              <div className="mt-5 mx-auto max-w-md rounded-3xl border border-blue-500/25 bg-night-850/80 px-5 py-5 text-left fade-up">
+                <p className="font-semibold text-[16px]">Set up a provider to start chatting</p>
+                <p className="mt-1.5 text-slate-300 text-sm leading-relaxed">
+                  I need a brain to think with. Free options take about a minute — no
+                  card, and your keys stay on this device.
                 </p>
-                <button
-                  className="mt-3 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-semibold px-5 py-3"
-                  onClick={() => setSettings((s) => ({ ...s, onboarded: false }))}
-                >
-                  Add a provider to start chatting
-                </button>
+                <div className="mt-4 flex flex-col gap-2">
+                  <button
+                    className="rounded-2xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-semibold px-5 py-3 transition-colors"
+                    onClick={() => openSettings('providers')}
+                  >
+                    Add a free provider
+                  </button>
+                  {isNativeApp() && (
+                    <button
+                      className="rounded-2xl border border-blue-400/40 text-sky-200 font-semibold px-5 py-3 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
+                      onClick={() => openSettings('local')}
+                    >
+                      Download on-device model
+                    </button>
+                  )}
+                  <button
+                    className="rounded-2xl border border-blue-400/40 text-sky-200 font-semibold px-5 py-3 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
+                    onClick={() => openSettings('providers')}
+                  >
+                    Add a Gemini key
+                  </button>
+                </div>
               </div>
             )}
             {canInstall && (
@@ -633,7 +654,7 @@ export default function App() {
             className="flex-1 bg-transparent outline-none resize-none max-h-32 py-2.5 px-1 text-[16px] placeholder:text-slate-500"
             rows={1}
             value={input}
-            placeholder={recording ? 'Listening…' : `Message ${settings.character.name}…`}
+            placeholder={recording ? 'Listening…' : hasProvider ? `Message ${settings.character.name}…` : 'Set up a provider above to start chatting…'}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -749,16 +770,10 @@ export default function App() {
           onClose={() => setShowSettings(false)}
           onWipe={wipe}
           onImport={importBackup}
+          initialTab={settingsTab}
         />
       )}
 
-      {!settings.onboarded && (
-        <Wizard
-          settings={settings}
-          onChange={setSettings}
-          onDone={() => setSettings((s) => ({ ...s, onboarded: true }))}
-        />
-      )}
     </div>
   );
 }

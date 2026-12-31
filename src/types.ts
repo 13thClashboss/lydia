@@ -198,20 +198,31 @@ export const OPENAI_PRESETS: OpenAiPreset[] = [
 
 export function defaultSettings(): Settings {
   const geminiId = uid();
+  const kiloId = uid();
+  const kilo = OPENAI_PRESETS[0]; // Kilo Gateway — free, no key
   return {
+    // Beginner defaults: works out of the box with zero setup. Kilo chat
+    // (no key), device Google voice out, device listening in — all free.
+    // Gemini lanes sit behind them for when a key is added. Existing users'
+    // saved settings are never touched by this.
     providers: [
+      { id: kiloId, name: 'Kilo Gateway', type: 'openai', baseUrl: kilo.baseUrl, apiKey: '' },
       { id: geminiId, name: 'Gemini', type: 'gemini', baseUrl: '', apiKey: '' },
     ],
     roles: {
       chat: [
+        { providerId: kiloId, model: kilo.model },
         { providerId: geminiId, model: 'gemini-4-hydrogen' },
         { providerId: geminiId, model: 'gemini-3.8-flash' },
       ],
       tts: [
-        { providerId: geminiId, model: 'gemini-3.8-flash-tts' },
         { providerId: DEVICE_TTS_ID, model: '' },
+        { providerId: geminiId, model: 'gemini-3.8-flash-tts' },
       ],
-      stt: [{ providerId: geminiId, model: 'gemini-transcribe-1' }],
+      stt: [
+        { providerId: DEVICE_STT_ID, model: '' },
+        { providerId: geminiId, model: 'gemini-transcribe-1' },
+      ],
     },
     character: { name: 'Lydia', personality: DEFAULT_PERSONALITY, greeting: DEFAULT_GREETING },
     voiceName: 'Kore',
