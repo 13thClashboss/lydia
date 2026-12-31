@@ -46,26 +46,37 @@ export function unlockSpeech() {
  * Android phones. Free and on-device: using them costs no Gemini API quota
  * (they're a different thing from the Gemini cloud voices).
  */
-export const isGoogleVoice = (v: SpeechSynthesisVoice) => /google/i.test(v.name);
+export const isGoogleVoice = (v: SpeechSynthesisVoice) => /google/i.test(v?.name ?? '');
 
-/** English device voices, friendly female ones first. May be empty until voices load. */
+/**
+ * English device voices, friendly female ones first. May be empty until voices load.
+ * NOTE: on Android, hasDeviceTts() is true via the native plugin even when the
+ * WebView has no speechSynthesis at all — never dereference it unguarded, or
+ * any screen that lists voices (Settings → Models & Voice) crashes to blank.
+ */
 export function getDeviceVoices(): SpeechSynthesisVoice[] {
-  if (!hasDeviceTts()) return [];
-  const all = window.speechSynthesis.getVoices();
-  const english = all.filter((v) => /^en([-_]|$)/i.test(v.lang));
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+  let all: SpeechSynthesisVoice[] = [];
+  try {
+    all = window.speechSynthesis.getVoices() ?? [];
+  } catch {
+    return [];
+  }
+  const english = all.filter((v) => /^en([-_]|$)/i.test(v?.lang ?? ''));
   const list = english.length ? english : all;
   const score = (v: SpeechSynthesisVoice) =>
     (isGoogleVoice(v) ? 0 : 4) +
-    (/en[-_]US/i.test(v.lang) ? 0 : 2) +
-    (/female|zira|samantha|aria|jenny|google us english/i.test(v.name) ? 0 : 1);
-  return [...list].sort((a, b) => score(a) - score(b) || a.name.localeCompare(b.name));
+    (/en[-_]US/i.test(v?.lang ?? '') ? 0 : 2) +
+    (/female|zira|samantha|aria|jenny|google us english/i.test(v?.name ?? '') ? 0 : 1);
+  return [...list].sort((a, b) => score(a) - score(b) || (a?.name ?? '').localeCompare(b?.name ?? ''));
 }
 
 /** Resolve once the voice list is populated (it loads async on Android/Chrome). */
 export function whenVoicesReady(): Promise<SpeechSynthesisVoice[]> {
   return new Promise((resolve) => {
     const now = getDeviceVoices();
-    if (now.length || !hasDeviceTts()) return resolve(now);
+    if (now.length || typeof window === 'undefined' || !('speechSynthesis' in window))
+      return resolve(now);
     const done = () => resolve(getDeviceVoices());
     window.speechSynthesis.addEventListener('voiceschanged', done, { once: true });
     setTimeout(done, 1500);

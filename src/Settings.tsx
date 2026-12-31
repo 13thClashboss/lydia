@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { Component, createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   DEVICE_STT_ID,
   DEVICE_TTS_ID,
@@ -158,6 +158,44 @@ async function fetchProviderModels(provider: Provider): Promise<string[]> {
   });
 }
 
+
+/** Per-tab safety net: a crash in one settings tab shows a message, not a blank page. */
+class TabErrorBoundary extends Component<
+  { label: string; children: React.ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch(error: Error) {
+    console.error(`Settings tab "${this.props.label}" crashed:`, error);
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-4">
+          <h3 className="font-bold text-red-200">{this.props.label} hit a snag</h3>
+          <p className={hintCls + ' mt-1'}>
+            This page failed to load, but your chats and other settings are fine. Try another
+            tab, or close and reopen Settings. If it keeps happening, screenshot this message.
+          </p>
+          <p className="mt-2 text-xs text-red-300/80 break-words">
+            {String(this.state.error?.message ?? this.state.error)}
+          </p>
+          <button
+            className={btnGhost + ' mt-3'}
+            onClick={() => this.setState({ error: null })}
+          >
+            Try again
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 /* ---------------- Settings ---------------- */
 
 export type SettingsTab = 'providers' | 'local' | 'roles' | 'character' | 'memory' | 'data';
@@ -222,14 +260,16 @@ export function SettingsScreen({
       </div>
       <div className="flex-1 overflow-y-auto px-4 pb-10">
         <div className="max-w-2xl mx-auto min-w-0">
-          {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
-          {tab === 'local' && <LocalModelTab settings={settings} onChange={onChange} />}
-          {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
-          {tab === 'character' && <CharacterTab settings={settings} onChange={onChange} />}
-          {tab === 'memory' && <MemoryTab memories={memories} onMemories={onMemories} />}
-          {tab === 'data' && (
-            <DataTab settings={settings} memories={memories} onWipe={onWipe} onImport={onImport} />
-          )}
+          <TabErrorBoundary key={tab} label={tabs.find((t) => t.id === tab)?.label ?? 'Settings'}>
+            {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
+            {tab === 'local' && <LocalModelTab settings={settings} onChange={onChange} />}
+            {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
+            {tab === 'character' && <CharacterTab settings={settings} onChange={onChange} />}
+            {tab === 'memory' && <MemoryTab memories={memories} onMemories={onMemories} />}
+            {tab === 'data' && (
+              <DataTab settings={settings} memories={memories} onWipe={onWipe} onImport={onImport} />
+            )}
+          </TabErrorBoundary>
         </div>
       </div>
     </div>
@@ -1108,7 +1148,7 @@ function LocalVoicesSection({
       </div>
       <label className="block mt-3">
         <span className="text-sm font-semibold text-slate-200">
-          Local voice speed — {(settings.localVoiceSpeed ?? 1).toFixed(2)}×
+          Local voice speed — {(Number(settings.localVoiceSpeed) || 1).toFixed(2)}×
         </span>
         <input
           type="range"
@@ -1371,7 +1411,7 @@ function RolesTab({
             </div>
             <label className="block">
               <span className="text-sm font-semibold text-slate-200">
-                Speed — {settings.deviceVoiceRate.toFixed(2)}×
+                Speed — {(Number(settings.deviceVoiceRate) || 1).toFixed(2)}×
               </span>
               <input
                 type="range"
@@ -1388,7 +1428,7 @@ function RolesTab({
             </label>
             <label className="block">
               <span className="text-sm font-semibold text-slate-200">
-                Pitch — {settings.deviceVoicePitch.toFixed(2)}×
+                Pitch — {(Number(settings.deviceVoicePitch) || 1).toFixed(2)}×
               </span>
               <input
                 type="range"

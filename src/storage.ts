@@ -2,7 +2,10 @@ import {
   Chat,
   DEFAULT_GREETING,
   DEFAULT_PERSONALITY,
+  Lane,
   Memory,
+  Provider,
+  Role,
   Settings,
   defaultSettings,
 } from './types';
@@ -39,51 +42,117 @@ function save(key: string, value: unknown) {
   }
 }
 
-export const loadSettings = (): Settings => {
-  const s = load<Settings>(KEYS.settings, defaultSettings);
-  // Merge with defaults so older saves don't break when new fields appear.
-  // Saved providers/keys/chats always win over defaults — nothing is wiped.
+const asString = (v: unknown, fallback = ''): string =>
+  typeof v === 'string' ? v : fallback;
+const asNumber = (v: unknown, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+const asBool = (v: unknown, fallback: boolean): boolean =>
+  typeof v === 'boolean' ? v : fallback;
+
+/**
+ * Turn anything that claims to be Settings (old save, restored backup,
+ * hand-edited JSON) into a complete, safe Settings object. Every field is
+ * type-checked and falls back to the default when missing/wrong, so a stale
+ * or partial save can never crash a screen (e.g. Models & Voice reading
+ * deviceVoiceRate.toFixed() or roles.tts.some() on undefined).
+ */
+export function normalizeSettings(raw: unknown): Settings {
+  const s = (raw && typeof raw === 'object' ? raw : {}) as Partial<Settings>;
   const d = defaultSettings();
-  const character = { ...d.character, ...(s.character ?? {}) };
+
+  const character = {
+    name: asString(s.character?.name, d.character.name) || d.character.name,
+    personality: asString(s.character?.personality, d.character.personality),
+    greeting: asString(s.character?.greeting, d.character.greeting),
+  };
   if (isOldPersonalizedPersonality(character.personality)) {
     character.personality = DEFAULT_PERSONALITY;
   }
   if (isOldPersonalizedGreeting(character.greeting)) {
     character.greeting = DEFAULT_GREETING;
   }
-  const providers = (s.providers ?? d.providers).map((p) => ({
-    ...p,
-    // Pasted keys often carry stray spaces/newlines — clean them on load.
-    apiKey: (p.apiKey ?? '').trim(),
-    baseUrl: (p.baseUrl ?? '').trim(),
-  }));
-  return {
-    ...d,
-    ...s,
-    // Old "speak replies" toggle -> reply style (on meant always speak).
-    replyStyle: s.replyStyle ?? (s.speakReplies ? 'always' : 'match'),
-    // Smart routing is new — old saves don't have it, default it ON.
-    smartRouting: s.smartRouting ?? true,
-    // Local voices / call mode are new — old saves get the defaults.
-    kokoroVoice: s.kokoroVoice ?? d.kokoroVoice,
-    localVoiceSpeed: s.localVoiceSpeed ?? d.localVoiceSpeed,
-    callMode: s.callMode ?? d.callMode,
-    providers,
-    roles: { ...d.roles, ...(s.roles ?? {}) },
-    character,
+
+  const providers: Provider[] = (Array.isArray(s.providers) ? s.providers : d.providers)
+    .filter((p) => p && typeof p === 'object')
+    .map((p) => ({
+      id: asString(p.id),
+      name: asString(p.name, 'Provider'),
+      type: p.type === 'gemini' ? ('gemini' as const) : ('openai' as const),
+      // Pasted keys/addresses often carry stray spaces/newlines — clean them.
+      baseUrl: asString(p.baseUrl).trim(),
+      apiKey: asString(p.apiKey).trim(),
+    }))
+    .filter((p) => p.id !== '');
+
+  const cleanLanes = (v: unknown, fallback: Lane[]): Lane[] =>
+    Array.isArray(v)
+      ? v
+          .filter((l) => l && typeof l === 'object')
+          .map((l) => ({
+            providerId: asString((l as Lane).providerId),
+            model: asString((l as Lane).model),
+          }))
+      : fallback;
+  const roles: Record<Role, Lane[]> = {
+    chat: cleanLanes(s.roles?.chat, d.roles.chat),
+    tts: cleanLanes(s.roles?.tts, d.roles.tts),
+    stt: cleanLanes(s.roles?.stt, d.roles.stt),
   };
-};
+
+  return {
+    providers,
+    roles,
+    character,
+    voiceName: asString(s.voiceName, d.voiceName) || d.voiceName,
+    speakReplies: asBool(s.speakReplies, d.speakReplies),
+    // Old "speak replies" toggle -> reply style (on meant always speak).
+    replyStyle:
+      s.replyStyle === 'always' || s.replyStyle === 'never' || s.replyStyle === 'match'
+        ? s.replyStyle
+        : s.speakReplies
+          ? 'always'
+          : 'match',
+    deviceVoiceName: asString(s.deviceVoiceName),
+    onboarded: asBool(s.onboarded, d.onboarded),
+    localFirst: asBool(s.localFirst, d.localFirst),
+    localTier:
+      s.localTier === 'low' || s.localTier === 'mid' || s.localTier === 'high'
+        ? s.localTier
+        : d.localTier,
+    deviceVoiceRate: asNumber(s.deviceVoiceRate, d.deviceVoiceRate),
+    deviceVoicePitch: asNumber(s.deviceVoicePitch, d.deviceVoicePitch),
+    // Smart routing / local voices / call mode are newer — old saves get defaults.
+    smartRouting: asBool(s.smartRouting, true),
+    kokoroVoice: asNumber(s.kokoroVoice, d.kokoroVoice),
+    localVoiceSpeed: asNumber(s.localVoiceSpeed, d.localVoiceSpeed),
+    callMode:
+      s.callMode === 'auto' || s.callMode === 'local' || s.callMode === 'gemini'
+        ? s.callMode
+        : d.callMode,
+  };
+}
+
+export const loadSettings = (): Settings =>
+  normalizeSettings(load<unknown>(KEYS.settings, () => null));
 export const saveSettings = (s: Settings) => save(KEYS.settings, s);
 
-export const loadChats = (): Chat[] => load<Chat[]>(KEYS.chats, () => []);
+export const loadChats = (): Chat[] => {
+  const chats = load<unknown>(KEYS.chats, () => []);
+  return Array.isArray(chats) ? (chats as Chat[]) : [];
+};
 export const saveChats = (c: Chat[]) => save(KEYS.chats, c);
 
-export const loadMemories = (): Memory[] =>
-  load<Memory[]>(KEYS.memories, () => []).map((m) => ({
-    ...m,
-    // First build prefixed captured memories with the user's name; genericize.
-    text: m.text.replace(/^\w+ asked to remember:/, 'User asked to remember:'),
-  }));
+export const loadMemories = (): Memory[] => {
+  const memories = load<unknown>(KEYS.memories, () => []);
+  if (!Array.isArray(memories)) return [];
+  return memories
+    .filter((m) => m && typeof m === 'object' && typeof (m as Memory).text === 'string')
+    .map((m) => ({
+      ...(m as Memory),
+      // First build prefixed captured memories with the user's name; genericize.
+      text: (m as Memory).text.replace(/^\w+ asked to remember:/, 'User asked to remember:'),
+    }));
+};
 export const saveMemories = (m: Memory[]) => save(KEYS.memories, m);
 
 export function wipeAll() {

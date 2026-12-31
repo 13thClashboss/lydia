@@ -23,6 +23,7 @@ import {
   loadChats,
   loadMemories,
   loadSettings,
+  normalizeSettings,
   saveChats,
   saveMemories,
   saveSettings,
@@ -540,7 +541,7 @@ export default function App() {
 
   const importBackup = (data: any): boolean => {
     if (!data || data.app !== 'lydia' || !data.settings) return false;
-    setSettings({ ...loadSettings(), ...data.settings, onboarded: true });
+    setSettings({ ...normalizeSettings(data.settings), onboarded: true });
     if (Array.isArray(data.memories)) setMemories(data.memories);
     return true;
   };

@@ -83,8 +83,9 @@ export const localVoiceDownloaded = (engine: LocalVoiceEngine): boolean =>
 
 export async function refreshLocalVoiceState(): Promise<LocalVoiceModelInfo[]> {
   if (!hasLocalVoices()) return [];
-  const { models } = await Native.listModels();
-  downloadedCache = new Set(models.filter((m) => m.downloaded).map((m) => m.engine));
+  const res = await Native.listModels();
+  const models = Array.isArray(res?.models) ? res.models : [];
+  downloadedCache = new Set(models.filter((m) => m?.downloaded).map((m) => m.engine));
   return models;
 }
 
