@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   GEMINI_CHAT_MODELS,
   GEMINI_STT_MODELS,
@@ -14,6 +14,20 @@ import {
 } from './types';
 import { synthesizeSpeech, testProvider } from './api';
 import { isIos, useInstallPrompt } from './pwa';
+import {
+  DeviceInfo,
+  LOCAL_TIERS,
+  LocalModelInfo,
+  LocalTier,
+  cancelLocalDownload,
+  deleteLocalModel,
+  downloadLocalModel,
+  getDeviceInfo,
+  isNativeApp,
+  loadLocalModel,
+  refreshLocalState,
+  unloadLocalModel,
+} from './localModel';
 
 const inputCls =
   'w-full rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5 text-[15px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-400/70';
@@ -378,7 +392,7 @@ export function Wizard({
 
 /* ---------------- Settings ---------------- */
 
-type Tab = 'providers' | 'roles' | 'character' | 'memory' | 'data';
+type Tab = 'providers' | 'local' | 'roles' | 'character' | 'memory' | 'data';
 
 export function SettingsScreen({
   settings,
@@ -400,6 +414,7 @@ export function SettingsScreen({
   const [tab, setTab] = useState<Tab>('providers');
   const tabs: { id: Tab; label: string }[] = [
     { id: 'providers', label: 'Providers' },
+    { id: 'local', label: 'On-device model' },
     { id: 'roles', label: 'Models & Voice' },
     { id: 'character', label: 'Character' },
     { id: 'memory', label: 'Memory' },
@@ -436,6 +451,7 @@ export function SettingsScreen({
       <div className="flex-1 overflow-y-auto px-4 pb-10">
         <div className="max-w-2xl mx-auto">
           {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
+          {tab === 'local' && <LocalModelTab settings={settings} onChange={onChange} />}
           {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
           {tab === 'character' && <CharacterTab settings={settings} onChange={onChange} />}
           {tab === 'memory' && <MemoryTab memories={memories} onMemories={onMemories} />}
@@ -1151,6 +1167,247 @@ function DataTab({
           Delete everything
         </button>
       </section>
+    </div>
+  );
+}
+
+/* ---------------- On-device model (Android app) ---------------- */
+
+const fmtGB = (bytes: number) =>
+  bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
+
+function LocalModelTab({
+  settings,
+  onChange,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+}) {
+  const native = isNativeApp();
+  const [device, setDevice] = useState<DeviceInfo | null>(null);
+  const [models, setModels] = useState<LocalModelInfo[]>([]);
+  const [busyTier, setBusyTier] = useState<LocalTier | null>(null);
+  const [progress, setProgress] = useState<{ tier: LocalTier; percent: number } | null>(null);
+  const [msg, setMsg] = useState('');
+  const [error, setError] = useState('');
+
+  const refresh = async () => {
+    try {
+      setModels(await refreshLocalState());
+    } catch {
+      /* native bridge unavailable */
+    }
+  };
+
+  useEffect(() => {
+    if (!native) return;
+    getDeviceInfo().then(setDevice);
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [native]);
+
+  if (!native) {
+    return (
+      <div className="space-y-4">
+        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+          <h3 className="font-bold">🧠 A brain that lives on your phone</h3>
+          <p className={hintCls}>
+            The Android app can download an AI model that runs entirely on your phone —
+            free forever, private, and it works with no internet and no API key. Chat and
+            voice chat use it first, and your cloud providers become the backup for hard
+            questions and live calls.
+          </p>
+          <p className={hintCls}>
+            You're using the web version right now, and browsers can't run these models.
+            Install the Android app to unlock this. The three sizes:
+          </p>
+          <ul className="space-y-2">
+            {LOCAL_TIERS.map((t) => (
+              <li key={t.tier} className="rounded-xl bg-night-900 border border-blue-500/15 p-3">
+                <span className="font-semibold">
+                  {t.label} — {t.modelName}
+                </span>{' '}
+                <span className="text-slate-400 text-sm">({t.size} download)</span>
+                <p className={hintCls + ' mt-0.5'}>{t.blurb}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+    );
+  }
+
+  const download = async (tier: LocalTier) => {
+    setError('');
+    setMsg('');
+    setBusyTier(tier);
+    setProgress({ tier, percent: 0 });
+    try {
+      await downloadLocalModel(tier, (percent) => setProgress({ tier, percent }));
+      setMsg('Downloaded. Loading it into memory…');
+      const backend = await loadLocalModel(tier);
+      onChange({ ...settings, localTier: tier, localFirst: true });
+      setMsg(
+        `Ready — running on your phone's ${backend === 'gpu' ? 'GPU' : 'CPU'}. ` +
+          'She now thinks on-device first and only uses the cloud as backup.',
+      );
+    } catch (e: any) {
+      setError(e?.message ?? 'Download failed. Check your connection and try again.');
+    } finally {
+      setBusyTier(null);
+      setProgress(null);
+      refresh();
+    }
+  };
+
+  const load = async (tier: LocalTier) => {
+    setError('');
+    setBusyTier(tier);
+    try {
+      const backend = await loadLocalModel(tier);
+      onChange({ ...settings, localTier: tier });
+      setMsg(`Loaded — running on the ${backend === 'gpu' ? 'GPU' : 'CPU'}.`);
+    } catch (e: any) {
+      setError(e?.message ?? 'Could not load the model.');
+    } finally {
+      setBusyTier(null);
+      refresh();
+    }
+  };
+
+  const unload = async () => {
+    await unloadLocalModel();
+    setMsg('Unloaded — that frees up memory. It reloads automatically when needed.');
+    refresh();
+  };
+
+  const remove = async (tier: LocalTier, modelName: string) => {
+    if (!confirm(`Delete ${modelName} from this phone? You can download it again anytime.`)) return;
+    setBusyTier(tier);
+    try {
+      await deleteLocalModel(tier);
+      setMsg(`${modelName} deleted.`);
+    } catch (e: any) {
+      setError(e?.message ?? 'Could not delete the model.');
+    } finally {
+      setBusyTier(null);
+      refresh();
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <p className={hintCls}>
+        Download an AI brain that runs entirely on this phone — free forever, private,
+        works offline, no API key. When it's on, Lydia thinks on-device first and your
+        cloud providers become the backup for hard questions and live calls.
+        {device &&
+          ` This phone (${device.model}, ${device.totalRamGB} GB RAM) is best matched to the ${
+            LOCAL_TIERS.find((t) => t.tier === device.recommendedTier)?.label
+          } size.`}
+      </p>
+
+      <label className="flex items-center justify-between gap-3 cursor-pointer rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <span>
+          <span className="font-semibold block">Use on-device model first</span>
+          <span className={hintCls}>
+            Chat and voice chat run on the phone. If the model can't answer, she
+            automatically falls back to your cloud providers.
+          </span>
+        </span>
+        <input
+          type="checkbox"
+          className="w-6 h-6 accent-blue-600 shrink-0"
+          checked={settings.localFirst}
+          onChange={(e) => onChange({ ...settings, localFirst: e.target.checked })}
+        />
+      </label>
+
+      {msg && <p className="text-sm text-emerald-300 bg-emerald-500/10 rounded-xl px-3 py-2">{msg}</p>}
+      {error && <p className="text-sm text-red-300 bg-red-500/10 rounded-xl px-3 py-2">{error}</p>}
+
+      {LOCAL_TIERS.map((t) => {
+        const info = models.find((m) => m.tier === t.tier);
+        const recommended = device?.recommendedTier === t.tier;
+        const downloading = progress?.tier === t.tier;
+        return (
+          <section key={t.tier} className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-bold">
+                {t.label} — {t.modelName}
+              </h3>
+              {recommended && (
+                <span className="text-xs font-bold rounded-full bg-emerald-500/20 text-emerald-200 px-2.5 py-1">
+                  Best for this phone
+                </span>
+              )}
+              {info?.loaded && (
+                <span className="text-xs font-bold rounded-full bg-blue-600/30 text-sky-200 px-2.5 py-1">
+                  Loaded · {info.backend === 'gpu' ? 'GPU' : 'CPU'}
+                </span>
+              )}
+              {settings.localTier === t.tier && info?.downloaded && (
+                <span className="text-xs font-bold rounded-full bg-slate-500/25 text-slate-200 px-2.5 py-1">
+                  Selected
+                </span>
+              )}
+            </div>
+            <p className={hintCls}>
+              {t.blurb} Download size {info ? fmtGB(info.sizeBytes) : t.size} — Wi-Fi recommended.
+            </p>
+            {downloading && (
+              <div>
+                <div className="h-2.5 rounded-full bg-night-900 overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 transition-all"
+                    style={{ width: `${progress?.percent ?? 0}%` }}
+                  />
+                </div>
+                <p className={hintCls + ' mt-1'}>
+                  Downloading… {progress?.percent ?? 0}% — you can leave this screen; it
+                  keeps going while the app is open, and resumes if interrupted.
+                </p>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2.5">
+              {!info?.downloaded && !downloading && (
+                <button className={btnPrimary} disabled={busyTier !== null} onClick={() => download(t.tier)}>
+                  ⬇ Download {t.size}
+                </button>
+              )}
+              {downloading && (
+                <button className={btnGhost} onClick={() => cancelLocalDownload()}>
+                  Cancel download
+                </button>
+              )}
+              {info?.downloaded && !info.loaded && (
+                <button className={btnPrimary} disabled={busyTier !== null} onClick={() => load(t.tier)}>
+                  {busyTier === t.tier ? 'Loading…' : 'Load & use this one'}
+                </button>
+              )}
+              {info?.loaded && (
+                <button className={btnGhost} onClick={unload}>
+                  Unload
+                </button>
+              )}
+              {info?.downloaded && (
+                <button
+                  className="rounded-xl border border-red-500/40 text-red-200 px-4 py-2.5 font-medium disabled:opacity-50"
+                  disabled={busyTier !== null}
+                  onClick={() => remove(t.tier, t.modelName)}
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          </section>
+        );
+      })}
+      <p className={hintCls}>
+        Honest expectations: on-device models are great at chat, commands, and everyday
+        questions, and okay at small code snippets. For heavy coding or deep reasoning,
+        the cloud backup lanes still win — that's why both exist.
+      </p>
     </div>
   );
 }

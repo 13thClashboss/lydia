@@ -1,4 +1,5 @@
 import { GEMINI_BASE, Lane, Message, Provider, Settings } from './types';
+import { chatLocal, isNativeApp, tierLabel } from './localModel';
 
 export interface ChatTurn {
   role: 'user' | 'assistant';
@@ -61,6 +62,7 @@ const cleanBase = (p: Provider) => (p.baseUrl ?? '').trim().replace(/\/+$/, '');
 
 /** True when at least one chat lane points at a provider that could answer. */
 export function hasUsableChatProvider(settings: Settings): boolean {
+  if (settings.localFirst && isNativeApp()) return true;
   return settings.roles.chat.some((lane) => {
     const p = settings.providers.find((x) => x.id === lane.providerId);
     if (!p) return false;
@@ -190,10 +192,29 @@ export async function chatWithFallback(
   const lanes = settings.roles.chat.filter((l) =>
     settings.providers.some((p) => p.id === l.providerId),
   );
-  if (lanes.length === 0) {
+  if (lanes.length === 0 && !(settings.localFirst && isNativeApp())) {
     throw new Error('No chat provider is set up yet. Open Settings → Providers and add one.');
   }
   let lastError: Error | null = null;
+  // On-device brain first (Android app): free, private, works offline.
+  // If it fails before producing text, cloud lanes below take over.
+  if (settings.localFirst && isNativeApp()) {
+    let gotText = false;
+    try {
+      const text = await chatLocal(settings.localTier, system, turns, (t) => {
+        gotText = true;
+        onChunk(t);
+      }, signal);
+      return { text, laneLabel: tierLabel(settings.localTier), usedFallback: false };
+    } catch (e: any) {
+      if (signal.aborted) throw e;
+      lastError = e instanceof Error ? e : new Error(String(e));
+      if (gotText || lanes.length === 0) throw lastError;
+      const next = lanes[0];
+      const nextProvider = settings.providers.find((p) => p.id === next.providerId);
+      onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model}`);
+    }
+  }
   for (let i = 0; i < lanes.length; i++) {
     const lane = lanes[i];
     const provider = settings.providers.find((p) => p.id === lane.providerId)!;
@@ -213,7 +234,7 @@ export async function chatWithFallback(
           ? await geminiChat(provider, lane.model, system, turns, wrapped, signal)
           : await openAiChat(provider, lane.model, system, turns, wrapped, signal);
       if (!text.trim()) throw new Error('The model sent back an empty reply.');
-      return { text, laneLabel: label, usedFallback: i > 0 };
+      return { text, laneLabel: label, usedFallback: i > 0 || lastError !== null };
     } catch (e: any) {
       if (signal.aborted) throw e;
       lastError = e instanceof Error ? e : new Error(String(e));

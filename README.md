@@ -6,9 +6,11 @@ mobile-first. No subscription, no ads, no account — it runs on API keys the us
 owns, stored only on their device.
 
 This is the shared web core: it installs as a **PWA** (progressive web app) from
-any HTTPS host, and the same code can later be wrapped with **Capacitor** for an
-Android APK and **Tauri** for a Windows app (hence `base: './'` — relative asset
-paths everywhere, so it works hosted at any path).
+any HTTPS host, and the same code is wrapped with **Capacitor** for the Android
+app in `android/` (hence `base: './'` — relative asset paths everywhere, so it
+works hosted at any path). The Android app adds the big one: an **on-device AI
+model** (LiteRT-LM) that runs entirely on the phone — free, private, offline,
+no API key. Windows via Tauri is still planned.
 
 ## Install it as an app (PWA)
 
@@ -44,9 +46,10 @@ The setup wizard offers three paths — nothing is forced:
 
 - **Google Gemini (free):** step-by-step to a free key from
   https://aistudio.google.com/apikey (no credit card), paste, live test.
-- **Another provider:** presets for OpenRouter and Groq, plus any
-  OpenAI-compatible address (including a local proxy on your own computer;
-  key can be blank for local setups).
+- **Another provider:** free presets (Kilo — no key at all — OpenRouter,
+  Requesty, NVIDIA NIM, Groq, Cloudflare), plus any OpenAI-compatible address
+  (including a local proxy on your own computer; key can be blank for local
+  setups).
 - **Skip:** explore the app first; add a provider anytime in
   Settings → Providers. Chatting unlocks as soon as one provider is connected.
 
@@ -55,10 +58,12 @@ some newer keys are rejected by) and show the provider's actual error message
 in plain English when something fails. Keys are trimmed of stray whitespace
 and stored only in the device's localStorage.
 
-Settings (gear icon): Providers (add/remove/test), Models & Voice (ordered
-fallback chains per role — chat, voice out, voice in — plus voice picker with
-test button), Character (name/personality/greeting), Memory (view/edit/delete),
-Your Data (install, backup/restore, wipe).
+Settings (gear icon): Providers (add/remove/test, one-tap free providers),
+On-device model (Android app: download/load the phone-local brain), Models &
+Voice (ordered fallback chains per role — chat, voice out, voice in — plus
+voice picker with test button), Character (name/personality/greeting), Memory
+(view/edit/delete), Your Data (install, backup/restore, wipe). The 📞 button
+starts a live voice call (Gemini Live, free tier ~20 sessions/day).
 
 ## Defaults (Dec 2026, all editable in Settings)
 
@@ -82,19 +87,52 @@ Your Data (install, backup/restore, wipe).
 - `src/storage.ts` — localStorage persistence with settings migration
   (saved keys/chats are never clobbered by new defaults)
 - `src/types.ts` — shared types, model/voice catalogs, provider presets, defaults
+- `src/localModel.ts` — bridge to the native on-device model plugin (Android)
+- `src/LiveCall.tsx` — Gemini Live voice-call mode
+- `android/` — Capacitor Android app; `LocalModelPlugin.kt` is the LiteRT-LM
+  native plugin (download/load/stream chat)
 - `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` — PWA pieces
 
-## Later: native wraps
+## Android app + on-device models
+
+The Android app (`android/`, Capacitor, appId `app.lydia.assistant`) is the
+same web core plus a native `LocalModel` plugin wrapping **LiteRT-LM**. In
+Settings → **On-device model** the user downloads one tier (Wi-Fi
+recommended; downloads resume if interrupted) and it becomes the default
+brain — chat and voice chat run on the phone, cloud providers become the
+fallback for hard questions and live calls:
+
+| Tier | Model | Download | For |
+|---|---|---|---|
+| Light | Qwen3 0.6B (int4) | ~330 MB | Older phones, 4–6 GB RAM |
+| Balanced | Gemma 4 E2B | ~2.3 GB | 8 GB+ RAM; chat + image/audio understanding |
+| Powerful | Gemma 4 E4B | ~3.2 GB | Flagships, 12 GB+ RAM |
+
+Models come from the `litert-community` Hugging Face repos and are stored in
+the app's private storage. GPU backend first, CPU fallback. The web/PWA
+version shows the same screen with an explanation (browsers can't run these
+models).
+
+### Get the APK (no Android Studio needed)
+
+GitHub Actions builds it: repo → **Actions** → **Build Lydia Android APK** →
+latest run → **Artifacts** → download `lydia-debug-apk`, unzip, and install
+`lydia-debug.apk` on the phone (allow "install unknown apps" for your
+browser/files app when Android asks). It's a debug-signed build — perfect for
+personal use and testing; a Play Store release would need a signed release
+build later.
+
+### Build it yourself
 
 ```bash
-npm install @capacitor/core @capacitor/cli @capacitor/android
-npx cap init Lydia app.lydia.assistant --web-dir=dist
+npm install
 npm run build
-npx cap add android
-npx cap sync
-npx cap open android   # build/sign the APK in Android Studio
+npx cap sync android
+cd android && ./gradlew assembleDebug   # APK in app/build/outputs/apk/debug/
+# or: npx cap open android  (Android Studio)
 ```
 
-Then: move API keys to Android Keystore-backed secure storage, add mic
-permission strings, and test voice on a real device. Windows via Tauri wraps
-the same `dist/`.
+Needs JDK 21 and the Android SDK. Still to do for a polished release: move
+API keys to Android Keystore-backed secure storage, signed release build,
+test voice + local model on a real device. Windows via Tauri wraps the same
+`dist/`.

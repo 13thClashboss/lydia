@@ -33,6 +33,10 @@ export interface Settings {
   /** Speak replies out loud automatically. */
   speakReplies: boolean;
   onboarded: boolean;
+  /** Android app only: try the downloaded on-device model before cloud lanes. */
+  localFirst: boolean;
+  /** Which on-device tier to use: 'low' | 'mid' | 'high'. */
+  localTier: 'low' | 'mid' | 'high';
 }
 
 export interface Message {
@@ -171,5 +175,7 @@ export function defaultSettings(): Settings {
     voiceName: 'Kore',
     speakReplies: false,
     onboarded: false,
+    localFirst: false,
+    localTier: 'mid',
   };
 }

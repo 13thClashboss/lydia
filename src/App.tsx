@@ -6,6 +6,7 @@ import LiveCall, { CallTurn } from './LiveCall';
 import { SettingsScreen, Wizard } from './Settings';
 import { chatWithFallback, hasUsableChatProvider, synthesizeSpeech, transcribeAudio } from './api';
 import { useInstallPrompt } from './pwa';
+import { ensureLocalReady, isNativeApp } from './localModel';
 import {
   loadChats,
   loadMemories,
@@ -71,6 +72,17 @@ export default function App() {
   memoriesRef.current = memories;
 
   useEffect(() => saveSettings(settings), [settings]);
+
+  // Android app: warm up the on-device brain so the first reply is instant.
+  useEffect(() => {
+    const s = settingsRef.current;
+    if (isNativeApp() && s.localFirst) {
+      ensureLocalReady(s.localTier).catch(() => {
+        /* not downloaded yet — Settings → On-device model explains */
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useEffect(() => saveChats(chats), [chats]);
   useEffect(() => saveMemories(memories), [memories]);
 
