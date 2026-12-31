@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   GEMINI_CHAT_MODELS,
   GEMINI_STT_MODELS,
@@ -9,6 +9,8 @@ import {
   OPENAI_PRESETS,
   Provider,
   Role,
+  keyUrlForProvider,
+  presetForProvider,
   Settings,
   uid,
 } from './types';
@@ -38,11 +40,79 @@ const btnPrimary =
 const btnGhost =
   'rounded-xl border border-blue-500/30 text-slate-200 hover:bg-blue-500/10 px-4 py-2.5 font-medium disabled:opacity-50';
 
+/* ---------------- Toast ("Added Kilo Gateway") ---------------- */
+
+const ToastContext = createContext<(msg: string) => void>(() => {});
+const useToast = () => useContext(ToastContext);
+
+function ToastProvider({ children }: { children: React.ReactNode }) {
+  const [toast, setToast] = useState<{ id: number; msg: string } | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const show = useCallback((msg: string) => {
+    if (timer.current) clearTimeout(timer.current);
+    setToast({ id: Date.now(), msg });
+    timer.current = setTimeout(() => setToast(null), 2500);
+  }, []);
+  return (
+    <ToastContext.Provider value={show}>
+      {children}
+      {toast && (
+        <div
+          key={toast.id}
+          role="status"
+          className="fade-up fixed left-1/2 -translate-x-1/2 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[70] max-w-[92vw] rounded-full bg-emerald-600 text-white font-semibold text-sm px-5 py-3 shadow-lg shadow-emerald-950/50 text-center"
+        >
+          ✓ {toast.msg}
+        </div>
+      )}
+    </ToastContext.Provider>
+  );
+}
+
+/** "Get API key" link — opens the provider's exact key page in a new tab / external browser. */
+function GetKeyLink({ url, label = 'Get API key ↗' }: { url: string; label?: string }) {
+  return (
+    <a
+      className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-200 text-sm font-semibold px-3.5 py-1.5 hover:bg-sky-500/25"
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+    >
+      🔑 {label}
+    </a>
+  );
+}
+
 function modelSuggestions(provider: Provider | undefined, role: Role): string[] {
-  if (!provider || provider.type !== 'gemini') return [];
-  if (role === 'chat') return GEMINI_CHAT_MODELS;
-  if (role === 'tts') return GEMINI_TTS_MODELS;
-  return GEMINI_STT_MODELS;
+  if (!provider) return [];
+  if (provider.type === 'gemini') {
+    if (role === 'chat') return GEMINI_CHAT_MODELS;
+    if (role === 'tts') return GEMINI_TTS_MODELS;
+    return GEMINI_STT_MODELS;
+  }
+  return presetForProvider(provider)?.models ?? [];
+}
+
+/** Ask an OpenAI-style provider for its live model list (works keyless for Kilo/OpenRouter). */
+async function fetchProviderModels(provider: Provider): Promise<string[]> {
+  const base = provider.baseUrl.trim().replace(/\/+$/, '');
+  if (!base || base.includes('YOUR_ACCOUNT_ID') || base.includes('your-pc')) return [];
+  const res = await fetch(`${base}/models`, {
+    headers: provider.apiKey.trim()
+      ? { Authorization: `Bearer ${provider.apiKey.trim()}` }
+      : undefined,
+  });
+  if (!res.ok) throw new Error(`models list failed (${res.status})`);
+  const data = await res.json();
+  const ids: string[] = (data?.data ?? [])
+    .map((m: any) => m?.id)
+    .filter((id: any) => typeof id === 'string');
+  // Free models first so the dropdown leads with the $0 choices.
+  return ids.sort((a, b) => {
+    const fa = a.includes(':free') || a.endsWith('/free') || a === 'openrouter/free' ? 0 : 1;
+    const fb = b.includes(':free') || b.endsWith('/free') || b === 'openrouter/free' ? 0 : 1;
+    return fa - fb || a.localeCompare(b);
+  });
 }
 
 /* ---------------- First-run wizard ---------------- */
@@ -320,6 +390,11 @@ export function Wizard({
               ))}
             </div>
             <p className={hintCls + ' mt-3'}>{OPENAI_PRESETS[preset].hint}</p>
+            {OPENAI_PRESETS[preset].keyUrl && (
+              <div className="mt-2">
+                <GetKeyLink url={OPENAI_PRESETS[preset].keyUrl!} />
+              </div>
+            )}
             <label className={labelCls + ' mt-4'}>Provider address (base URL)</label>
             <input
               className={inputCls}
@@ -421,6 +496,7 @@ export function SettingsScreen({
     { id: 'data', label: 'Your Data' },
   ];
   return (
+    <ToastProvider>
     <div className="fixed inset-0 z-40 bg-night-950/95 backdrop-blur flex flex-col">
       <div className="flex items-center gap-3 px-4 py-3 border-b border-blue-500/20 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <button
@@ -449,7 +525,7 @@ export function SettingsScreen({
         ))}
       </div>
       <div className="flex-1 overflow-y-auto px-4 pb-10">
-        <div className="max-w-2xl mx-auto">
+        <div className="max-w-2xl mx-auto min-w-0">
           {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
           {tab === 'local' && <LocalModelTab settings={settings} onChange={onChange} />}
           {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
@@ -461,6 +537,7 @@ export function SettingsScreen({
         </div>
       </div>
     </div>
+    </ToastProvider>
   );
 }
 
@@ -471,6 +548,7 @@ function ProvidersTab({
   settings: Settings;
   onChange: (s: Settings) => void;
 }) {
+  const toast = useToast();
   const update = (id: string, patch: Partial<Provider>) =>
     onChange({
       ...settings,
@@ -484,6 +562,7 @@ function ProvidersTab({
       roles[r] = roles[r].filter((l) => l.providerId !== id);
     });
     onChange({ ...settings, providers, roles });
+    toast('Provider removed');
   };
 
   const add = (type: 'gemini' | 'openai') => {
@@ -495,6 +574,7 @@ function ProvidersTab({
       apiKey: '',
     };
     onChange({ ...settings, providers: [...settings.providers, p] });
+    toast(`Added ${p.name}`);
   };
 
   // One-tap free providers: adds the provider and puts it in the chat
@@ -522,10 +602,15 @@ function ProvidersTab({
           chat: [...settings.roles.chat, { providerId: provider.id, model: preset.model }],
         };
     onChange({ ...settings, providers, roles });
+    toast(
+      existing && alreadyLane
+        ? `${provider.name} is already added`
+        : `Added ${provider.name} as a backup brain`,
+    );
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0">
       <p className={hintCls}>
         A provider is a service that runs the AI brain. There are lots of free ones —
         Kilo needs no key at all, and OpenRouter, Requesty, NVIDIA NIM, Groq and
@@ -539,12 +624,30 @@ function ProvidersTab({
           Adds it as a backup brain. Then paste its key below if it needs one
           (Kilo doesn't), and reorder anytime in Models &amp; Voice.
         </p>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {OPENAI_PRESETS.slice(0, 6).map((preset) => (
-            <button key={preset.name} className={btnGhost} onClick={() => addPreset(preset)}>
-              + {preset.name}
-            </button>
-          ))}
+        <div className="mt-3 grid gap-2">
+          {OPENAI_PRESETS.slice(0, 6).map((preset) => {
+            const added = settings.providers.some(
+              (p) => p.type === 'openai' && p.baseUrl.trim().replace(/\/+$/, '') === preset.baseUrl,
+            );
+            return (
+              <div
+                key={preset.name}
+                className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2.5 min-w-0"
+              >
+                <span className="flex-1 min-w-[140px] font-medium text-[15px] break-words">
+                  {preset.name}
+                  {added && <span className="text-emerald-300 text-sm font-semibold"> · Added ✓</span>}
+                </span>
+                {preset.keyUrl && <GetKeyLink url={preset.keyUrl} />}
+                <button
+                  className={btnPrimary + ' shrink-0 !px-3.5 !py-1.5 text-sm'}
+                  onClick={() => addPreset(preset)}
+                >
+                  {added ? 'Add again' : '+ Add'}
+                </button>
+              </div>
+            );
+          })}
         </div>
       </section>
       {settings.providers.map((p) => (
@@ -603,21 +706,22 @@ function ProviderCard({
     }
   };
 
+  const keyUrl = keyUrlForProvider(provider);
   return (
-    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-bold uppercase tracking-wide rounded-full bg-blue-600/25 text-sky-200 px-2.5 py-1">
+    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3 min-w-0 overflow-hidden">
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="shrink-0 text-xs font-bold uppercase tracking-wide rounded-full bg-blue-600/25 text-sky-200 px-2.5 py-1">
           {provider.type === 'gemini' ? 'Gemini' : 'OpenAI-style'}
         </span>
         <input
-          className="flex-1 bg-transparent font-bold text-[16px] outline-none border-b border-transparent focus:border-sky-400/60 px-1 py-0.5"
+          className="flex-1 min-w-0 bg-transparent font-bold text-[16px] outline-none border-b border-transparent focus:border-sky-400/60 px-1 py-0.5"
           value={provider.name}
           onChange={(e) => onUpdate({ name: e.target.value })}
           aria-label="Provider name"
         />
         {canRemove && (
           <button
-            className="text-red-300 text-sm font-medium px-2 py-1"
+            className="shrink-0 text-red-300 text-sm font-medium px-2 py-1 rounded-lg border border-red-500/30"
             onClick={() => {
               if (confirm(`Remove ${provider.name}? Its key will be deleted from this device.`)) onRemove();
             }}
@@ -647,9 +751,9 @@ function ProviderCard({
 
       <div>
         <label className={labelCls}>API key</label>
-        <div className="flex gap-2">
+        <div className="flex gap-2 min-w-0">
           <input
-            className={inputCls}
+            className={inputCls + ' flex-1 min-w-0'}
             type={showKey ? 'text' : 'password'}
             value={provider.apiKey}
             onChange={(e) => onUpdate({ apiKey: e.target.value.trim() })}
@@ -658,27 +762,26 @@ function ProviderCard({
             autoCapitalize="off"
             spellCheck={false}
           />
-          <button className={btnGhost} onClick={() => setShowKey(!showKey)}>
+          <button className={btnGhost + ' shrink-0'} onClick={() => setShowKey(!showKey)}>
             {showKey ? 'Hide' : 'Show'}
           </button>
         </div>
-        {provider.type === 'gemini' && (
-          <p className={hintCls + ' mt-1'}>
-            Get a free key at{' '}
-            <a className="text-sky-300 underline" href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
-              aistudio.google.com/apikey
-            </a>
-            .
-          </p>
+        {keyUrl && !provider.apiKey.trim() && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <GetKeyLink url={keyUrl} />
+            <span className={hintCls}>
+              Opens the exact key page — sign in if it asks, create/copy the key, come back and paste it here.
+            </span>
+          </div>
         )}
       </div>
 
-      <div className="flex items-center gap-3">
-        <button className={btnPrimary} disabled={testState === 'testing'} onClick={runTest}>
+      <div className="flex flex-wrap items-center gap-3 min-w-0">
+        <button className={btnPrimary + ' shrink-0'} disabled={testState === 'testing'} onClick={runTest}>
           {testState === 'testing' ? 'Testing…' : 'Test connection'}
         </button>
         {testMsg && (
-          <span className={'text-sm ' + (testState === 'ok' ? 'text-emerald-300' : testState === 'error' ? 'text-red-300' : 'text-slate-300')}>
+          <span className={'text-sm break-words min-w-0 ' + (testState === 'ok' ? 'text-emerald-300' : testState === 'error' ? 'text-red-300' : 'text-slate-300')}>
             {testMsg}
           </span>
         )}
@@ -700,73 +803,127 @@ function LaneChain({
   settings: Settings;
   onChange: (s: Settings) => void;
 }) {
+  const toast = useToast();
   const lanes = settings.roles[role];
   const setLanes = (next: Lane[]) =>
     onChange({ ...settings, roles: { ...settings.roles, [role]: next } });
 
-  const move = (i: number, dir: -1 | 1) => {
-    const next = [...lanes];
-    const j = i + dir;
-    if (j < 0 || j >= next.length) return;
-    [next[i], next[j]] = [next[j], next[i]];
-    setLanes(next);
+  // Drag-to-reorder: hold the ⠿ handle (or long-press the row label) and drag.
+  const [drag, setDrag] = useState<{ from: number; over: number; dy: number } | null>(null);
+  const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const dragState = useRef<{ from: number; startY: number; heights: number[] } | null>(null);
+
+  const onHandleDown = (i: number) => (e: React.PointerEvent) => {
+    e.preventDefault();
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    const heights = rowRefs.current.map((r) => (r ? r.offsetHeight + 8 : 64));
+    dragState.current = { from: i, startY: e.clientY, heights };
+    setDrag({ from: i, over: i, dy: 0 });
+  };
+  const onHandleMove = (e: React.PointerEvent) => {
+    const d = dragState.current;
+    if (!d) return;
+    const dy = e.clientY - d.startY;
+    // Work out which slot the dragged row's center is over.
+    let acc = 0;
+    const tops = d.heights.map((h) => {
+      const t = acc;
+      acc += h;
+      return t;
+    });
+    const center = tops[d.from] + d.heights[d.from] / 2 + dy;
+    let over = d.from;
+    tops.forEach((t, j) => {
+      if (center > t) over = j;
+    });
+    setDrag({ from: d.from, over, dy });
+  };
+  const onHandleUp = () => {
+    const d = dragState.current;
+    dragState.current = null;
+    if (!d || !drag) return setDrag(null);
+    if (drag.over !== d.from) {
+      const next = [...lanes];
+      const [moved] = next.splice(d.from, 1);
+      next.splice(drag.over, 0, moved);
+      setLanes(next);
+      toast(drag.over === 0 ? 'Now the 1st try' : `Moved to backup ${drag.over}`);
+    }
+    setDrag(null);
   };
 
   return (
-    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 min-w-0">
       <h3 className="font-bold">{title}</h3>
       <p className={hintCls + ' mt-1'}>{explain}</p>
+      <p className={hintCls + ' mt-1'}>Hold the ⠿ handle and drag to reorder — top is tried first.</p>
       <div className="mt-3 space-y-2">
         {lanes.map((lane, i) => {
-          const provider = settings.providers.find((p) => p.id === lane.providerId);
-          const listId = `${role}-models-${lane.providerId}`;
+          const isDragged = drag?.from === i;
+          const shift =
+            drag && !isDragged
+              ? i > drag.from && i <= drag.over
+                ? -(rowRefs.current[drag.from]?.offsetHeight ?? 64) - 8
+                : i < drag.from && i >= drag.over
+                  ? (rowRefs.current[drag.from]?.offsetHeight ?? 64) + 8
+                  : 0
+              : 0;
           return (
-            <div key={i} className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 p-2.5">
-              <span className="text-xs font-bold text-sky-300 w-14">
-                {i === 0 ? '1st try' : `Backup ${i}`}
-              </span>
-              <select
-                className="rounded-lg bg-night-800 border border-blue-500/25 px-2 py-2 text-sm"
-                value={lane.providerId}
-                onChange={(e) =>
-                  setLanes(lanes.map((l, j) => (j === i ? { ...l, providerId: e.target.value } : l)))
-                }
-                aria-label="Provider"
-              >
-                {settings.providers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                className="flex-1 min-w-[150px] rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2 text-sm outline-none focus:border-sky-400/70"
-                value={lane.model}
-                list={listId}
-                onChange={(e) =>
-                  setLanes(lanes.map((l, j) => (j === i ? { ...l, model: e.target.value } : l)))
-                }
-                placeholder="model name"
-                autoCapitalize="off"
-                spellCheck={false}
-                aria-label="Model name"
-              />
-              <datalist id={listId}>
-                {modelSuggestions(provider, role).map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-              <div className="flex gap-1">
-                <button className="px-2 py-1.5 rounded-lg border border-blue-500/25" onClick={() => move(i, -1)} aria-label="Move up">↑</button>
-                <button className="px-2 py-1.5 rounded-lg border border-blue-500/25" onClick={() => move(i, 1)} aria-label="Move down">↓</button>
+            <div
+              key={i}
+              ref={(el) => {
+                rowRefs.current[i] = el;
+              }}
+              className={
+                'rounded-xl bg-night-900 border p-2.5 min-w-0 ' +
+                (isDragged
+                  ? 'border-sky-400/70 shadow-lg shadow-black/50 relative z-10'
+                  : 'border-blue-500/15')
+              }
+              style={{
+                transform: isDragged
+                  ? `translateY(${drag.dy}px) scale(1.02)`
+                  : shift
+                    ? `translateY(${shift}px)`
+                    : undefined,
+                transition: isDragged ? 'none' : 'transform 150ms ease',
+                touchAction: isDragged ? 'none' : undefined,
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
                 <button
-                  className="px-2 py-1.5 rounded-lg border border-red-500/30 text-red-300"
-                  onClick={() => setLanes(lanes.filter((_, j) => j !== i))}
+                  className="shrink-0 cursor-grab active:cursor-grabbing text-slate-400 text-lg leading-none px-1.5 py-2 select-none"
+                  style={{ touchAction: 'none' }}
+                  onPointerDown={onHandleDown(i)}
+                  onPointerMove={onHandleMove}
+                  onPointerUp={onHandleUp}
+                  onPointerCancel={onHandleUp}
+                  aria-label="Drag to reorder"
+                  title="Hold and drag to reorder"
+                >
+                  ⠿
+                </button>
+                <span className="shrink-0 text-xs font-bold text-sky-300">
+                  {i === 0 ? '1st try' : `Backup ${i}`}
+                </span>
+                <span className="flex-1" />
+                <button
+                  className="shrink-0 px-2.5 py-1.5 rounded-lg border border-red-500/30 text-red-300 text-sm"
+                  onClick={() => {
+                    setLanes(lanes.filter((_, j) => j !== i));
+                    toast('Backup removed');
+                  }}
                   aria-label="Remove backup"
                 >
                   ✕
                 </button>
               </div>
+              <LaneEditor
+                lane={lane}
+                role={role}
+                settings={settings}
+                onLane={(next) => setLanes(lanes.map((l, j) => (j === i ? next : l)))}
+              />
             </div>
           );
         })}
@@ -778,19 +935,141 @@ function LaneChain({
       </div>
       <button
         className={btnGhost + ' mt-3 w-full'}
-        onClick={() =>
+        onClick={() => {
+          const first = settings.providers[0];
           setLanes([
             ...lanes,
             {
-              providerId: settings.providers[0]?.id ?? '',
-              model: modelSuggestions(settings.providers[0], role)[0] ?? '',
+              providerId: first?.id ?? '',
+              model: modelSuggestions(first, role)[0] ?? '',
             },
-          ])
-        }
+          ]);
+          toast('Backup added — pick its provider and model');
+        }}
       >
         + Add a backup
       </button>
     </section>
+  );
+}
+
+/** Provider picker with a model dropdown underneath — no typing model names by hand. */
+function LaneEditor({
+  lane,
+  role,
+  settings,
+  onLane,
+}: {
+  lane: Lane;
+  role: Role;
+  settings: Settings;
+  onLane: (lane: Lane) => void;
+}) {
+  const provider = settings.providers.find((p) => p.id === lane.providerId);
+  const curated = modelSuggestions(provider, role);
+  const [fetched, setFetched] = useState<string[]>([]);
+  const [fetchState, setFetchState] = useState<'idle' | 'loading' | 'error'>('idle');
+  const [custom, setCustom] = useState(false);
+
+  // For OpenAI-style providers, pull the live model list (free ones first).
+  useEffect(() => {
+    setFetched([]);
+    setFetchState('idle');
+    setCustom(false);
+    if (!provider || provider.type !== 'openai') return;
+    let cancelled = false;
+    setFetchState('loading');
+    fetchProviderModels(provider)
+      .then((ids) => {
+        if (cancelled) return;
+        setFetched(ids.slice(0, 300));
+        setFetchState('idle');
+      })
+      .catch(() => {
+        if (!cancelled) setFetchState('error');
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [provider?.id, provider?.baseUrl]);
+
+  const models = [...new Set([...curated, ...fetched])];
+  const inList = models.includes(lane.model);
+  const showCustom = custom || (lane.model !== '' && !inList && fetchState !== 'loading');
+
+  const pickProvider = (providerId: string) => {
+    const next = settings.providers.find((p) => p.id === providerId);
+    const firstModel = modelSuggestions(next, role)[0] ?? '';
+    onLane({ providerId, model: firstModel });
+  };
+
+  const selectCls =
+    'w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70';
+
+  return (
+    <div className="mt-2 space-y-2 min-w-0">
+      <div>
+        <label className="block text-xs font-semibold text-slate-400 mb-1">Provider</label>
+        <select
+          className={selectCls}
+          value={lane.providerId}
+          onChange={(e) => pickProvider(e.target.value)}
+          aria-label="Provider"
+        >
+          {settings.providers.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div>
+        <label className="block text-xs font-semibold text-slate-400 mb-1">
+          Model{' '}
+          {fetchState === 'loading' && <span className="text-slate-500">(loading list…)</span>}
+          {fetchState === 'error' && models.length > 0 && (
+            <span className="text-slate-500">(showing known models)</span>
+          )}
+        </label>
+        <select
+          className={selectCls}
+          value={showCustom ? '__custom__' : lane.model}
+          onChange={(e) => {
+            if (e.target.value === '__custom__') setCustom(true);
+            else {
+              setCustom(false);
+              onLane({ ...lane, model: e.target.value });
+            }
+          }}
+          aria-label="Model"
+        >
+          {lane.model === '' && <option value="">Pick a model…</option>}
+          {models.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+          <option value="__custom__">Custom… (type it myself)</option>
+        </select>
+        {showCustom && (
+          <input
+            className="mt-2 w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+            value={lane.model}
+            onChange={(e) => onLane({ ...lane, model: e.target.value })}
+            placeholder="Exact model name from the provider"
+            autoCapitalize="off"
+            spellCheck={false}
+            aria-label="Custom model name"
+          />
+        )}
+        {models.length === 0 && fetchState !== 'loading' && (
+          <p className={hintCls + ' mt-1'}>
+            No model list for this provider yet — type the exact model name above.
+          </p>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -835,8 +1114,7 @@ function RolesTab({
     <div className="space-y-4">
       <p className={hintCls}>
         These are the brains Lydia uses. “1st try” is the main one; if it hits a limit or fails,
-        she automatically switches to the backup — you never have to switch by hand. Model names
-        can be typed in if Google releases a new one.
+        she automatically switches to the backup — you never have to switch by hand. Pick a provider, then pick its model from the dropdown — no typing needed.
       </p>
       <LaneChain
         title="💬 Chat brain"
@@ -952,6 +1230,7 @@ function MemoryTab({
   memories: Memory[];
   onMemories: (m: Memory[]) => void;
 }) {
+  const toast = useToast();
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
@@ -961,6 +1240,7 @@ function MemoryTab({
     if (!text) return;
     onMemories([{ id: uid(), text, ts: Date.now() }, ...memories]);
     setDraft('');
+    toast('Memory saved');
   };
 
   return (
