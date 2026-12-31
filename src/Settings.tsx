@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import {
   DEVICE_STT_ID,
   DEVICE_TTS_ID,
+  LOCAL_TTS_KOKORO_ID,
+  LOCAL_TTS_PIPER_ID,
   GEMINI_CHAT_MODELS,
   GEMINI_STT_MODELS,
   GEMINI_TTS_MODELS,
@@ -49,6 +51,19 @@ import {
   refreshLocalState,
   unloadLocalModel,
 } from './localModel';
+import {
+  KOKORO_VOICES,
+  LOCAL_VOICE_ENGINES,
+  LocalVoiceEngine,
+  LocalVoiceModelInfo,
+  cancelLocalVoiceDownload,
+  deleteLocalVoice,
+  downloadLocalVoice,
+  hasLocalVoices,
+  refreshLocalVoiceState,
+  speakLocal,
+  stopLocalSpeech,
+} from './localTts';
 
 const inputCls =
   'w-full rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5 text-[15px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-400/70';
@@ -704,6 +719,14 @@ function LaneEditor({
       onLane({ providerId, model: '' });
       return;
     }
+    if (providerId === LOCAL_TTS_KOKORO_ID) {
+      onLane({ providerId, model: String(settings.kokoroVoice ?? 1) });
+      return;
+    }
+    if (providerId === LOCAL_TTS_PIPER_ID) {
+      onLane({ providerId, model: '' });
+      return;
+    }
     const next = settings.providers.find((p) => p.id === providerId);
     const firstModel = modelSuggestions(next, role)[0] ?? '';
     onLane({ providerId, model: firstModel });
@@ -727,6 +750,12 @@ function LaneEditor({
               {p.name}
             </option>
           ))}
+          {role === 'tts' && hasLocalVoices() && (
+            <option value={LOCAL_TTS_PIPER_ID}>Piper voice (local, free, unlimited)</option>
+          )}
+          {role === 'tts' && hasLocalVoices() && (
+            <option value={LOCAL_TTS_KOKORO_ID}>Kokoro voice (local, free, unlimited)</option>
+          )}
           {role === 'tts' && hasDeviceTts() && (
             <option value={DEVICE_TTS_ID}>Device voice (free, offline)</option>
           )}
@@ -768,6 +797,29 @@ function LaneEditor({
             Speed and pitch sliders are in “Device voice” below.
           </p>
         </div>
+      ) : lane.providerId === LOCAL_TTS_KOKORO_ID ? (
+        <div>
+          <label className="block text-xs font-semibold text-slate-400 mb-1">
+            Kokoro voice — runs on your phone, free and unlimited (download it under “Local voices” below)
+          </label>
+          <select
+            className={selectCls}
+            value={lane.model || String(settings.kokoroVoice ?? 1)}
+            onChange={(e) => onLane({ ...lane, model: e.target.value })}
+            aria-label="Kokoro voice"
+          >
+            {KOKORO_VOICES.map((v) => (
+              <option key={v.id} value={String(v.id)}>
+                {v.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : lane.providerId === LOCAL_TTS_PIPER_ID ? (
+        <p className={hintCls}>
+          Piper's Lessac voice — fast and natural, runs on your phone, free and unlimited.
+          Download it under “Local voices” below if you haven't yet.
+        </p>
       ) : lane.providerId === DEVICE_STT_ID ? (
         <p className={hintCls}>
           Uses your phone's built-in speech recognition — free, no key, no limit. When this is
@@ -821,6 +873,237 @@ function LaneEditor({
       </div>
       )}
     </div>
+  );
+}
+
+/** Local neural voices (Piper + Kokoro): download once, free + unlimited after. */
+function LocalVoicesSection({
+  settings,
+  onChange,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+}) {
+  const toast = useToast();
+  const [models, setModels] = useState<LocalVoiceModelInfo[]>([]);
+  const [downloading, setDownloading] = useState<LocalVoiceEngine | null>(null);
+  const [progress, setProgress] = useState<{ percent: number; phase: string }>({ percent: 0, phase: '' });
+  const [testing, setTesting] = useState<LocalVoiceEngine | null>(null);
+  const [error, setError] = useState('');
+
+  const refresh = () => refreshLocalVoiceState().then(setModels).catch(() => {});
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  const infoFor = (engine: LocalVoiceEngine) => models.find((m) => m.engine === engine);
+  const laneIdFor = (engine: LocalVoiceEngine) =>
+    engine === 'kokoro' ? LOCAL_TTS_KOKORO_ID : LOCAL_TTS_PIPER_ID;
+  const inChain = (engine: LocalVoiceEngine) =>
+    settings.roles.tts.some((l) => l.providerId === laneIdFor(engine));
+
+  const download = async (engine: LocalVoiceEngine) => {
+    setError('');
+    setDownloading(engine);
+    setProgress({ percent: 0, phase: 'downloading' });
+    try {
+      await downloadLocalVoice(engine, (percent, phase) => setProgress({ percent, phase }));
+      toast(engine === 'piper' ? 'Piper voice ready — free and unlimited' : 'Kokoro voice ready — free and unlimited');
+    } catch (e: any) {
+      setError(e?.message ?? 'Download failed. Check your connection and try again.');
+    } finally {
+      setDownloading(null);
+      refresh();
+    }
+  };
+
+  const test = async (engine: LocalVoiceEngine) => {
+    if (testing === engine) {
+      stopLocalSpeech();
+      setTesting(null);
+      return;
+    }
+    setTesting(engine);
+    const ok = await speakLocal(
+      engine,
+      engine === 'kokoro'
+        ? "Hi, I'm Lydia. This is my Kokoro voice, running right on your phone."
+        : "Hi, I'm Lydia. This is my Piper voice, running right on your phone.",
+      {
+        voice: engine === 'kokoro' ? String(settings.kokoroVoice ?? 1) : '',
+        speed: settings.localVoiceSpeed,
+      },
+    );
+    setTesting(null);
+    if (!ok) setError('That voice could not speak — try deleting and re-downloading it.');
+  };
+
+  const useInChain = (engine: LocalVoiceEngine, first: boolean) => {
+    const lane = {
+      providerId: laneIdFor(engine),
+      model: engine === 'kokoro' ? String(settings.kokoroVoice ?? 1) : '',
+    };
+    const rest = settings.roles.tts.filter((l) => l.providerId !== lane.providerId);
+    onChange({
+      ...settings,
+      roles: { ...settings.roles, tts: first ? [lane, ...rest] : [...rest, lane] },
+    });
+    toast(
+      first
+        ? `${engine === 'kokoro' ? 'Kokoro' : 'Piper'} is now the 1st voice try — free, unlimited`
+        : `${engine === 'kokoro' ? 'Kokoro' : 'Piper'} added as a backup voice`,
+    );
+  };
+
+  if (!hasLocalVoices()) {
+    return (
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <h3 className="font-bold flex items-center gap-2">
+          <VolumeIcon size={18} className="text-sky-300" /> Local voices (free, unlimited)
+        </h3>
+        <p className={hintCls + ' mt-1'}>
+          In the Android app you can download Piper (~64 MB, fast) or Kokoro (~98 MB, best
+          quality) neural voices that run on the phone — free, unlimited, offline, no quota
+          ever. They need the installed app, so they don't show up in the browser version.
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <h3 className="font-bold flex items-center gap-2">
+        <VolumeIcon size={18} className="text-sky-300" /> Local voices (free, unlimited)
+      </h3>
+      <p className={hintCls + ' mt-1'}>
+        Neural voices that run right on your phone — download once, then they speak free and
+        unlimited, offline, with no quota. New here? Get <strong>Piper first</strong> (small
+        and fast); Kokoro is the quality upgrade. Keep the app open while downloading.
+      </p>
+      <div className="mt-3 space-y-3">
+        {LOCAL_VOICE_ENGINES.map((spec) => {
+          const info = infoFor(spec.engine);
+          const downloaded = info?.downloaded ?? false;
+          const isDownloading = downloading === spec.engine;
+          return (
+            <div key={spec.engine} className="rounded-xl bg-night-900/60 border border-blue-500/15 p-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <p className="font-semibold">
+                  {spec.label}
+                  {spec.recommended && (
+                    <span className="ml-2 text-xs font-bold text-emerald-300">START HERE</span>
+                  )}
+                  {downloaded && (
+                    <span className="ml-2 inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
+                      <CheckIcon size={13} /> Downloaded
+                    </span>
+                  )}
+                </p>
+                <span className="text-sm text-slate-400">{spec.size}</span>
+              </div>
+              <p className={hintCls + ' mt-1'}>{spec.blurb}</p>
+              {spec.engine === 'kokoro' && (
+                <div className="mt-2">
+                  <label className="block text-xs font-semibold text-slate-400 mb-1">Kokoro voice</label>
+                  <select
+                    className="w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+                    value={settings.kokoroVoice ?? 1}
+                    onChange={(e) => onChange({ ...settings, kokoroVoice: parseInt(e.target.value, 10) })}
+                    aria-label="Kokoro voice"
+                  >
+                    {KOKORO_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {isDownloading && (
+                <div className="mt-2">
+                  <div className="h-2.5 rounded-full bg-night-800 overflow-hidden">
+                    <div
+                      className="h-full bg-sky-500 transition-all"
+                      style={{ width: `${progress.percent}%` }}
+                    />
+                  </div>
+                  <p className={hintCls + ' mt-1'}>
+                    {progress.phase === 'extracting'
+                      ? 'Unpacking voice files…'
+                      : `Downloading… ${progress.percent}%`}
+                  </p>
+                </div>
+              )}
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                {!downloaded && !isDownloading && (
+                  <button
+                    className={btnPrimary + ' inline-flex items-center gap-2'}
+                    disabled={downloading !== null}
+                    onClick={() => download(spec.engine)}
+                  >
+                    <DownloadIcon size={16} /> Download {spec.engine === 'piper' ? 'Piper' : 'Kokoro'} ({spec.size})
+                  </button>
+                )}
+                {isDownloading && (
+                  <button className={btnGhost} onClick={() => cancelLocalVoiceDownload()}>
+                    Cancel (resumes later)
+                  </button>
+                )}
+                {downloaded && (
+                  <>
+                    <button
+                      className={btnGhost + ' inline-flex items-center gap-2'}
+                      onClick={() => test(spec.engine)}
+                    >
+                      {testing === spec.engine ? (
+                        <><StopIcon size={15} /> Stop</>
+                      ) : (
+                        <><PlayIcon size={16} /> Hear it</>
+                      )}
+                    </button>
+                    {!inChain(spec.engine) ? (
+                      <button className={btnPrimary} onClick={() => useInChain(spec.engine, true)}>
+                        Use as my voice (1st try)
+                      </button>
+                    ) : (
+                      <button className={btnGhost} onClick={() => useInChain(spec.engine, true)}>
+                        Make it the 1st try
+                      </button>
+                    )}
+                    <button
+                      className={btnGhost}
+                      onClick={async () => {
+                        await deleteLocalVoice(spec.engine).catch(() => {});
+                        refresh();
+                        toast('Voice deleted — download it again any time');
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <label className="block mt-3">
+        <span className="text-sm font-semibold text-slate-200">
+          Local voice speed — {(settings.localVoiceSpeed ?? 1).toFixed(2)}×
+        </span>
+        <input
+          type="range"
+          min={0.6}
+          max={1.6}
+          step={0.05}
+          className="w-full accent-blue-600"
+          value={settings.localVoiceSpeed ?? 1}
+          onChange={(e) => onChange({ ...settings, localVoiceSpeed: parseFloat(e.target.value) })}
+          aria-label="Local voice speed"
+        />
+      </label>
+      {error && <p className="mt-2 text-sm text-red-300">{error}</p>}
+    </section>
   );
 }
 
@@ -1116,6 +1399,28 @@ function RolesTab({
           </div>
         </section>
       )}
+
+      <LocalVoicesSection settings={settings} onChange={onChange} />
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <h3 className="font-bold">Live call mode</h3>
+        <p className={hintCls + ' mt-1'}>
+          <strong>Local call</strong> is free and unlimited: your phone listens, your chat
+          brain answers, and your local/device voice speaks — turn-based, no daily limit.{' '}
+          <strong>Gemini Live</strong> is smoother with instant interruption, but the free
+          tier only allows about 20 sessions a day.
+        </p>
+        <select
+          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
+          value={settings.callMode ?? 'auto'}
+          onChange={(e) => onChange({ ...settings, callMode: e.target.value as Settings['callMode'] })}
+          aria-label="Live call mode"
+        >
+          <option value="auto">Automatic — Gemini Live if I have a key, else local call</option>
+          <option value="local">Local call (free, unlimited)</option>
+          <option value="gemini">Gemini Live (about 20 free sessions a day)</option>
+        </select>
+      </section>
 
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
         <div className="flex items-center justify-between gap-3">

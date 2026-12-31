@@ -63,7 +63,16 @@ On-device model (Android app: download/load the phone-local brain), Models &
 Voice (ordered fallback chains per role — chat, voice out, voice in — plus
 voice picker with test button), Character (name/personality/greeting), Memory
 (view/edit/delete), Your Data (install, backup/restore, wipe). The 📞 button
-starts a live voice call (Gemini Live, free tier ~20 sessions/day).
+starts a live voice call (Gemini Live, free tier ~20 sessions/day, or the
+free unlimited local call — see below).
+
+**Local voices (Android app):** Settings → Models & Voice → Local voices
+downloads Piper (~64 MB, fast — start here) or Kokoro-82M (~98 MB, best
+quality, 11 voices) neural TTS models via sherpa-onnx. They run on the
+phone: free, unlimited, offline, no quota. Either can sit anywhere in the
+voice-out fallback chain. **Local call mode** (same settings tab) is a
+turn-based free call: device listening → chat brain (on-device model
+first) → local/device voice, tap the orb to interrupt.
 
 ## Defaults (Dec 2026, all editable in Settings)
 
@@ -89,6 +98,8 @@ starts a live voice call (Gemini Live, free tier ~20 sessions/day).
 - `src/types.ts` — shared types, model/voice catalogs, provider presets, defaults
 - `src/localModel.ts` — bridge to the native on-device model plugin (Android)
 - `src/LiveCall.tsx` — Gemini Live voice-call mode
+- `src/LocalCall.tsx` — free turn-based local call mode
+- `src/localTts.ts` — bridge to the native Kokoro/Piper voice plugin (Android)
 - `android/` — Capacitor Android app; `LocalModelPlugin.kt` is the LiteRT-LM
   native plugin (download/load/stream chat)
 - `public/manifest.webmanifest`, `public/sw.js`, `public/icons/` — PWA pieces

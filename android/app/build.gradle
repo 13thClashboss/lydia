@@ -48,6 +48,11 @@ dependencies {
     // On-device LLM (LiteRT-LM). Brings litert-ynnpack + litert-gpu transitively.
     implementation 'com.google.ai.edge.litertlm:litertlm-android:0.21.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+    // Local neural voices (Kokoro + Piper) via sherpa-onnx. k2-fsa publishes
+    // the Android AAR through JitPack, not Maven Central (repo added in the
+    // root build.gradle). Commons Compress unpacks the .tar.bz2 model packs.
+    implementation 'com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v1.13.8'
+    implementation 'org.apache.commons:commons-compress:1.28.0'
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"

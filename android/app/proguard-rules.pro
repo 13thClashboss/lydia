@@ -25,3 +25,8 @@
 -keep class com.google.ai.edge.litert.** { *; }
 -dontwarn com.google.ai.edge.litertlm.**
 -dontwarn com.google.ai.edge.litert.**
+
+# sherpa-onnx (local Kokoro/Piper voices) — JNI looks up these classes/fields
+# by name, so keep the whole API surface intact in release builds.
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**

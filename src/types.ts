@@ -51,12 +51,22 @@ export interface Settings {
    * generation, voice messages get spoken replies. Default ON.
    */
   smartRouting: boolean;
+  /** Kokoro local-voice speaker id (0-10). Default 1 = Bella, warm female. */
+  kokoroVoice: number;
+  /** Local neural voice (Kokoro/Piper) speaking speed (1 = normal). */
+  localVoiceSpeed: number;
+  /** Live call engine: auto (Gemini if key, else local), local (free), gemini. */
+  callMode: 'auto' | 'local' | 'gemini';
 }
 
 /** Lane providerId for the phone/browser's built-in voice (free, offline, no key). */
 export const DEVICE_TTS_ID = 'device-tts';
 /** Lane providerId for the phone/browser's built-in speech recognition (free, no key). */
 export const DEVICE_STT_ID = 'device-stt';
+/** Lane providerId for the Kokoro local neural voice (Android app, downloaded model). */
+export const LOCAL_TTS_KOKORO_ID = 'local-tts-kokoro';
+/** Lane providerId for the Piper local neural voice (Android app, downloaded model). */
+export const LOCAL_TTS_PIPER_ID = 'local-tts-piper';
 
 export interface Message {
   id: string;
@@ -249,6 +259,9 @@ export function defaultSettings(): Settings {
     deviceVoiceRate: 1,
     deviceVoicePitch: 1,
     smartRouting: true,
+    kokoroVoice: 1,
+    localVoiceSpeed: 1,
+    callMode: 'auto',
   };
 }
 

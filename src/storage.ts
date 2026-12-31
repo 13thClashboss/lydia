@@ -64,6 +64,10 @@ export const loadSettings = (): Settings => {
     replyStyle: s.replyStyle ?? (s.speakReplies ? 'always' : 'match'),
     // Smart routing is new — old saves don't have it, default it ON.
     smartRouting: s.smartRouting ?? true,
+    // Local voices / call mode are new — old saves get the defaults.
+    kokoroVoice: s.kokoroVoice ?? d.kokoroVoice,
+    localVoiceSpeed: s.localVoiceSpeed ?? d.localVoiceSpeed,
+    callMode: s.callMode ?? d.callMode,
     providers,
     roles: { ...d.roles, ...(s.roles ?? {}) },
     character,

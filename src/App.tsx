@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import Orb from './Orb';
 import LiveCall, { CallTurn } from './LiveCall';
+import LocalCall from './LocalCall';
 import { SettingsScreen, SettingsTab } from './Settings';
 import {
   chatWithFallback,
@@ -17,6 +18,7 @@ import { classifyIntent, prefersCloud } from './router';
 import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
 import { ensureLocalReady, isNativeApp } from './localModel';
+import { speakLocal, stopLocalSpeech } from './localTts';
 import {
   loadChats,
   loadMemories,
@@ -74,6 +76,7 @@ export default function App() {
   const [showChats, setShowChats] = useState(false);
   const [recording, setRecording] = useState(false);
   const [inCall, setInCall] = useState(false);
+  const [callEngine, setCallEngine] = useState<'gemini' | 'local'>('gemini');
 
   const abortRef = useRef<AbortController | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -135,6 +138,15 @@ export default function App() {
     setOrbState('speaking');
     try {
       const result = await synthesizeSpeech(settingsRef.current, clean);
+      if (result?.kind === 'local') {
+        // Kokoro/Piper on the phone — free, unlimited, sentence-streamed.
+        const spokeLocal = await speakLocal(result.engine, clean, {
+          voice: result.voice,
+          speed: settingsRef.current.localVoiceSpeed,
+        });
+        if (spokeLocal) return;
+        // Local voice failed — fall through to the device voice below.
+      }
       if (result?.kind === 'audio') {
         const url = URL.createObjectURL(result.blob);
         const audio = new Audio(url);
@@ -178,6 +190,7 @@ export default function App() {
   const stopSpeaking = useCallback(() => {
     audioRef.current?.pause();
     stopDeviceSpeech();
+    stopLocalSpeech();
     setOrbState('idle');
   }, []);
 
@@ -459,15 +472,21 @@ export default function App() {
   const geminiKey = settings.providers.find((p) => p.type === 'gemini' && p.apiKey.trim())?.apiKey ?? '';
 
   const startCall = () => {
-    if (!geminiKey) {
+    // Call engine: settings.callMode — 'local' is the free unlimited call
+    // (device listening -> chat brain -> local/device voice), 'gemini' is
+    // Gemini Live, 'auto' picks Gemini when a key exists, else local.
+    const mode = settings.callMode ?? 'auto';
+    const useLocal = mode === 'local' || (mode === 'auto' && !geminiKey);
+    if (!useLocal && !geminiKey) {
       setNotice(
-        'Live calls run on Gemini Live, so they need a free Gemini key (about 20 live sessions a day on the free tier). Add one in Settings → Providers, then tap the phone again.',
+        'Gemini Live calls need a free Gemini key (about 20 live sessions a day). Add one in Settings → Providers — or switch Call mode to Local call (free) in Models & Voice.',
       );
       setShowSettings(true);
       return;
     }
     stopSpeaking();
     if (recording) stopRecording();
+    setCallEngine(useLocal ? 'local' : 'gemini');
     setInCall(true);
   };
 
@@ -481,7 +500,7 @@ export default function App() {
         role: t.role,
         content: t.text.trim(),
         ts: Date.now(),
-        lane: t.role === 'assistant' ? 'Live call · gemini-live-1' : undefined,
+        lane: t.role === 'assistant' ? (callEngine === 'local' ? 'Local call (free)' : 'Live call · gemini-live-1') : undefined,
       }));
     if (messages.length === 0) return;
     if (activeChatId && chats.some((c) => c.id === activeChatId)) {
@@ -842,7 +861,14 @@ export default function App() {
         </div>
       )}
 
-      {inCall && (
+      {inCall && callEngine === 'local' && (
+        <LocalCall
+          settings={settings}
+          systemInstruction={`${buildSystemPrompt(settings, memories)}\n\nYou are on a voice call. Talk like a real conversation: short, natural replies (1-3 sentences), no markdown, no lists read aloud. If the user asks you to remember something, say you will — it gets saved from the transcript.`}
+          onClose={endCall}
+        />
+      )}
+      {inCall && callEngine === 'gemini' && (
         <LiveCall
           apiKey={geminiKey}
           voiceName={settings.voiceName}
