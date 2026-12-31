@@ -21,7 +21,7 @@ type CallStatus = 'listening' | 'thinking' | 'speaking' | 'error';
  * Local call (free, unlimited): turn-based voice loop with no Gemini quota.
  * Device speech recognition hears you, the chat brain answers (on-device
  * model first when downloaded, else your free cloud lanes), and she speaks
- * back through your voice-out chain — Kokoro/Piper local voice if you have
+ * back through your voice-out chain — Kokoro/Piper/Supertonic local voice if you have
  * one in the chain, else the device voice. Tap the orb (or Stop) while she
  * talks to interrupt and take your turn.
  */

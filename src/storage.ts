@@ -124,6 +124,8 @@ export function normalizeSettings(raw: unknown): Settings {
     // Smart routing / local voices / call mode are newer — old saves get defaults.
     smartRouting: asBool(s.smartRouting, true),
     kokoroVoice: asNumber(s.kokoroVoice, d.kokoroVoice),
+    supertonicVoice: asNumber(s.supertonicVoice, d.supertonicVoice),
+    pocketCloneId: asString(s.pocketCloneId),
     localVoiceSpeed: asNumber(s.localVoiceSpeed, d.localVoiceSpeed),
     callMode:
       s.callMode === 'auto' || s.callMode === 'local' || s.callMode === 'gemini'

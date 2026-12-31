@@ -53,7 +53,11 @@ export interface Settings {
   smartRouting: boolean;
   /** Kokoro local-voice speaker id (0-10). Default 1 = Bella, warm female. */
   kokoroVoice: number;
-  /** Local neural voice (Kokoro/Piper) speaking speed (1 = normal). */
+  /** Supertonic local-voice speaker id (0-9: F1-F5, M1-M5). Default 0 = F1. */
+  supertonicVoice: number;
+  /** Pocket cloned-voice id ('' = none recorded/picked yet). */
+  pocketCloneId: string;
+  /** Local neural voice (Kokoro/Piper/Supertonic) speaking speed (1 = normal). */
   localVoiceSpeed: number;
   /** Live call engine: local (free, default), auto (Gemini if key, else local), gemini. */
   callMode: 'auto' | 'local' | 'gemini';
@@ -67,6 +71,10 @@ export const DEVICE_STT_ID = 'device-stt';
 export const LOCAL_TTS_KOKORO_ID = 'local-tts-kokoro';
 /** Lane providerId for the Piper local neural voice (Android app, downloaded model). */
 export const LOCAL_TTS_PIPER_ID = 'local-tts-piper';
+/** Lane providerId for the Supertonic local neural voice (Android app, downloaded model). */
+export const LOCAL_TTS_SUPERTONIC_ID = 'local-tts-supertonic';
+/** Lane providerId for the Pocket cloned voice (Android app, downloaded model + recorded clone). */
+export const LOCAL_TTS_POCKET_ID = 'local-tts-pocket';
 
 export interface Message {
   id: string;
@@ -226,7 +234,7 @@ export function defaultSettings(): Settings {
   return {
     // Beginner defaults: works out of the box with zero setup and no Gemini.
     // Kilo chat (no key), device Google voice out, device listening in —
-    // all free. A downloaded Piper/Kokoro local voice auto-joins the
+    // all free. A downloaded Piper/Kokoro/Supertonic local voice auto-joins the
     // voice-out chain (see Settings). Gemini is an optional provider the
     // user can add in Settings → Providers; it is never a default.
     // Existing users' saved settings are never touched by this.
@@ -250,6 +258,8 @@ export function defaultSettings(): Settings {
     deviceVoicePitch: 1,
     smartRouting: true,
     kokoroVoice: 1,
+    supertonicVoice: 0,
+    pocketCloneId: '',
     localVoiceSpeed: 1,
     callMode: 'local',
   };

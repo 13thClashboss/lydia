@@ -172,7 +172,7 @@ export default function App() {
     try {
       const result = await synthesizeSpeech(settingsRef.current, clean);
       if (result?.kind === 'local') {
-        // Kokoro/Piper on the phone — free, unlimited, sentence-streamed.
+        // Kokoro/Piper/Supertonic on the phone — free, unlimited, sentence-streamed.
         const spokeLocal = await speakLocal(result.engine, clean, {
           voice: result.voice,
           speed: settingsRef.current.localVoiceSpeed,

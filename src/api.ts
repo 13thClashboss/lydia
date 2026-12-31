@@ -1,4 +1,4 @@
-import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, GEMINI_IMAGE_MODELS, LOCAL_TTS_KOKORO_ID, LOCAL_TTS_PIPER_ID, Lane, Message, Provider, Settings } from './types';
+import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, GEMINI_IMAGE_MODELS, LOCAL_TTS_KOKORO_ID, LOCAL_TTS_PIPER_ID, LOCAL_TTS_POCKET_ID, LOCAL_TTS_SUPERTONIC_ID, Lane, Message, Provider, Settings } from './types';
 import {
   getCachedPreview,
   hasDeviceRecognition,
@@ -526,7 +526,22 @@ export type SpeechResult =
 
 /** Lane providerId -> local neural voice engine, if it is one. */
 export const localEngineForLane = (providerId: string): LocalVoiceEngine | null =>
-  providerId === LOCAL_TTS_KOKORO_ID ? 'kokoro' : providerId === LOCAL_TTS_PIPER_ID ? 'piper' : null;
+  providerId === LOCAL_TTS_KOKORO_ID
+    ? 'kokoro'
+    : providerId === LOCAL_TTS_PIPER_ID
+      ? 'piper'
+      : providerId === LOCAL_TTS_SUPERTONIC_ID
+        ? 'supertonic'
+        : providerId === LOCAL_TTS_POCKET_ID
+          ? 'pocket'
+          : null;
+
+const LOCAL_ENGINE_LABEL: Record<LocalVoiceEngine, string> = {
+  kokoro: 'Kokoro voice (local, free)',
+  piper: 'Piper voice (local, free)',
+  supertonic: 'Supertonic voice (local, free)',
+  pocket: 'Cloned voice (Pocket, local, free)',
+};
 
 /**
  * Speak through the Voice-out fallback chain, in order. A device-voice lane
@@ -538,7 +553,7 @@ export async function synthesizeSpeech(settings: Settings, text: string): Promis
   const clean = cleanForSpeech(text);
   if (!clean) return null;
   let quotaHit = false;
-  // Local neural voices (Kokoro/Piper): free + unlimited once downloaded.
+  // Local neural voices (Kokoro/Piper/Supertonic): free + unlimited once downloaded.
   // Refresh the downloaded-state cache so a just-finished download counts.
   if (hasLocalVoices() && settings.roles.tts.some((l) => localEngineForLane(l.providerId))) {
     await refreshLocalVoiceState().catch(() => {});
@@ -546,12 +561,21 @@ export async function synthesizeSpeech(settings: Settings, text: string): Promis
   for (const lane of settings.roles.tts) {
     const localEngine = localEngineForLane(lane.providerId);
     if (localEngine) {
-      if (hasLocalVoices() && localVoiceDownloaded(localEngine)) {
+      if (hasLocalVoices() && localVoiceDownloaded(localEngine) &&
+          (localEngine !== 'pocket' || lane.model || settings.pocketCloneId)) {
         return {
           kind: 'local',
           engine: localEngine,
-          voice: lane.model || (localEngine === 'kokoro' ? String(settings.kokoroVoice ?? 1) : ''),
-          laneLabel: localEngine === 'kokoro' ? 'Kokoro voice (local, free)' : 'Piper voice (local, free)',
+          voice:
+            lane.model ||
+            (localEngine === 'kokoro'
+              ? String(settings.kokoroVoice ?? 1)
+              : localEngine === 'supertonic'
+                ? String(settings.supertonicVoice ?? 0)
+                : localEngine === 'pocket'
+                  ? (settings.pocketCloneId ?? '')
+                  : ''),
+          laneLabel: LOCAL_ENGINE_LABEL[localEngine],
         };
       }
       continue; // not downloaded yet — fall through to the next lane
@@ -749,8 +773,8 @@ export async function transcribeAudio(settings: Settings, audio: Blob): Promise<
 }
 
 export function laneLabel(settings: Settings, lane: Lane): string {
-  if (lane.providerId === LOCAL_TTS_KOKORO_ID) return 'Kokoro voice (local, free)';
-  if (lane.providerId === LOCAL_TTS_PIPER_ID) return 'Piper voice (local, free)';
+  const localEngine = localEngineForLane(lane.providerId);
+  if (localEngine) return LOCAL_ENGINE_LABEL[localEngine];
   if (lane.providerId === DEVICE_TTS_ID) return 'Device voice (free, offline)';
   if (lane.providerId === DEVICE_STT_ID) return 'Device listening (free)';
   const p = settings.providers.find((x) => x.id === lane.providerId);

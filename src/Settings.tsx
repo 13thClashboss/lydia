@@ -4,6 +4,8 @@ import {
   DEVICE_TTS_ID,
   LOCAL_TTS_KOKORO_ID,
   LOCAL_TTS_PIPER_ID,
+  LOCAL_TTS_SUPERTONIC_ID,
+  LOCAL_TTS_POCKET_ID,
   GEMINI_CHAT_MODELS,
   GEMINI_STT_MODELS,
   GEMINI_TTS_MODELS,
@@ -53,14 +55,21 @@ import {
   unloadLocalModel,
 } from './localModel';
 import {
+  CLONE_PROMPT_TEXT,
+  ClonedVoice,
   KOKORO_VOICES,
+  SUPERTONIC_VOICES,
   LOCAL_VOICE_ENGINES,
   LocalVoiceEngine,
   LocalVoiceModelInfo,
   cancelLocalVoiceDownload,
   deleteLocalVoice,
+  deleteClonedVoice,
   downloadLocalVoice,
   hasLocalVoices,
+  listClonedVoices,
+  saveClonedVoice,
+  startCloneRecording,
   refreshLocalVoiceState,
   speakLocalDetailed,
   stopLocalSpeech,
@@ -733,6 +742,15 @@ function LaneEditor({
       cancelled = true;
     };
   }, [lane.providerId]);
+  const [clones, setClones] = useState<ClonedVoice[]>([]);
+  useEffect(() => {
+    if (lane.providerId !== LOCAL_TTS_POCKET_ID) return;
+    let cancelled = false;
+    listClonedVoices()
+      .then((c) => { if (!cancelled) setClones(c); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [lane.providerId]);
   const curated = modelSuggestions(provider, role);
   const [fetched, setFetched] = useState<string[]>([]);
   const [fetchState, setFetchState] = useState<'idle' | 'loading' | 'error'>('idle');
@@ -784,6 +802,14 @@ function LaneEditor({
       onLane({ providerId, model: '' });
       return;
     }
+    if (providerId === LOCAL_TTS_SUPERTONIC_ID) {
+      onLane({ providerId, model: String(settings.supertonicVoice ?? 0) });
+      return;
+    }
+    if (providerId === LOCAL_TTS_POCKET_ID) {
+      onLane({ providerId, model: settings.pocketCloneId ?? '' });
+      return;
+    }
     const next = settings.providers.find((p) => p.id === providerId);
     const firstModel = modelSuggestions(next, role)[0] ?? '';
     onLane({ providerId, model: firstModel });
@@ -812,6 +838,12 @@ function LaneEditor({
           )}
           {role === 'tts' && hasLocalVoices() && (
             <option value={LOCAL_TTS_KOKORO_ID}>Kokoro voice (local, free, unlimited)</option>
+          )}
+          {role === 'tts' && hasLocalVoices() && (
+            <option value={LOCAL_TTS_SUPERTONIC_ID}>Supertonic voice (local, free, unlimited)</option>
+          )}
+          {role === 'tts' && hasLocalVoices() && (
+            <option value={LOCAL_TTS_POCKET_ID}>Cloned voice — Pocket (local, free, unlimited)</option>
           )}
           {role === 'tts' && hasDeviceTts() && (
             <option value={DEVICE_TTS_ID}>Device voice (free, offline)</option>
@@ -871,6 +903,49 @@ function LaneEditor({
               </option>
             ))}
           </select>
+        </div>
+      ) : lane.providerId === LOCAL_TTS_SUPERTONIC_ID ? (
+        <div>
+          <label className="block text-xs font-semibold text-slate-400 mb-1">
+            Supertonic voice — clean and fast, runs on your phone, free and unlimited (download it under “Local voices” in the dropdown at the top)
+          </label>
+          <select
+            className={selectCls}
+            value={lane.model || String(settings.supertonicVoice ?? 0)}
+            onChange={(e) => onLane({ ...lane, model: e.target.value })}
+            aria-label="Supertonic voice"
+          >
+            {SUPERTONIC_VOICES.map((v) => (
+              <option key={v.id} value={String(v.id)}>
+                {v.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : lane.providerId === LOCAL_TTS_POCKET_ID ? (
+        <div>
+          <label className="block text-xs font-semibold text-slate-400 mb-1">
+            Cloned voice — record/manage clones under “Local voices” in the dropdown at the top
+          </label>
+          {clones.length > 0 ? (
+            <select
+              className={selectCls}
+              value={lane.model || settings.pocketCloneId || clones[0].id}
+              onChange={(e) => onLane({ ...lane, model: e.target.value })}
+              aria-label="Cloned voice"
+            >
+              {clones.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} (cloned, {Math.round(c.durationSec)}s recording)
+                </option>
+              ))}
+            </select>
+          ) : (
+            <p className={hintCls}>
+              No cloned voices yet — download Pocket and record one under “Local voices” first.
+              Only clone a voice you have permission to use.
+            </p>
+          )}
         </div>
       ) : lane.providerId === LOCAL_TTS_PIPER_ID ? (
         <p className={hintCls}>
@@ -1041,7 +1116,259 @@ function GeminiVoicePicker({
   );
 }
 
-/** Local neural voices (Piper + Kokoro): download once, free + unlimited after. */
+/** Local neural voices (Piper + Kokoro + Supertonic): download once, free + unlimited after. */
+/**
+ * Pocket voice-clone manager: record 5–30s of a voice, save it named on the
+ * phone, pick/test/delete clones. The recording never leaves the device.
+ */
+function PocketClones({
+  settings,
+  onChange,
+  toast,
+  onUseAsVoice,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+  toast: (msg: string) => void;
+  onUseAsVoice: (cloneId: string) => void;
+}) {
+  const [clones, setClones] = useState<ClonedVoice[]>([]);
+  const [name, setName] = useState('');
+  const [transcript, setTranscript] = useState(CLONE_PROMPT_TEXT);
+  const [recording, setRecording] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [take, setTake] = useState<{ wavBase64: string; durationSec: number } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const recorderRef = useRef<Awaited<ReturnType<typeof startCloneRecording>> | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const refreshClones = () => {
+    listClonedVoices().then(setClones).catch(() => {});
+  };
+  useEffect(refreshClones, []);
+  useEffect(
+    () => () => {
+      // Leaving mid-recording must release the mic.
+      recorderRef.current?.cancel();
+      if (timerRef.current) clearInterval(timerRef.current);
+    },
+    [],
+  );
+
+  const stopTimer = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = null;
+  };
+
+  const startRecording = async () => {
+    setError('');
+    setTake(null);
+    try {
+      recorderRef.current = await startCloneRecording(30);
+    } catch {
+      setError('Microphone access was blocked — allow the mic for Lydia and try again.');
+      return;
+    }
+    setRecording(true);
+    setElapsed(0);
+    const started = Date.now();
+    timerRef.current = setInterval(() => {
+      const sec = (Date.now() - started) / 1000;
+      setElapsed(sec);
+      if (sec >= 30) void stopRecording();
+    }, 200);
+  };
+
+  const stopRecording = async () => {
+    const recorder = recorderRef.current;
+    if (!recorder) return;
+    recorderRef.current = null;
+    stopTimer();
+    setRecording(false);
+    try {
+      const result = await recorder.stop();
+      if (result.durationSec < 5) {
+        setError(
+          `That take was ${result.durationSec.toFixed(1)}s — record at least 5 seconds of clear speech (10–20s works best).`,
+        );
+        return;
+      }
+      setTake(result);
+    } catch (e: any) {
+      setError(e?.message ?? 'Recording failed — try again.');
+    }
+  };
+
+  const saveTake = async () => {
+    if (!take) return;
+    if (!name.trim()) {
+      setError('Give the cloned voice a name first (e.g. “My voice”).');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const clone = await saveClonedVoice(name.trim(), transcript.trim(), take.wavBase64);
+      setTake(null);
+      setName('');
+      refreshClones();
+      onChange({ ...settings, pocketCloneId: clone.id });
+      toast(`Cloned voice “${clone.name}” saved on this phone`);
+    } catch (e: any) {
+      setError(e?.message ?? 'Could not save that clone.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const testClone = async (clone: ClonedVoice) => {
+    if (testingId === clone.id) {
+      stopLocalSpeech();
+      setTestingId(null);
+      return;
+    }
+    setTestingId(clone.id);
+    setError('');
+    const { ok, error: speakError } = await speakLocalDetailed(
+      'pocket',
+      `Hi, I'm Lydia, speaking in the cloned voice called ${clone.name}. How does it sound?`,
+      { voice: clone.id, speed: settings.localVoiceSpeed },
+    );
+    if (!ok) setError(speakError ?? 'That clone could not speak.');
+    setTestingId((cur) => (cur === clone.id ? null : cur));
+  };
+
+  return (
+    <div className="mt-3 rounded-xl bg-night-850 border border-blue-500/15 p-3">
+      <p className="font-semibold text-sm">Your cloned voices</p>
+      <p className={hintCls + ' mt-1'}>
+        Record 5–30 seconds of a voice and Pocket learns to speak in it. Only clone your own
+        voice, or someone who said yes — never use a clone to pretend to be somebody. Recordings
+        stay on this phone.
+      </p>
+
+      {clones.length > 0 && (
+        <div className="mt-2 space-y-2">
+          {clones.map((clone) => {
+            const picked = settings.pocketCloneId === clone.id;
+            return (
+              <div
+                key={clone.id}
+                className="flex items-center gap-2 flex-wrap rounded-lg bg-night-900/60 border border-blue-500/15 px-3 py-2"
+              >
+                <span className="font-semibold text-sm min-w-0">
+                  {clone.name}
+                  <span className="ml-2 text-xs font-normal text-slate-400">
+                    {Math.round(clone.durationSec)}s recording
+                  </span>
+                  {picked && (
+                    <span className="ml-2 text-xs font-bold text-emerald-300">PICKED</span>
+                  )}
+                </span>
+                <span className="flex gap-2 ml-auto flex-wrap">
+                  <button
+                    className={btnGhost + ' inline-flex items-center gap-2'}
+                    disabled={testingId !== null && testingId !== clone.id}
+                    onClick={() => testClone(clone)}
+                  >
+                    {testingId === clone.id ? (
+                      <><StopIcon size={15} /> Stop</>
+                    ) : (
+                      <><PlayIcon size={16} /> Hear it</>
+                    )}
+                  </button>
+                  {!picked && (
+                    <button
+                      className={btnGhost}
+                      onClick={() => onChange({ ...settings, pocketCloneId: clone.id })}
+                    >
+                      Pick
+                    </button>
+                  )}
+                  <button className={btnPrimary} onClick={() => onUseAsVoice(clone.id)}>
+                    Use as my voice
+                  </button>
+                  <button
+                    className={btnGhost}
+                    onClick={async () => {
+                      await deleteClonedVoice(clone.id).catch(() => {});
+                      if (picked) onChange({ ...settings, pocketCloneId: '' });
+                      refreshClones();
+                      toast(`Cloned voice “${clone.name}” deleted`);
+                    }}
+                  >
+                    Delete
+                  </button>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="mt-3 space-y-2">
+        <p className="text-sm font-semibold text-slate-200">Record a new clone</p>
+        <label className="block">
+          <span className="text-xs font-semibold text-slate-400">Name</span>
+          <input
+            className={inputCls + ' mt-1'}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. My voice"
+            maxLength={60}
+            aria-label="Cloned voice name"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs font-semibold text-slate-400">
+            Read this out loud while recording (edit it if you say something else)
+          </span>
+          <textarea
+            className={inputCls + ' mt-1'}
+            value={transcript}
+            onChange={(e) => setTranscript(e.target.value)}
+            rows={3}
+            aria-label="What you will read aloud"
+          />
+        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          {!recording ? (
+            <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={startRecording}>
+              <MicIcon size={16} /> {take ? 'Record again' : 'Record voice'}
+            </button>
+          ) : (
+            <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={stopRecording}>
+              <StopIcon size={15} /> Stop — {elapsed.toFixed(0)}s / 30s
+            </button>
+          )}
+          {recording && (
+            <span className="text-sm text-red-300 font-semibold">● Recording… read the text above</span>
+          )}
+          {take && !recording && (
+            <>
+              <span className="text-sm text-emerald-300 font-semibold">
+                Got {take.durationSec.toFixed(0)}s — sounds good?
+              </span>
+              <button className={btnPrimary} disabled={busy} onClick={saveTake}>
+                {busy ? 'Saving…' : 'Save cloned voice'}
+              </button>
+              <button className={btnGhost} disabled={busy} onClick={() => setTake(null)}>
+                Throw away
+              </button>
+            </>
+          )}
+        </div>
+        <p className={hintCls}>
+          Quiet room, phone a hand's length away, normal speaking voice. 10–20 seconds clones best.
+        </p>
+        {error && <p className="text-sm text-red-300">{error}</p>}
+      </div>
+    </div>
+  );
+}
+
 function LocalVoicesSection({
   settings,
   onChange,
@@ -1096,7 +1423,29 @@ function LocalVoicesSection({
 
   const infoFor = (engine: LocalVoiceEngine) => models.find((m) => m.engine === engine);
   const laneIdFor = (engine: LocalVoiceEngine) =>
-    engine === 'kokoro' ? LOCAL_TTS_KOKORO_ID : LOCAL_TTS_PIPER_ID;
+    engine === 'kokoro'
+      ? LOCAL_TTS_KOKORO_ID
+      : engine === 'supertonic'
+        ? LOCAL_TTS_SUPERTONIC_ID
+        : engine === 'pocket'
+          ? LOCAL_TTS_POCKET_ID
+          : LOCAL_TTS_PIPER_ID;
+  const engineName = (engine: LocalVoiceEngine) =>
+    engine === 'kokoro'
+      ? 'Kokoro'
+      : engine === 'supertonic'
+        ? 'Supertonic'
+        : engine === 'pocket'
+          ? 'Pocket'
+          : 'Piper';
+  const defaultVoiceModel = (engine: LocalVoiceEngine) =>
+    engine === 'kokoro'
+      ? String(settings.kokoroVoice ?? 1)
+      : engine === 'supertonic'
+        ? String(settings.supertonicVoice ?? 0)
+        : engine === 'pocket'
+          ? (settings.pocketCloneId ?? '')
+          : '';
   const inChain = (engine: LocalVoiceEngine) =>
     settings.roles.tts.some((l) => l.providerId === laneIdFor(engine));
 
@@ -1110,21 +1459,14 @@ function LocalVoicesSection({
       // 1st try (ahead of the device voice) so it just works — no extra
       // tap needed. If it's already in the chain, leave the user's order.
       if (!inChain(engine)) {
-        const lane = {
-          providerId: laneIdFor(engine),
-          model: engine === 'kokoro' ? String(settings.kokoroVoice ?? 1) : '',
-        };
+        const lane = { providerId: laneIdFor(engine), model: defaultVoiceModel(engine) };
         onChange({
           ...settings,
           roles: { ...settings.roles, tts: [lane, ...settings.roles.tts] },
         });
-        toast(
-          engine === 'piper'
-            ? 'Piper voice ready and set as your voice — free and unlimited'
-            : 'Kokoro voice ready and set as your voice — free and unlimited',
-        );
+        toast(`${engineName(engine)} voice ready and set as your voice — free and unlimited`);
       } else {
-        toast(engine === 'piper' ? 'Piper voice ready — free and unlimited' : 'Kokoro voice ready — free and unlimited');
+        toast(`${engineName(engine)} voice ready — free and unlimited`);
       }
     } catch (e: any) {
       setError(e?.message ?? 'Download failed. Check your connection and try again.');
@@ -1145,11 +1487,9 @@ function LocalVoicesSection({
     try {
     const { ok, error: speakError } = await speakLocalDetailed(
       engine,
-      engine === 'kokoro'
-        ? "Hi, I'm Lydia. This is my Kokoro voice, running right on your phone."
-        : "Hi, I'm Lydia. This is my Piper voice, running right on your phone.",
+      `Hi, I'm Lydia. This is my ${engineName(engine)} voice, running right on your phone.`,
       {
-        voice: engine === 'kokoro' ? String(settings.kokoroVoice ?? 1) : '',
+        voice: defaultVoiceModel(engine),
         speed: settings.localVoiceSpeed,
       },
     );
@@ -1168,10 +1508,7 @@ function LocalVoicesSection({
   };
 
   const useInChain = (engine: LocalVoiceEngine, first: boolean) => {
-    const lane = {
-      providerId: laneIdFor(engine),
-      model: engine === 'kokoro' ? String(settings.kokoroVoice ?? 1) : '',
-    };
+    const lane = { providerId: laneIdFor(engine), model: defaultVoiceModel(engine) };
     const rest = settings.roles.tts.filter((l) => l.providerId !== lane.providerId);
     onChange({
       ...settings,
@@ -1179,8 +1516,8 @@ function LocalVoicesSection({
     });
     toast(
       first
-        ? `${engine === 'kokoro' ? 'Kokoro' : 'Piper'} is now the 1st voice try — free, unlimited`
-        : `${engine === 'kokoro' ? 'Kokoro' : 'Piper'} added as a backup voice`,
+        ? `${engineName(engine)} is now the 1st voice try — free, unlimited`
+        : `${engineName(engine)} added as a backup voice`,
     );
   };
 
@@ -1191,8 +1528,9 @@ function LocalVoicesSection({
           <VolumeIcon size={18} className="text-sky-300" /> Local voices (free, unlimited)
         </h3>
         <p className={hintCls + ' mt-1'}>
-          In the Android app you can download Piper (~64 MB, fast) or Kokoro (~98 MB, best
-          quality) neural voices that run on the phone — free, unlimited, offline, no quota
+          In the Android app you can download Piper (~64 MB, fast), Supertonic (~129 MB,
+          clean), Kokoro (~320 MB, best quality) or Pocket (~94 MB, voice cloning) neural voices that run on the phone —
+          free, unlimited, offline, no quota
           ever. They need the installed app, so they don't show up in the browser version.
         </p>
       </section>
@@ -1207,7 +1545,7 @@ function LocalVoicesSection({
       <p className={hintCls + ' mt-1'}>
         Neural voices that run right on your phone — download once, then they speak free and
         unlimited, offline, with no quota. New here? Get <strong>Piper first</strong> (small
-        and fast); Kokoro is the quality upgrade. Downloads keep going in the background if you leave.
+        and fast); Supertonic and Kokoro are the quality upgrades. Downloads keep going in the background if you leave.
       </p>
       <div className="mt-3 space-y-3">
         {LOCAL_VOICE_ENGINES.map((spec) => {
@@ -1221,6 +1559,11 @@ function LocalVoicesSection({
                   {spec.label}
                   {spec.recommended && (
                     <span className="ml-2 text-xs font-bold text-emerald-300">START HERE</span>
+                  )}
+                  {info?.outdated && (
+                    <span className="ml-2 text-xs font-bold text-amber-300">
+                      UPDATE — old scratchy version, re-download for full quality
+                    </span>
                   )}
                   {downloaded && (
                     <span className="ml-2 inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
@@ -1248,6 +1591,40 @@ function LocalVoicesSection({
                   </select>
                 </div>
               )}
+              {spec.engine === 'supertonic' && (
+                <div className="mt-2">
+                  <label className="block text-xs font-semibold text-slate-400 mb-1">Supertonic voice</label>
+                  <select
+                    className="w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+                    value={settings.supertonicVoice ?? 0}
+                    onChange={(e) => onChange({ ...settings, supertonicVoice: parseInt(e.target.value, 10) })}
+                    aria-label="Supertonic voice"
+                  >
+                    {SUPERTONIC_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {spec.engine === 'pocket' && downloaded && (
+                <PocketClones
+                  settings={settings}
+                  onChange={onChange}
+                  toast={toast}
+                  onUseAsVoice={(cloneId) => {
+                    const lane = { providerId: LOCAL_TTS_POCKET_ID, model: cloneId };
+                    const rest = settings.roles.tts.filter((l) => l.providerId !== LOCAL_TTS_POCKET_ID);
+                    onChange({
+                      ...settings,
+                      pocketCloneId: cloneId,
+                      roles: { ...settings.roles, tts: [lane, ...rest] },
+                    });
+                    toast('Cloned voice is now the 1st voice try — free, unlimited');
+                  }}
+                />
+              )}
               {isDownloading && (
                 <div className="mt-2">
                   <div className="h-2.5 rounded-full bg-night-800 overflow-hidden">
@@ -1270,7 +1647,7 @@ function LocalVoicesSection({
                     disabled={downloading !== null}
                     onClick={() => download(spec.engine)}
                   >
-                    <DownloadIcon size={16} /> Download {spec.engine === 'piper' ? 'Piper' : 'Kokoro'} ({spec.size})
+                    <DownloadIcon size={16} /> {info?.outdated ? 'Update' : 'Download'} {engineName(spec.engine)} ({spec.size})
                   </button>
                 )}
                 {isDownloading && (
@@ -1427,7 +1804,7 @@ function RolesTab({
       {section === 'voice-out' && (
       <LaneChain
         title={<span className="inline-flex items-center gap-2"><VolumeIcon size={18} className="text-sky-300" /> Voice out (speaking)</span>}
-        explain="Turns Lydia's replies into speech. The free device voice is the default, and a downloaded Piper/Kokoro local voice joins this chain automatically. Gemini voice is optional (its free tier runs out fast)."
+        explain="Turns Lydia's replies into speech. The free device voice is the default, and a downloaded Piper/Kokoro/Supertonic local voice joins this chain automatically. Gemini voice is optional (its free tier runs out fast)."
         role="tts"
         settings={settings}
         onChange={onChange}
@@ -1496,7 +1873,7 @@ function RolesTab({
           <p className={hintCls + ' mt-1'}>
             These are Google's own voices from your phone's Google Speech Services — the nice
             ones, built in and free. They run on the phone — no key, no quota, no limit,
-            works offline. This is Lydia's default voice; a downloaded Piper/Kokoro voice
+            works offline. This is Lydia's default voice; a downloaded Piper/Kokoro/Supertonic voice
             under “Local voices” can take over for a more natural sound.
           </p>
           <div className="mt-3 space-y-3">

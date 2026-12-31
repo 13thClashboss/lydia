@@ -10,17 +10,25 @@ import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
+import com.k2fsa.sherpa.onnx.GenerationConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsPocketModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
+import android.util.Base64
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.json.JSONArray
+import org.json.JSONObject
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -32,7 +40,7 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * Local neural voices (Kokoro-82M + Piper) via sherpa-onnx — free, unlimited,
+ * Local neural voices (Kokoro-82M + Piper + Supertonic 3) via sherpa-onnx — free, unlimited,
  * offline, no key and no quota. Models are downloaded on demand from the
  * official sherpa-onnx GitHub releases (never bundled in the APK), extracted
  * into app-private storage, and spoken sentence-by-sentence through an
@@ -59,12 +67,40 @@ class LocalTtsPlugin : Plugin() {
             archiveBytes = 67_230_653L,
             required = listOf("en_US-lessac-medium.onnx", "tokens.txt", "espeak-ng-data"),
         ),
+        // Full-precision (fp32) Kokoro. The int8 pack used before adds an
+        // audible ringing/scratchiness on Android/ARM (sherpa-onnx#3754);
+        // fp32 is clean and faster, just a bigger one-time download.
         "kokoro" to EngineSpec(
             id = "kokoro",
-            label = "Kokoro (best quality)",
-            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2",
-            archiveBytes = 103_248_205L,
-            required = listOf("model.int8.onnx", "voices.bin", "tokens.txt", "espeak-ng-data"),
+            label = "Kokoro (best quality, full)",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2",
+            archiveBytes = 319_625_534L,
+            required = listOf("model.onnx", "voices.bin", "tokens.txt", "espeak-ng-data"),
+        ),
+        // Pocket TTS (Kyutai, CC-BY-4.0 weights): zero-shot voice cloning
+        // from a short reference recording. No preset voices — it speaks
+        // in a cloned voice saved on the phone.
+        "pocket" to EngineSpec(
+            id = "pocket",
+            label = "Pocket (clone a voice)",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2",
+            archiveBytes = 98_337_865L,
+            required = listOf(
+                "lm_flow.int8.onnx", "lm_main.int8.onnx", "encoder.onnx",
+                "decoder.int8.onnx", "text_conditioner.onnx",
+                "vocab.json", "token_scores.json",
+            ),
+        ),
+        "supertonic" to EngineSpec(
+            id = "supertonic",
+            label = "Supertonic (clean, fast)",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2",
+            archiveBytes = 128_774_318L,
+            required = listOf(
+                "duration_predictor.int8.onnx", "text_encoder.int8.onnx",
+                "vector_estimator.int8.onnx", "vocoder.int8.onnx",
+                "tts.json", "unicode_indexer.bin", "voice.bin",
+            ),
         ),
     )
 
@@ -81,6 +117,13 @@ class LocalTtsPlugin : Plugin() {
         8 to "Isabella (British female)",
         9 to "George (British male)",
         10 to "Lewis (British male)",
+    )
+
+    // Supertonic 3 speakers: voice.bin holds F1-F5 then M1-M5.
+    private val supertonicVoices = listOf(
+        0 to "F1 (female)", 1 to "F2 (female)", 2 to "F3 (female)",
+        3 to "F4 (female)", 4 to "F5 (female)", 5 to "M1 (male)",
+        6 to "M2 (male)", 7 to "M3 (male)", 8 to "M4 (male)", 9 to "M5 (male)",
     )
 
     private val speakExecutor = Executors.newSingleThreadExecutor()
@@ -125,11 +168,22 @@ class LocalTtsPlugin : Plugin() {
             val f = File(dir, name)
             if (f.isDirectory) (f.list()?.isNotEmpty() == true) else f.length() > 0
         }
+        if ("espeak-ng-data" !in spec.required) return filesOk
         val espeak = File(dir, "espeak-ng-data")
         val espeakOk = File(espeak, "phondata").length() > 0 &&
             File(espeak, "phonindex").length() > 0
         return filesOk && espeakOk
     }
+
+    /**
+     * The old compressed Kokoro (model.int8.onnx, scratchy on Android) is
+     * still on disk. It does not count as downloaded anymore; the UI prompts
+     * a re-download of the full-quality pack, which deletes these files.
+     */
+    private fun isOutdated(spec: EngineSpec): Boolean =
+        spec.id == "kokoro" &&
+            File(modelDir(spec.id), "model.int8.onnx").length() > 0 &&
+            !isDownloaded(spec)
 
     private fun dirBytes(dir: File): Long =
         if (!dir.exists()) 0 else dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
@@ -142,6 +196,7 @@ class LocalTtsPlugin : Plugin() {
             o.put("engine", spec.id)
             o.put("label", spec.label)
             o.put("downloaded", isDownloaded(spec))
+            o.put("outdated", isOutdated(spec))
             o.put("downloadedBytes", dirBytes(modelDir(spec.id)) + partFile(spec.id).length())
             o.put("sizeBytes", spec.archiveBytes)
             o.put("downloading", activeDownloadEngine == spec.id)
@@ -159,8 +214,25 @@ class LocalTtsPlugin : Plugin() {
     fun listVoices(call: PluginCall) {
         val engine = call.getString("engine") ?: "kokoro"
         val arr = JSArray()
-        if (engine == "kokoro") {
-            for ((sid, name) in kokoroVoices) {
+        if (engine == "pocket") {
+            for (clone in readClones()) {
+                val o = JSObject()
+                o.put("id", clone.optString("id"))
+                o.put("name", clone.optString("name"))
+                arr.put(o)
+            }
+            val ret = JSObject()
+            ret.put("voices", arr)
+            call.resolve(ret)
+            return
+        }
+        val voices = when (engine) {
+            "kokoro" -> kokoroVoices
+            "supertonic" -> supertonicVoices
+            else -> null
+        }
+        if (voices != null) {
+            for ((sid, name) in voices) {
                 val o = JSObject()
                 o.put("id", sid.toString())
                 o.put("name", name)
@@ -211,6 +283,14 @@ class LocalTtsPlugin : Plugin() {
             call.reject("A voice download is already running — it keeps going in the background.")
             return
         }
+        if (isOutdated(spec)) {
+            // Migration off the scratchy int8 Kokoro: its files and any
+            // partial archive are for a different pack — remove them so the
+            // fp32 download starts clean instead of resuming wrong bytes.
+            modelDir(spec.id).deleteRecursively()
+            archiveFile(spec.id).delete()
+            partFile(spec.id).delete()
+        }
         downloadCancelled.set(false)
         activeDownloadEngine = spec.id
         activeDownloadPercent = 0
@@ -252,7 +332,12 @@ class LocalTtsPlugin : Plugin() {
         val part = partFile(spec.id)
         part.parentFile?.mkdirs()
         var existing = if (part.exists()) part.length() else 0L
-        if (existing >= spec.archiveBytes) {
+        if (existing > spec.archiveBytes) {
+            // Leftover from a different (older) pack — never resume it.
+            part.delete()
+            existing = 0
+        }
+        if (existing == spec.archiveBytes) {
             part.renameTo(archiveFile(spec.id))
             return
         }
@@ -324,7 +409,7 @@ class LocalTtsPlugin : Plugin() {
         ).use { tar ->
             var entry = tar.nextEntry
             while (entry != null) {
-                // Strip the archive's top-level folder (e.g. kokoro-int8-en-v0_19/).
+                // Strip the archive's top-level folder (e.g. kokoro-en-v0_19/).
                 val rel = entry.name.substringAfter('/', "")
                 if (rel.isNotEmpty()) {
                     val outFile = File(dest, rel)
@@ -378,18 +463,23 @@ class LocalTtsPlugin : Plugin() {
     private fun ensureEngine(engine: String): OfflineTts {
         val spec = engines[engine] ?: throw IllegalArgumentException("Unknown voice engine.")
         if (!isDownloaded(spec)) {
-            throw IllegalStateException("${spec.label} isn't downloaded yet — get it in Settings → Models & Voice → Local voices.")
+            throw IllegalStateException(
+                if (isOutdated(spec))
+                    "Kokoro was upgraded to the full-quality voice — re-download it in Settings → Models & Voice → Local voices (the old one sounded scratchy)."
+                else
+                    "${spec.label} isn't downloaded yet — get it in Settings → Models & Voice → Local voices."
+            )
         }
         if (loadedEngine == engine && tts != null) return tts!!
         try { tts?.free() } catch (_: Throwable) {}
         tts = null
         loadedEngine = null
         val dir = modelDir(engine).absolutePath
-        val config = if (engine == "kokoro") {
-            OfflineTtsConfig(
+        val config = when (engine) {
+            "kokoro" -> OfflineTtsConfig(
                 model = OfflineTtsModelConfig(
                     kokoro = OfflineTtsKokoroModelConfig(
-                        model = "$dir/model.int8.onnx",
+                        model = "$dir/model.onnx",
                         voices = "$dir/voices.bin",
                         tokens = "$dir/tokens.txt",
                         dataDir = "$dir/espeak-ng-data",
@@ -398,8 +488,37 @@ class LocalTtsPlugin : Plugin() {
                     provider = "cpu",
                 )
             )
-        } else {
-            OfflineTtsConfig(
+            "supertonic" -> OfflineTtsConfig(
+                model = OfflineTtsModelConfig(
+                    supertonic = OfflineTtsSupertonicModelConfig(
+                        durationPredictor = "$dir/duration_predictor.int8.onnx",
+                        textEncoder = "$dir/text_encoder.int8.onnx",
+                        vectorEstimator = "$dir/vector_estimator.int8.onnx",
+                        vocoder = "$dir/vocoder.int8.onnx",
+                        ttsJson = "$dir/tts.json",
+                        unicodeIndexer = "$dir/unicode_indexer.bin",
+                        voiceStyle = "$dir/voice.bin",
+                    ),
+                    numThreads = 4,
+                    provider = "cpu",
+                )
+            )
+            "pocket" -> OfflineTtsConfig(
+                model = OfflineTtsModelConfig(
+                    pocket = OfflineTtsPocketModelConfig(
+                        lmFlow = "$dir/lm_flow.int8.onnx",
+                        lmMain = "$dir/lm_main.int8.onnx",
+                        encoder = "$dir/encoder.onnx",
+                        decoder = "$dir/decoder.int8.onnx",
+                        textConditioner = "$dir/text_conditioner.onnx",
+                        vocabJson = "$dir/vocab.json",
+                        tokenScoresJson = "$dir/token_scores.json",
+                    ),
+                    numThreads = 4,
+                    provider = "cpu",
+                )
+            )
+            else -> OfflineTtsConfig(
                 model = OfflineTtsModelConfig(
                     vits = OfflineTtsVitsModelConfig(
                         model = "$dir/en_US-lessac-medium.onnx",
@@ -479,6 +598,9 @@ class LocalTtsPlugin : Plugin() {
                 var producer: Thread? = null
                 try {
                     val synth = ensureEngine(engine)
+                    // Pocket clones from the reference recording every
+                    // utterance; load it once per speak, before generating.
+                    val cloneRef = if (engine == "pocket") loadCloneReference(voice) else null
                     var sid = voice.toIntOrNull() ?: if (engine == "kokoro") 1 else 0
                     val speakers = try { synth.numSpeakers() } catch (_: Throwable) { 0 }
                     if (speakers > 0) sid = sid.coerceIn(0, speakers - 1) else sid = 0
@@ -530,7 +652,36 @@ class LocalTtsPlugin : Plugin() {
                         try {
                             for (sentence in splitSentences(text)) {
                                 if (speakGeneration.get() != generation) break
-                                val audio = synth.generate(sentence, sid, speed)
+                                val audio = if (engine == "pocket" && cloneRef != null) {
+                                    synth.generateWithConfig(
+                                        sentence,
+                                        GenerationConfig(
+                                            speed = speed,
+                                            referenceAudio = cloneRef.first,
+                                            referenceSampleRate = cloneRef.second,
+                                            referenceText = cloneRef.third.ifBlank { null },
+                                            numSteps = 5,
+                                            // Fixed seed per clone: without it
+                                            // Pocket re-rolls the voice every
+                                            // sentence and it drifts.
+                                            extra = mapOf("seed" to (voice.hashCode() and 0x7fffffff).toString()),
+                                        ),
+                                    )
+                                } else if (engine == "supertonic") {
+                                    // Supertonic takes its language via
+                                    // GenerationConfig.extra.
+                                    synth.generateWithConfig(
+                                        sentence,
+                                        GenerationConfig(
+                                            speed = speed,
+                                            sid = sid,
+                                            numSteps = 5,
+                                            extra = mapOf("lang" to "en"),
+                                        ),
+                                    )
+                                } else {
+                                    synth.generate(sentence, sid, speed)
+                                }
                                 val pcm = ShortArray(audio.samples.size)
                                 for (i in audio.samples.indices) {
                                     val v = audio.samples[i].coerceIn(-1f, 1f)
@@ -630,6 +781,177 @@ class LocalTtsPlugin : Plugin() {
                 }
             }
         }
+    }
+
+
+    /* ---------------- Pocket voice clones ----------------
+     * A clone is a reference WAV + transcript stored app-private under
+     * local-tts/clones/. The recording never leaves the phone; Pocket
+     * conditions on it at generate time. Index is clones.json. */
+
+    private fun clonesDir() = File(context.filesDir, "local-tts/clones")
+    private fun clonesIndex() = File(clonesDir(), "clones.json")
+
+    @Synchronized
+    private fun readClones(): List<JSONObject> {
+        val f = clonesIndex()
+        if (!f.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                // Drop index entries whose recording is gone.
+                if (File(clonesDir(), "${o.optString("id")}.wav").length() > 0) o else null
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    @Synchronized
+    private fun writeClones(clones: List<JSONObject>) {
+        clonesDir().mkdirs()
+        val arr = JSONArray()
+        clones.forEach { arr.put(it) }
+        clonesIndex().writeText(arr.toString())
+    }
+
+    private fun cloneToJs(o: JSONObject): JSObject {
+        val ret = JSObject()
+        ret.put("id", o.optString("id"))
+        ret.put("name", o.optString("name"))
+        ret.put("transcript", o.optString("transcript"))
+        ret.put("durationSec", o.optDouble("durationSec", 0.0))
+        ret.put("createdAt", o.optLong("createdAt", 0L))
+        return ret
+    }
+
+    @PluginMethod
+    fun listClones(call: PluginCall) {
+        val arr = JSArray()
+        readClones().forEach { arr.put(cloneToJs(it)) }
+        val ret = JSObject()
+        ret.put("clones", arr)
+        call.resolve(ret)
+    }
+
+    @PluginMethod
+    fun saveClone(call: PluginCall) {
+        val name = call.getString("name")?.trim().orEmpty()
+        val transcript = call.getString("transcript")?.trim().orEmpty()
+        val wavBase64 = call.getString("wavBase64").orEmpty()
+        if (name.isEmpty()) { call.reject("Give the cloned voice a name first."); return }
+        if (wavBase64.isEmpty()) { call.reject("No recording to save — record the voice first."); return }
+        ioExecutor.execute {
+            try {
+                val bytes = Base64.decode(wavBase64, Base64.DEFAULT)
+                // Validate before saving: a corrupt/short reference makes
+                // Pocket produce garbage or fail natively.
+                val (samples, sampleRate) = parseWav(bytes)
+                val durationSec = samples.size.toDouble() / sampleRate
+                if (durationSec < 4.0) {
+                    call.reject("That recording is too short (${"%.1f".format(durationSec)}s) — record at least 5 seconds of clear speech.")
+                    return@execute
+                }
+                if (durationSec > 35.0) {
+                    call.reject("That recording is too long — keep clones to 30 seconds or less.")
+                    return@execute
+                }
+                val id = "clone-" + System.currentTimeMillis().toString(36)
+                clonesDir().mkdirs()
+                File(clonesDir(), "$id.wav").writeBytes(bytes)
+                val entry = JSONObject()
+                entry.put("id", id)
+                entry.put("name", name.take(60))
+                entry.put("transcript", transcript.take(1000))
+                entry.put("durationSec", durationSec)
+                entry.put("createdAt", System.currentTimeMillis())
+                writeClones(readClones() + entry)
+                val ret = JSObject()
+                ret.put("clone", cloneToJs(entry))
+                call.resolve(ret)
+            } catch (e: Throwable) {
+                call.reject(e.message ?: "Couldn't save that voice clone.")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun deleteClone(call: PluginCall) {
+        val id = call.getString("id").orEmpty()
+        ioExecutor.execute {
+            File(clonesDir(), "$id.wav").delete()
+            writeClones(readClones().filter { it.optString("id") != id })
+            call.resolve()
+        }
+    }
+
+    /**
+     * Parse a PCM16 WAV (mono or stereo) into mono float samples in [-1, 1]
+     * plus its sample rate — the shape Pocket's referenceAudio wants.
+     * Throws with a plain message on anything else.
+     */
+    private fun parseWav(bytes: ByteArray): Pair<FloatArray, Int> {
+        if (bytes.size < 44) throw IllegalArgumentException("That recording file is too small to be audio.")
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        fun tag(off: Int) = String(bytes, off, 4, Charsets.US_ASCII)
+        if (tag(0) != "RIFF" || tag(8) != "WAVE") {
+            throw IllegalArgumentException("That recording isn't a WAV file.")
+        }
+        var channels = 0
+        var sampleRate = 0
+        var bitsPerSample = 0
+        var audioFormat = 0
+        var dataOff = -1
+        var dataLen = 0
+        var off = 12
+        while (off + 8 <= bytes.size) {
+            val chunkId = tag(off)
+            val chunkSize = buf.getInt(off + 4)
+            if (chunkSize < 0 || off + 8 + chunkSize > bytes.size + 1) break
+            when (chunkId) {
+                "fmt " -> {
+                    audioFormat = buf.getShort(off + 8).toInt()
+                    channels = buf.getShort(off + 10).toInt()
+                    sampleRate = buf.getInt(off + 12)
+                    bitsPerSample = buf.getShort(off + 22).toInt()
+                }
+                "data" -> {
+                    dataOff = off + 8
+                    dataLen = minOf(chunkSize, bytes.size - dataOff)
+                }
+            }
+            off += 8 + chunkSize + (chunkSize % 2)
+        }
+        if (dataOff < 0 || channels !in 1..2 || sampleRate !in 8000..96000 ||
+            bitsPerSample != 16 || audioFormat != 1
+        ) {
+            throw IllegalArgumentException("That recording isn't supported audio (need 16-bit WAV).")
+        }
+        val frames = dataLen / (2 * channels)
+        val samples = FloatArray(frames)
+        for (i in 0 until frames) {
+            var sum = 0
+            for (ch in 0 until channels) {
+                sum += buf.getShort(dataOff + (i * channels + ch) * 2).toInt()
+            }
+            samples[i] = (sum.toFloat() / channels) / 32768f
+        }
+        return samples to sampleRate
+    }
+
+    /** Load a saved clone's reference audio + transcript for Pocket. */
+    private fun loadCloneReference(cloneId: String): Triple<FloatArray, Int, String> {
+        val entry = readClones().firstOrNull { it.optString("id") == cloneId }
+            ?: throw IllegalStateException(
+                "No cloned voice picked yet — record one in Settings → Models & Voice → Local voices → Pocket."
+            )
+        val wav = File(clonesDir(), "$cloneId.wav")
+        if (wav.length() == 0L) {
+            throw IllegalStateException("That cloned voice's recording is missing — record it again.")
+        }
+        val (samples, sampleRate) = parseWav(wav.readBytes())
+        return Triple(samples, sampleRate, entry.optString("transcript"))
     }
 
     private fun stopSpeakingInternal() {

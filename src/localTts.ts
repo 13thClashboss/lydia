@@ -1,18 +1,20 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
 /**
- * Bridge to the native LocalTts plugin (Android app only): Kokoro-82M and
- * Piper neural voices running on the phone via sherpa-onnx. Free, unlimited,
+ * Bridge to the native LocalTts plugin (Android app only): Kokoro-82M,
+ * Piper and Supertonic 3 neural voices running on the phone via sherpa-onnx. Free, unlimited,
  * offline — no key, no quota. Models download on demand; in the browser/PWA
  * every call is a safe "not available".
  */
 
-export type LocalVoiceEngine = 'piper' | 'kokoro';
+export type LocalVoiceEngine = 'piper' | 'kokoro' | 'supertonic' | 'pocket';
 
 export interface LocalVoiceModelInfo {
   engine: LocalVoiceEngine;
   label: string;
   downloaded: boolean;
+  /** An older model pack is on disk and must be re-downloaded (Kokoro int8 -> fp32). */
+  outdated?: boolean;
   downloading?: boolean;
   downloadPercent?: number;
   downloadPhase?: string;
@@ -28,6 +30,9 @@ interface LocalTtsPlugin {
   deleteModel(opts: { engine: LocalVoiceEngine }): Promise<void>;
   speak(opts: { engine: LocalVoiceEngine; text: string; voice?: string; speed?: number }): Promise<void>;
   stop(): Promise<void>;
+  listClones(): Promise<{ clones: ClonedVoice[] }>;
+  saveClone(opts: { name: string; transcript: string; wavBase64: string }): Promise<{ clone: ClonedVoice }>;
+  deleteClone(opts: { id: string }): Promise<void>;
   addListener(
     event: 'downloadProgress' | 'speakingState',
     cb: (data: any) => void,
@@ -36,9 +41,18 @@ interface LocalTtsPlugin {
 
 const Native = registerPlugin<LocalTtsPlugin>('LocalTts');
 
+/** A Pocket voice clone: reference recording + what was said in it, stored on-device. */
+export interface ClonedVoice {
+  id: string;
+  name: string;
+  transcript: string;
+  durationSec: number;
+  createdAt: number;
+}
+
 export const hasLocalVoices = (): boolean => Capacitor.isNativePlatform();
 
-/** Beginner order: Piper first (small + fast), Kokoro as the quality upgrade. */
+/** Beginner order: Piper first (small + fast), then the quality upgrades. */
 export const LOCAL_VOICE_ENGINES: {
   engine: LocalVoiceEngine;
   label: string;
@@ -56,10 +70,24 @@ export const LOCAL_VOICE_ENGINES: {
   },
   {
     engine: 'kokoro',
-    label: 'Kokoro — best quality',
-    size: '~98 MB',
+    label: 'Kokoro — best quality (full)',
+    size: '~320 MB',
     blurb:
-      'Studio-grade voice that rivals paid cloud voices, with 11 voices to pick from. A little slower to start and heavier on battery — the quality upgrade.',
+      'Studio-grade voice that rivals paid cloud voices, with 11 voices to pick from. This is the full-quality version — the old compressed one sounded scratchy on Android. A little slower to start and heavier on battery.',
+  },
+  {
+    engine: 'supertonic',
+    label: 'Supertonic — clean & fast',
+    size: '~129 MB',
+    blurb:
+      'Very clean 44.1 kHz voice (Supertonic 3), 10 voices, and faster than Kokoro on most phones. Great middle ground between Piper and Kokoro.',
+  },
+  {
+    engine: 'pocket',
+    label: 'Pocket — clone a voice',
+    size: '~94 MB',
+    blurb:
+      'Record 5–30 seconds of a voice and Pocket learns to speak in it — your own voice, or someone who said yes. Free, unlimited and offline; the recording never leaves your phone.',
   },
 ];
 
@@ -76,6 +104,20 @@ export const KOKORO_VOICES: { id: number; name: string }[] = [
   { id: 6, name: 'Michael — American male' },
   { id: 9, name: 'George — British male' },
   { id: 10, name: 'Lewis — British male' },
+];
+
+/** Supertonic 3 speakers; id = speaker id the model uses (F1-F5, then M1-M5). */
+export const SUPERTONIC_VOICES: { id: number; name: string }[] = [
+  { id: 0, name: 'F1 — female (default)' },
+  { id: 1, name: 'F2 — female' },
+  { id: 2, name: 'F3 — female' },
+  { id: 3, name: 'F4 — female' },
+  { id: 4, name: 'F5 — female' },
+  { id: 5, name: 'M1 — male' },
+  { id: 6, name: 'M2 — male' },
+  { id: 7, name: 'M3 — male' },
+  { id: 8, name: 'M4 — male' },
+  { id: 9, name: 'M5 — male' },
 ];
 
 /* Cached download state so the voice chain can decide synchronously. */
@@ -154,4 +196,124 @@ export async function speakLocal(
 
 export function stopLocalSpeech() {
   if (hasLocalVoices()) Native.stop().catch(() => {});
+}
+
+/* ---------------- Pocket voice clones ---------------- */
+
+export async function listClonedVoices(): Promise<ClonedVoice[]> {
+  if (!hasLocalVoices()) return [];
+  const res = await Native.listClones();
+  return Array.isArray(res?.clones) ? res.clones : [];
+}
+
+export async function saveClonedVoice(
+  name: string,
+  transcript: string,
+  wavBase64: string,
+): Promise<ClonedVoice> {
+  const res = await Native.saveClone({ name, transcript, wavBase64 });
+  return res.clone;
+}
+
+export async function deleteClonedVoice(id: string): Promise<void> {
+  if (!hasLocalVoices()) return;
+  await Native.deleteClone({ id });
+}
+
+/** Sentence to read aloud while recording a clone — varied sounds, ~15 seconds. */
+export const CLONE_PROMPT_TEXT =
+  'Hi, this is my voice. I like bright mornings, strong coffee, and long drives ' +
+  'with good music. The quick brown fox jumps over the lazy dog near the river bank.';
+
+/**
+ * Record the mic to a 24 kHz mono 16-bit WAV (Pocket's native rate).
+ * Returns a handle: stop() resolves the WAV as base64 + duration, cancel()
+ * throws the take away. Auto-stops at maxSec so a forgotten recording
+ * can't run forever.
+ */
+export async function startCloneRecording(maxSec = 30): Promise<{
+  stop: () => Promise<{ wavBase64: string; durationSec: number }>;
+  cancel: () => void;
+}> {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  const ctx = new AudioContext();
+  const source = ctx.createMediaStreamSource(stream);
+  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  const chunks: Float32Array[] = [];
+  let frames = 0;
+  const maxFrames = maxSec * ctx.sampleRate;
+  processor.onaudioprocess = (e) => {
+    if (frames >= maxFrames) return;
+    const data = e.inputBuffer.getChannelData(0);
+    chunks.push(new Float32Array(data));
+    frames += data.length;
+  };
+  source.connect(processor);
+  processor.connect(ctx.destination);
+  let done = false;
+  const teardown = () => {
+    try { processor.disconnect(); } catch { /* already gone */ }
+    try { source.disconnect(); } catch { /* already gone */ }
+    stream.getTracks().forEach((t) => t.stop());
+    ctx.close().catch(() => {});
+  };
+  return {
+    stop: async () => {
+      if (done) throw new Error('Recording already finished.');
+      done = true;
+      const sampleRate = ctx.sampleRate;
+      teardown();
+      const total = chunks.reduce((n, c) => n + c.length, 0);
+      const merged = new Float32Array(total);
+      let off = 0;
+      for (const c of chunks) { merged.set(c, off); off += c.length; }
+      const durationSec = total / sampleRate;
+      return { wavBase64: encodeWavBase64(merged, sampleRate, 24000), durationSec };
+    },
+    cancel: () => {
+      if (done) return;
+      done = true;
+      teardown();
+    },
+  };
+}
+
+/** Downsample float PCM to targetRate and encode a 16-bit mono WAV as base64. */
+function encodeWavBase64(samples: Float32Array, fromRate: number, targetRate: number): string {
+  const ratio = fromRate / targetRate;
+  const outLen = Math.floor(samples.length / ratio);
+  const buffer = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + outLen * 2, true);
+  writeStr(8, 'WAVEfmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, outLen * 2, true);
+  for (let i = 0; i < outLen; i++) {
+    // Average the source window instead of point-sampling (less aliasing).
+    const start = Math.floor(i * ratio);
+    const end = Math.min(samples.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += samples[j];
+    const v = Math.max(-1, Math.min(1, sum / Math.max(1, end - start)));
+    view.setInt16(44 + i * 2, Math.round(v * 32767), true);
+  }
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
 }
