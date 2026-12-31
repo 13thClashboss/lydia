@@ -6,13 +6,15 @@ import LiveCall, { CallTurn } from './LiveCall';
 import { SettingsScreen, SettingsTab } from './Settings';
 import {
   chatWithFallback,
+  generateImage,
   hasUsableChatProvider,
   onVoiceNotice,
   shouldUseDeviceRecognition,
   synthesizeSpeech,
   transcribeAudio,
 } from './api';
-import { speakDevice, startDeviceRecognition, stopDeviceSpeech, DeviceRecognition } from './deviceVoice';
+import { classifyIntent, prefersCloud } from './router';
+import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
 import { ensureLocalReady, isNativeApp } from './localModel';
 import {
@@ -137,21 +139,37 @@ export default function App() {
         const url = URL.createObjectURL(result.blob);
         const audio = new Audio(url);
         audioRef.current = audio;
-        await new Promise<void>((resolve) => {
-          audio.onended = () => resolve();
-          audio.onerror = () => resolve();
-          audio.play().catch(() => resolve());
+        const played = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const done = (ok: boolean) => {
+            if (!settled) {
+              settled = true;
+              resolve(ok);
+            }
+          };
+          audio.onended = () => done(true);
+          // Playback can be blocked when it starts long after the tap that
+          // sent the message (e.g. local model generating) — that used to
+          // fail silently. Now it falls through to the device voice.
+          audio.onerror = () => done(false);
+          audio.play().catch(() => done(false));
         });
         URL.revokeObjectURL(url);
-        return;
+        if (played) return;
       }
-      // Device voice lane, or the free last resort when cloud voice is out of quota.
+      // Device voice lane, or the free last resort when cloud voice is out
+      // of quota / blocked. Native Google TTS in the Android app.
       const s = settingsRef.current;
-      await speakDevice(clean, {
+      const spoke = await speakDevice(clean, {
         voiceName: (result?.kind === 'device' && result.voiceName) || s.deviceVoiceName || undefined,
         rate: s.deviceVoiceRate,
         pitch: s.deviceVoicePitch,
       });
+      if (!spoke) {
+        setNotice(
+          "I couldn't play that out loud — no working voice on this device. Check Settings → Models & Voice, or tap Listen on the message to retry.",
+        );
+      }
     } finally {
       setOrbState('idle');
     }
@@ -167,7 +185,10 @@ export default function App() {
     async (rawText: string, viaVoice = false) => {
       const text = rawText.trim();
       if (!text || busy) return;
-      if (!hasUsableChatProvider(settingsRef.current)) {
+      const isImageAsk =
+        settingsRef.current.smartRouting !== false &&
+        classifyIntent(text, viaVoice).intent === 'image';
+      if (!isImageAsk && !hasUsableChatProvider(settingsRef.current)) {
         setNotice('Set up a provider to start chatting — use the card above, or tap the gear, then Providers.');
         return;
       }
@@ -223,10 +244,55 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       let streamed = '';
+      // Smart routing: judge the task, pick the right brain for it.
+      const s = settingsRef.current;
+      const smart = s.smartRouting !== false;
+      const route = classifyIntent(text, viaVoice);
+      const localWouldAnswer = s.localFirst && isNativeApp();
+      const shouldSpeak =
+        s.replyStyle === 'always' || (viaVoice && s.replyStyle !== 'never');
       try {
+        if (smart && route.intent === 'image') {
+          let spokenLine = 'I made that image for you — it is in the chat.';
+          try {
+            const img = await generateImage(s, text, controller.signal);
+            patchAssistant({
+              content: img.caption || "Here's what I made:",
+              image: img.image,
+              lane: img.laneLabel,
+              routed: `Routed: image → ${img.laneLabel.split(' · ')[0]}`,
+            });
+          } catch (e: any) {
+            if (controller.signal.aborted) throw e;
+            if (e?.code === 'NO_GEMINI_KEY') {
+              spokenLine =
+                'I can make pictures, but I need a free Gemini key first. There is a button in the chat to add one.';
+              patchAssistant({
+                content:
+                  "I can make pictures, but image generation runs on Gemini and there's no Gemini key saved yet. Add a free one and ask again — it takes about a minute.",
+                routed: 'Routed: image → needs a Gemini key',
+                needsGeminiKey: true,
+              });
+            } else {
+              spokenLine = "I couldn't make that image. The details are in the chat.";
+              patchAssistant({
+                content: `I couldn't make that image. ${e?.message ?? ''}`.trim(),
+                routed: 'Routed: image → Gemini',
+              });
+            }
+          }
+          setBusy(false);
+          if (shouldSpeak) {
+            await speak(spokenLine);
+          } else {
+            setOrbState('idle');
+          }
+          return;
+        }
+        const preferCloud = smart && prefersCloud(route.intent) && localWouldAnswer;
         const result = await chatWithFallback(
-          settingsRef.current,
-          buildSystemPrompt(settingsRef.current, memoriesRef.current),
+          s,
+          buildSystemPrompt(s, memoriesRef.current),
           history.map((m) => ({ role: m.role, content: m.content })),
           (piece) => {
             streamed += piece;
@@ -234,6 +300,7 @@ export default function App() {
           },
           (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
           controller.signal,
+          { preferCloud },
         );
         const { clean, saved } = extractMemories(result.text);
         const toSave = [...saved];
@@ -249,11 +316,16 @@ export default function App() {
         patchAssistant({
           content: clean || result.text,
           lane: result.laneLabel,
+          // Only label it when routing actually changed which brain answered.
+          routed: preferCloud
+            ? `Routed: ${route.intent === 'coding' ? 'coding' : 'hard question'} → ${result.laneLabel.split(' · ')[0]}`
+            : undefined,
           savedMemories: toSave.length ? toSave : undefined,
         });
         setBusy(false);
-        const replyStyle = settingsRef.current.replyStyle ?? 'match';
-        if (replyStyle === 'always' || (replyStyle === 'match' && viaVoice)) {
+        // Voice in = voice out, guaranteed (device voice fallback in speak()).
+        // Only an explicit "Never speak" reply style overrides it.
+        if (shouldSpeak) {
           await speak(clean || result.text);
         } else {
           setOrbState('idle');
@@ -286,6 +358,7 @@ export default function App() {
 
   const startRecording = async () => {
     if (recording || busy) return;
+    unlockSpeech(); // prime audio now, inside the tap, so the spoken reply isn't blocked later
     stopSpeaking();
     // Free device listening when it's the chosen lane (or cloud voice-in is
     // out of quota / not set up) — no recording upload, no key, no limit.
@@ -606,6 +679,21 @@ export default function App() {
                   ) : (
                     <p className="whitespace-pre-wrap">{m.content}</p>
                   )}
+                  {m.image && (
+                    <img
+                      src={m.image}
+                      alt="Generated image"
+                      className="mt-2 w-full max-w-sm rounded-2xl border border-blue-500/25"
+                    />
+                  )}
+                  {m.needsGeminiKey && (
+                    <button
+                      className="mt-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-sm font-semibold px-4 py-2 transition-colors"
+                      onClick={() => openSettings('providers')}
+                    >
+                      Add a free Gemini key
+                    </button>
+                  )}
                   {m.savedMemories && m.savedMemories.length > 0 && (
                     <p className="mt-2 text-xs text-sky-200 bg-blue-500/15 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
                       <BrainIcon size={14} className="shrink-0" /> Remembered: {m.savedMemories.join(' · ')}
@@ -623,6 +711,9 @@ export default function App() {
                       </button>
                       {m.lane && <span className="text-[11px] text-slate-500">{m.lane}</span>}
                     </div>
+                  )}
+                  {m.routed && (
+                    <p className="mt-1.5 text-[11px] text-sky-300/80">{m.routed}</p>
                   )}
                 </div>
               </div>

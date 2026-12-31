@@ -1118,6 +1118,37 @@ function RolesTab({
       )}
 
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="font-bold">Smart routing</h3>
+          <button
+            role="switch"
+            aria-checked={settings.smartRouting !== false}
+            aria-label="Smart routing"
+            className={
+              'relative w-12 h-7 shrink-0 rounded-full transition-colors ' +
+              (settings.smartRouting !== false ? 'bg-blue-600' : 'bg-slate-600')
+            }
+            onClick={() =>
+              onChange({ ...settings, smartRouting: !(settings.smartRouting !== false) })
+            }
+          >
+            <span
+              className={
+                'absolute top-1 w-5 h-5 rounded-full bg-white transition-all ' +
+                (settings.smartRouting !== false ? 'left-6' : 'left-1')
+              }
+            />
+          </button>
+        </div>
+        <p className={hintCls + ' mt-1'}>
+          Lydia picks the right brain for each message: everyday chat stays on your
+          on-device model (fast, private, unlimited), coding and hard questions go to a
+          cloud model, “draw me…” requests make a picture with Gemini, and voice messages
+          always get a spoken reply. Turn it off to always use your 1st-try order above.
+        </p>
+      </section>
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
         <h3 className="font-bold">Reply style</h3>
         <p className={hintCls + ' mt-1'}>
           Match how I sent it: type a message, get a text reply; talk to Lydia, she talks back

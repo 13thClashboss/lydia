@@ -1,14 +1,45 @@
 /**
  * Free on-device voice: system text-to-speech, system speech recognition,
  * and a cache for Gemini voice previews so re-testing a voice costs no quota.
- * Works in browsers and in the Android app's WebView (which exposes the
- * phone's built-in TTS voices).
+ * In the Android app this uses a native TextToSpeech plugin — the WebView's
+ * built-in speechSynthesis is missing/unreliable on many phones, which made
+ * voice replies come back silent. Browsers use speechSynthesis directly.
  */
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+interface DeviceTtsPlugin {
+  speak(opts: { text: string; voiceName?: string; rate?: number; pitch?: number }): Promise<void>;
+  stop(): Promise<void>;
+}
+const NativeTts = registerPlugin<DeviceTtsPlugin>('DeviceTts');
+const isNative = () => Capacitor.isNativePlatform();
 
 /* ---------------- Device text-to-speech ---------------- */
 
 export const hasDeviceTts = () =>
-  typeof window !== 'undefined' && 'speechSynthesis' in window;
+  isNative() || (typeof window !== 'undefined' && 'speechSynthesis' in window);
+
+/**
+ * Prime audio inside a user tap (mic/send button). Browsers and WebViews
+ * block audio that starts long after the tap — e.g. after a local model
+ * finishes generating — unless playback was unlocked during a gesture.
+ */
+export function unlockSpeech() {
+  try {
+    if (!isNative() && hasDeviceTts()) {
+      const utter = new SpeechSynthesisUtterance(' ');
+      utter.volume = 0;
+      window.speechSynthesis.speak(utter);
+    }
+    const silent = new Audio(
+      'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=',
+    );
+    silent.volume = 0;
+    silent.play().catch(() => {});
+  } catch {
+    /* unlocking is best-effort */
+  }
+}
 
 /**
  * Google Speech Services voices — Google's own nice voices, built into most
@@ -41,31 +72,69 @@ export function whenVoicesReady(): Promise<SpeechSynthesisVoice[]> {
   });
 }
 
-/** Speak with the device voice. Resolves when done (or stopped). */
+/**
+ * Speak with the device voice. Resolves true if speech actually played,
+ * false if no device voice could speak (so callers can say so instead of
+ * failing silently).
+ */
 export async function speakDevice(
   text: string,
   opts: { voiceName?: string; rate?: number; pitch?: number } = {},
-): Promise<void> {
-  if (!hasDeviceTts()) return;
+): Promise<boolean> {
   const clean = text.replace(/\[\[REMEMBER:[^\]]*\]\]/g, '').replace(/[*_#>`~]/g, '').trim();
-  if (!clean) return;
+  if (!clean) return false;
+  // Android app: native Google TTS — the reliable path.
+  if (isNative()) {
+    try {
+      await NativeTts.speak({
+        text: clean.slice(0, 1500),
+        voiceName: opts.voiceName,
+        rate: opts.rate ?? 1,
+        pitch: opts.pitch ?? 1,
+      });
+      return true;
+    } catch {
+      /* fall through to WebView speechSynthesis as a last try */
+    }
+  }
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
   const voices = await whenVoicesReady();
-  await new Promise<void>((resolve) => {
+  return new Promise<boolean>((resolve) => {
     const utter = new SpeechSynthesisUtterance(clean.slice(0, 900));
     const pick =
       voices.find((v) => v.name === opts.voiceName) ?? voices[0];
     if (pick) utter.voice = pick;
     utter.rate = Math.min(2, Math.max(0.5, opts.rate ?? 1));
     utter.pitch = Math.min(2, Math.max(0.5, opts.pitch ?? 1));
-    utter.onend = () => resolve();
-    utter.onerror = () => resolve();
+    let started = false;
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    utter.onstart = () => {
+      started = true;
+    };
+    utter.onend = () => done(true);
+    utter.onerror = () => done(started);
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(utter);
+    // Some WebViews accept the utterance and never speak — don't hang forever.
+    setTimeout(() => {
+      if (!started) {
+        window.speechSynthesis.cancel();
+        done(false);
+      }
+    }, 3000);
   });
 }
 
 export function stopDeviceSpeech() {
-  if (hasDeviceTts()) window.speechSynthesis.cancel();
+  if (isNative()) NativeTts.stop().catch(() => {});
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window)
+    window.speechSynthesis.cancel();
 }
 
 /* ---------------- Device speech recognition ---------------- */

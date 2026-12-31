@@ -1,4 +1,4 @@
-import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, Lane, Message, Provider, Settings } from './types';
+import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, GEMINI_IMAGE_MODELS, Lane, Message, Provider, Settings } from './types';
 import {
   getCachedPreview,
   hasDeviceRecognition,
@@ -195,28 +195,43 @@ export async function chatWithFallback(
   onChunk: (t: string) => void,
   onLaneSwitch: (label: string) => void,
   signal: AbortSignal,
+  opts: { preferCloud?: boolean } = {},
 ): Promise<ChatResult> {
   const lanes = settings.roles.chat.filter((l) =>
     settings.providers.some((p) => p.id === l.providerId),
   );
-  if (lanes.length === 0 && !(settings.localFirst && isNativeApp())) {
+  const localAvailable = settings.localFirst && isNativeApp();
+  if (lanes.length === 0 && !localAvailable) {
     throw new Error('No chat provider is set up yet. Open Settings → Providers and add one.');
   }
   let lastError: Error | null = null;
-  // On-device brain first (Android app): free, private, works offline.
-  // If it fails before producing text, cloud lanes below take over.
-  if (settings.localFirst && isNativeApp()) {
+  // Smart routing: coding / hard questions skip the small on-device model and
+  // go to the cloud chain first; local becomes the last-resort fallback.
+  const localFirst = localAvailable && !(opts.preferCloud && lanes.length > 0);
+  const tryLocal = async (isFallback: boolean): Promise<ChatResult> => {
     let gotText = false;
     try {
       const text = await chatLocal(settings.localTier, system, turns, (t) => {
         gotText = true;
         onChunk(t);
       }, signal);
-      return { text, laneLabel: tierLabel(settings.localTier), usedFallback: false };
+      return { text, laneLabel: tierLabel(settings.localTier), usedFallback: isFallback };
     } catch (e: any) {
       if (signal.aborted) throw e;
+      const err: any = e instanceof Error ? e : new Error(String(e));
+      if (gotText) err.partial = true; // partial answer shown; never restart elsewhere
+      throw err;
+    }
+  };
+  // On-device brain first (Android app): free, private, works offline.
+  // If it fails before producing text, cloud lanes below take over.
+  if (localFirst) {
+    try {
+      return await tryLocal(false);
+    } catch (e: any) {
+      if (signal.aborted || e?.partial) throw e;
       lastError = e instanceof Error ? e : new Error(String(e));
-      if (gotText || lanes.length === 0) throw lastError;
+      if (lanes.length === 0) throw lastError;
       const next = lanes[0];
       const nextProvider = settings.providers.find((p) => p.id === next.providerId);
       onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model}`);
@@ -253,7 +268,81 @@ export async function chatWithFallback(
       }
     }
   }
+  // Smart routing sent this to the cloud first — if every cloud lane failed
+  // before answering, the on-device model still gets the last word.
+  if (localAvailable && !localFirst) {
+    onLaneSwitch(tierLabel(settings.localTier));
+    return tryLocal(true);
+  }
   throw lastError ?? new Error('Every provider in the fallback chain failed.');
+}
+
+/* ---------------- Image generation (Gemini) ---------------- */
+
+export interface ImageResult {
+  /** data: URL ready to render/store in the message. */
+  image: string;
+  caption: string;
+  laneLabel: string;
+}
+
+/** True when a Gemini key is saved (image generation + live calls need one). */
+export const hasGeminiKey = (settings: Settings): boolean =>
+  settings.providers.some((p) => p.type === 'gemini' && cleanKey(p));
+
+/**
+ * Generate an image with Gemini. Throws an error with .code === 'NO_GEMINI_KEY'
+ * when no key is saved, so the UI can offer the add-key path instead.
+ */
+export async function generateImage(
+  settings: Settings,
+  prompt: string,
+  signal: AbortSignal,
+): Promise<ImageResult> {
+  const provider = settings.providers.find((p) => p.type === 'gemini' && cleanKey(p));
+  if (!provider) {
+    const err: any = new Error('Image generation needs a free Gemini key.');
+    err.code = 'NO_GEMINI_KEY';
+    throw err;
+  }
+  let lastError: Error | null = null;
+  for (const model of GEMINI_IMAGE_MODELS) {
+    const res = await apiFetch(
+      `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey(provider) },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+        }),
+      },
+      provider.name,
+    );
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      lastError = new Error(friendlyError(res.status, body, provider.name));
+      // Wrong/retired model name — try the next image model. Quota/auth won't
+      // be fixed by switching models, so stop there.
+      if (res.status === 400 || res.status === 404) continue;
+      throw lastError;
+    }
+    const json = await res.json();
+    const parts: any[] = json?.candidates?.[0]?.content?.parts ?? [];
+    const img = parts.find((p) => p?.inlineData?.data && /^image\//.test(p.inlineData.mimeType ?? ''));
+    if (!img) {
+      lastError = new Error('Gemini answered but sent no image back. Try describing it differently.');
+      continue;
+    }
+    const caption = parts.map((p) => p?.text ?? '').join('').trim();
+    return {
+      image: `data:${img.inlineData.mimeType};base64,${img.inlineData.data}`,
+      caption,
+      laneLabel: `${provider.name} · ${model}`,
+    };
+  }
+  throw lastError ?? new Error('Image generation failed.');
 }
 
 /**

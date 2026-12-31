@@ -45,6 +45,12 @@ export interface Settings {
   deviceVoiceRate: number;
   /** Device-voice pitch (1 = normal). */
   deviceVoicePitch: number;
+  /**
+   * Smart routing: pick the brain by task — chat stays on-device, coding and
+   * hard questions go to a cloud model, picture requests go to image
+   * generation, voice messages get spoken replies. Default ON.
+   */
+  smartRouting: boolean;
 }
 
 /** Lane providerId for the phone/browser's built-in voice (free, offline, no key). */
@@ -59,6 +65,12 @@ export interface Message {
   ts: number;
   /** Which provider/model answered, e.g. "Gemini · gemini-4-hydrogen". */
   lane?: string;
+  /** Small "Routed: coding → Kilo Gateway" label when smart routing changed lanes. */
+  routed?: string;
+  /** Generated image as a data URL, rendered in the bubble. */
+  image?: string;
+  /** True when the reply explains a Gemini key is needed (shows an add-key button). */
+  needsGeminiKey?: boolean;
   /** Memories saved from this message, shown as a small chip. */
   savedMemories?: string[];
 }
@@ -91,6 +103,8 @@ export const GEMINI_CHAT_MODELS = [
 ];
 export const GEMINI_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'];
 export const GEMINI_STT_MODELS = ['gemini-transcribe-1', 'gemini-3.8-flash'];
+/** Image generation models, tried in order (newest first). */
+export const GEMINI_IMAGE_MODELS = ['gemini-3.8-flash-image', 'gemini-2.5-flash-image'];
 
 /** Gemini prebuilt TTS voices with plain-English descriptions. */
 export const GEMINI_VOICES: { name: string; desc: string }[] = [
@@ -234,6 +248,7 @@ export function defaultSettings(): Settings {
     localTier: 'mid',
     deviceVoiceRate: 1,
     deviceVoicePitch: 1,
+    smartRouting: true,
   };
 }
 

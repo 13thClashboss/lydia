@@ -62,6 +62,8 @@ export const loadSettings = (): Settings => {
     ...s,
     // Old "speak replies" toggle -> reply style (on meant always speak).
     replyStyle: s.replyStyle ?? (s.speakReplies ? 'always' : 'match'),
+    // Smart routing is new — old saves don't have it, default it ON.
+    smartRouting: s.smartRouting ?? true,
     providers,
     roles: { ...d.roles, ...(s.roles ?? {}) },
     character,
