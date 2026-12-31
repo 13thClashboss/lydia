@@ -116,6 +116,12 @@ export const OPENAI_PRESETS: { name: string; baseUrl: string; model: string; hin
     hint: 'Very fast, generous free tier. Get a key at console.groq.com/keys.',
   },
   {
+    name: 'OmniRoute (your PC)',
+    baseUrl: 'https://your-pc.your-tailnet.ts.net/v1',
+    model: 'auto',
+    hint: 'Your own OmniRoute gateway. On your PC run: tailscale serve --bg 20128 — then replace the address above with the https://…ts.net address it gives you, and paste the API key from OmniRoute Dashboard → Endpoints. Your PC and OmniRoute must be on. (Plain http://localhost only works in the same browser on the PC itself.)',
+  },
+  {
     name: 'Custom / local',
     baseUrl: 'http://localhost:8082/v1',
     model: '',
