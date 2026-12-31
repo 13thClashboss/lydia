@@ -331,9 +331,15 @@ export default function App() {
           content: clean || result.text,
           lane: result.laneLabel,
           // Only label it when routing actually changed which brain answered.
-          routed: preferCloud
-            ? `Routed: ${route.intent === 'coding' ? 'coding' : 'hard question'} → ${result.laneLabel.split(' · ')[0]}`
-            : undefined,
+          routed: !smart
+            ? undefined
+            : preferCloud
+              ? result.answeredBy === 'cloud'
+                ? `Routed: ${route.intent === 'coding' ? 'coding' : 'hard question'} → ${result.laneLabel.split(' · ')[0]}`
+                : `Routed: ${route.intent === 'coding' ? 'coding' : 'hard question'} → on-device (cloud unavailable)`
+              : result.usedFallback && localWouldAnswer && result.answeredBy === 'cloud'
+                ? `Routed: chat → ${result.laneLabel.split(' · ')[0]} (on-device unavailable)`
+                : undefined,
           savedMemories: toSave.length ? toSave : undefined,
         });
         setBusy(false);

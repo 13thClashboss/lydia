@@ -26,6 +26,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Local neural voices (Kokoro-82M + Piper) via sherpa-onnx — free, unlimited,
@@ -90,13 +93,31 @@ class LocalTtsPlugin : Plugin() {
     private var loadedEngine: String? = null
     private var tts: OfflineTts? = null
 
+    /**
+     * Serializes EVERY touch of the native engine (create / generate / free).
+     * Freeing sherpa-onnx while another thread is inside generate() is a
+     * native use-after-free that kills the whole app with no catchable
+     * exception — that was the crash when testing/switching voices quickly.
+     */
+    private val synthLock = ReentrantLock()
+
     private fun modelDir(engine: String) = File(context.filesDir, "local-tts/$engine")
     private fun archiveFile(engine: String) = File(context.filesDir, "local-tts/$engine.tar.bz2")
     private fun partFile(engine: String) = File(context.filesDir, "local-tts/$engine.tar.bz2.part")
 
     private fun isDownloaded(spec: EngineSpec): Boolean {
         val dir = modelDir(spec.id)
-        return spec.required.all { File(dir, it).exists() }
+        // Existence is not enough: a half-extracted model (empty .onnx, or an
+        // espeak-ng-data folder missing its phoneme tables) makes sherpa-onnx
+        // abort natively instead of throwing. Require real, non-empty files.
+        val filesOk = spec.required.all { name ->
+            val f = File(dir, name)
+            if (f.isDirectory) (f.list()?.isNotEmpty() == true) else f.length() > 0
+        }
+        val espeak = File(dir, "espeak-ng-data")
+        val espeakOk = File(espeak, "phondata").length() > 0 &&
+            File(espeak, "phonindex").length() > 0
+        return filesOk && espeakOk
     }
 
     private fun dirBytes(dir: File): Long =
@@ -185,7 +206,7 @@ class LocalTtsPlugin : Plugin() {
                 ret.put("engine", spec.id)
                 ret.put("alreadyDownloaded", false)
                 call.resolve(ret)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 call.reject(e.message ?: "Voice download failed.")
             }
         }
@@ -302,25 +323,30 @@ class LocalTtsPlugin : Plugin() {
         }
         ioExecutor.execute {
             stopSpeakingInternal()
-            if (loadedEngine == spec.id) {
-                tts?.free()
-                tts = null
-                loadedEngine = null
+            // Wait for any in-flight speak() to finish generating before
+            // freeing/deleting — never free under a running generate().
+            synthLock.withLock {
+                if (loadedEngine == spec.id) {
+                    try { tts?.free() } catch (_: Throwable) {}
+                    tts = null
+                    loadedEngine = null
+                }
+                modelDir(spec.id).deleteRecursively()
+                archiveFile(spec.id).delete()
+                partFile(spec.id).delete()
             }
-            modelDir(spec.id).deleteRecursively()
-            archiveFile(spec.id).delete()
-            partFile(spec.id).delete()
             call.resolve()
         }
     }
 
+    /** Caller must hold synthLock. */
     private fun ensureEngine(engine: String): OfflineTts {
         val spec = engines[engine] ?: throw IllegalArgumentException("Unknown voice engine.")
         if (!isDownloaded(spec)) {
             throw IllegalStateException("${spec.label} isn't downloaded yet — get it in Settings → Models & Voice → Local voices.")
         }
         if (loadedEngine == engine && tts != null) return tts!!
-        tts?.free()
+        try { tts?.free() } catch (_: Throwable) {}
         tts = null
         loadedEngine = null
         val dir = modelDir(engine).absolutePath
@@ -351,7 +377,16 @@ class LocalTtsPlugin : Plugin() {
                 )
             )
         }
-        val created = OfflineTts(config = config)
+        val created = try {
+            OfflineTts(config = config)
+        } catch (e: Throwable) {
+            // Native creation failures (bad/incomplete model files) must
+            // surface as a friendly error, never take the app down.
+            throw IllegalStateException(
+                "The ${spec.label} voice files look damaged. Delete it in " +
+                    "Settings → Models & Voice → Local voices and download it again. (${e.message})"
+            )
+        }
         tts = created
         loadedEngine = engine
         return created
@@ -390,91 +425,116 @@ class LocalTtsPlugin : Plugin() {
         }
         val generation = speakGeneration.incrementAndGet()
         speakExecutor.execute {
-            var track: AudioTrack? = null
-            try {
-                val synth = ensureEngine(engine)
-                val sid = voice.toIntOrNull() ?: if (engine == "kokoro") 1 else 0
-                val sampleRate = synth.sampleRate()
-                val minBuf = AudioTrack.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                )
-                track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(maxOf(minBuf, sampleRate)) // ~0.5s of 16-bit mono
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-                audioTrack = track
-                track.play()
-                setSpeaking(true, engine)
-
-                // Producer synthesizes sentence N+1 while the player writes N,
-                // so Kokoro's slower generation doesn't leave gaps.
-                val queue = LinkedBlockingQueue<ShortArray?>()
-                val producer = Thread {
-                    try {
-                        for (sentence in splitSentences(text)) {
-                            if (speakGeneration.get() != generation) break
-                            val audio = synth.generate(sentence, sid, speed)
-                            val pcm = ShortArray(audio.samples.size)
-                            for (i in audio.samples.indices) {
-                                val s = audio.samples[i].coerceIn(-1f, 1f)
-                                pcm[i] = (s * 32767f).toInt().toShort()
-                            }
-                            queue.put(pcm)
-                        }
-                    } catch (_: Exception) {
-                        // Surfaced below if nothing at all was produced.
-                    } finally {
-                        queue.put(null)
-                    }
-                }
-                producer.start()
-
-                var producedAny = false
-                while (true) {
-                    if (speakGeneration.get() != generation) break
-                    val pcm = queue.take() ?: break
-                    producedAny = true
-                    var offset = 0
-                    while (offset < pcm.size && speakGeneration.get() == generation) {
-                        val written = track.write(pcm, offset, pcm.size - offset)
-                        if (written <= 0) break
-                        offset += written
-                    }
-                }
-                producer.join(2_000)
-                if (speakGeneration.get() == generation) {
-                    // Let the buffered tail play out.
-                    track.stop()
-                }
-                if (!producedAny && speakGeneration.get() == generation) {
-                    call.reject("The local voice couldn't generate speech.")
-                } else {
-                    call.resolve()
-                }
-            } catch (e: Exception) {
-                call.reject(e.message ?: "Local voice failed.")
-            } finally {
-                setSpeaking(false, engine)
+            // Hold synthLock for the WHOLE speak (create + every generate +
+            // playback). Engine switches, deletes and destroy wait their
+            // turn instead of freeing the model mid-generate (native crash).
+            synthLock.withLock {
+                var track: AudioTrack? = null
+                var producer: Thread? = null
                 try {
-                    track?.release()
-                } catch (_: Exception) {
+                    val synth = ensureEngine(engine)
+                    var sid = voice.toIntOrNull() ?: if (engine == "kokoro") 1 else 0
+                    val speakers = try { synth.numSpeakers() } catch (_: Throwable) { 0 }
+                    if (speakers > 0) sid = sid.coerceIn(0, speakers - 1) else sid = 0
+                    val sampleRate = synth.sampleRate()
+                    if (sampleRate !in 8000..96000) {
+                        throw IllegalStateException("The local voice reported a bad sample rate ($sampleRate).")
+                    }
+                    val minBuf = AudioTrack.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                    )
+                    if (minBuf <= 0) throw IllegalStateException("Audio output isn't available right now.")
+                    track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(maxOf(minBuf, sampleRate))
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                    if (track.state != AudioTrack.STATE_INITIALIZED) {
+                        throw IllegalStateException("Audio output couldn't start.")
+                    }
+                    audioTrack = track
+                    track.play()
+                    setSpeaking(true, engine)
+
+                    // Producer synthesizes sentence N+1 while the player
+                    // writes N. It is ALWAYS joined before this lock is
+                    // released, even when interrupted.
+                    val queue = LinkedBlockingQueue<ShortArray?>()
+                    val producerError = arrayOfNulls<Throwable>(1)
+                    producer = Thread {
+                        try {
+                            for (sentence in splitSentences(text)) {
+                                if (speakGeneration.get() != generation) break
+                                val audio = synth.generate(sentence, sid, speed)
+                                val pcm = ShortArray(audio.samples.size)
+                                for (i in audio.samples.indices) {
+                                    val v = audio.samples[i].coerceIn(-1f, 1f)
+                                    pcm[i] = (v * 32767f).toInt().toShort()
+                                }
+                                if (pcm.isNotEmpty()) queue.put(pcm)
+                            }
+                        } catch (e: Throwable) {
+                            producerError[0] = e
+                        } finally {
+                            queue.put(null)
+                        }
+                    }
+                    producer.start()
+
+                    var producedAny = false
+                    while (true) {
+                        if (speakGeneration.get() != generation) break
+                        // Poll (not take) so Stop interrupts promptly even
+                        // while Kokoro is still generating sentence one.
+                        val pcm = queue.poll(200, TimeUnit.MILLISECONDS)
+                        if (pcm == null) {
+                            if (!producer.isAlive && queue.isEmpty()) break
+                            continue
+                        }
+                        producedAny = true
+                        var offset = 0
+                        while (offset < pcm.size && speakGeneration.get() == generation) {
+                            val written = track.write(pcm, offset, pcm.size - offset)
+                            if (written <= 0) break
+                            offset += written
+                        }
+                    }
+                    // Never release the lock (or the track) while generate()
+                    // may still be running in the producer.
+                    producer.join()
+                    if (!producedAny && speakGeneration.get() == generation) {
+                        val why = producerError[0]?.message
+                        call.reject(
+                            if (why.isNullOrBlank()) "The local voice couldn't generate speech."
+                            else "The local voice couldn't generate speech: $why"
+                        )
+                    } else {
+                        call.resolve()
+                    }
+                } catch (e: Throwable) {
+                    try { producer?.join() } catch (_: Throwable) {}
+                    call.reject(e.message ?: "Local voice failed.")
+                } finally {
+                    setSpeaking(false, engine)
+                    try { track?.pause() } catch (_: Throwable) {}
+                    try { track?.flush() } catch (_: Throwable) {}
+                    try { track?.release() } catch (_: Throwable) {}
+                    if (audioTrack === track) audioTrack = null
                 }
-                if (audioTrack === track) audioTrack = null
             }
         }
     }
@@ -496,8 +556,17 @@ class LocalTtsPlugin : Plugin() {
 
     override fun handleOnDestroy() {
         stopSpeakingInternal()
-        tts?.free()
-        tts = null
+        // Only free if no speak() is mid-generate; otherwise the process is
+        // going away anyway and freeing under generate() would crash it.
+        if (synthLock.tryLock()) {
+            try {
+                try { tts?.free() } catch (_: Throwable) {}
+                tts = null
+                loadedEngine = null
+            } finally {
+                synthLock.unlock()
+            }
+        }
         super.handleOnDestroy()
     }
 }

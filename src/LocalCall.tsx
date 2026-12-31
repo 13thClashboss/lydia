@@ -3,6 +3,7 @@ import Orb from './Orb';
 import { OrbState, Settings } from './types';
 import { CallTurn } from './LiveCall';
 import { chatWithFallback, synthesizeSpeech } from './api';
+import { classifyIntent, prefersCloud } from './router';
 import {
   hasDeviceRecognition,
   speakDevice,
@@ -125,6 +126,14 @@ export default function LocalCall({
         },
         () => {},
         controller.signal,
+        // Smart routing in calls too: coding/hard asks go cloud-first,
+        // everyday chat stays on-device; either side falls back to the other.
+        {
+          preferCloud:
+            s.smartRouting !== false &&
+            localFirst &&
+            prefersCloud(classifyIntent(userText, true).intent),
+        },
       );
       if (endedRef.current || generationRef.current !== generation) return;
       const reply = result.text.replace(/\[\[REMEMBER:[^\]]*\]\]/g, '').trim();

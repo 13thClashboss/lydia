@@ -183,6 +183,8 @@ export interface ChatResult {
   laneLabel: string;
   /** True when the first lane failed and a backup answered. */
   usedFallback: boolean;
+  /** Which side actually answered — drives the "Routed:" label. */
+  answeredBy: 'local' | 'cloud';
 }
 
 /**
@@ -216,7 +218,7 @@ export async function chatWithFallback(
         gotText = true;
         onChunk(t);
       }, signal);
-      return { text, laneLabel: tierLabel(settings.localTier), usedFallback: isFallback };
+      return { text, laneLabel: tierLabel(settings.localTier), usedFallback: isFallback, answeredBy: 'local' };
     } catch (e: any) {
       if (signal.aborted) throw e;
       const err: any = e instanceof Error ? e : new Error(String(e));
@@ -257,7 +259,7 @@ export async function chatWithFallback(
           ? await geminiChat(provider, lane.model, system, turns, wrapped, signal)
           : await openAiChat(provider, lane.model, system, turns, wrapped, signal);
       if (!text.trim()) throw new Error('The model sent back an empty reply.');
-      return { text, laneLabel: label, usedFallback: i > 0 || lastError !== null };
+      return { text, laneLabel: label, usedFallback: i > 0 || lastError !== null, answeredBy: 'cloud' };
     } catch (e: any) {
       if (signal.aborted) throw e;
       lastError = e instanceof Error ? e : new Error(String(e));

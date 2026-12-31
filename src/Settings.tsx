@@ -8,6 +8,7 @@ import {
   GEMINI_STT_MODELS,
   GEMINI_TTS_MODELS,
   GEMINI_VOICES,
+  GEMINI_KEY_URL,
   Lane,
   Memory,
   OPENAI_PRESETS,
@@ -61,7 +62,7 @@ import {
   downloadLocalVoice,
   hasLocalVoices,
   refreshLocalVoiceState,
-  speakLocal,
+  speakLocalDetailed,
   stopLocalSpeech,
 } from './localTts';
 
@@ -361,6 +362,24 @@ function ProvidersTab({
           (Kilo doesn't), and reorder anytime in Models &amp; Voice.
         </p>
         <div className="mt-3 grid gap-2">
+          {(() => {
+            const added = settings.providers.some((p) => p.type === 'gemini');
+            return (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2.5 min-w-0">
+                <span className="flex-1 min-w-[140px] font-medium text-[15px] break-words">
+                  Gemini (free tier)
+                  {added && <span className="text-emerald-300 text-sm font-semibold inline-flex items-center gap-1"> · Added <CheckIcon size={14} /></span>}
+                </span>
+                <GetKeyLink url={GEMINI_KEY_URL} />
+                <button
+                  className={btnPrimary + ' shrink-0 !px-3.5 !py-1.5 text-sm'}
+                  onClick={() => add('gemini')}
+                >
+                  {added ? 'Add again' : <span className="inline-flex items-center gap-1"><PlusIcon size={14} /> Add</span>}
+                </button>
+              </div>
+            );
+          })()}
           {OPENAI_PRESETS.slice(0, 6).map((preset) => {
             const added = settings.providers.some(
               (p) => p.type === 'openai' && p.baseUrl.trim().replace(/\/+$/, '') === preset.baseUrl,
@@ -396,14 +415,9 @@ function ProvidersTab({
           canRemove={settings.providers.length > 1}
         />
       ))}
-      <div className="flex gap-3">
-        <button className={btnGhost + ' flex-1'} onClick={() => add('gemini')}>
-          + Add Gemini
-        </button>
-        <button className={btnGhost + ' flex-1'} onClick={() => add('openai')}>
-          + Add other provider
-        </button>
-      </div>
+      <button className={btnGhost + ' w-full'} onClick={() => add('openai')}>
+        + Add other provider
+      </button>
       <p className={hintCls}>
         “Other provider” means any service with an OpenAI-style address — the free ones
         above, or a local setup running on your own computer. You'll paste its address
@@ -660,6 +674,7 @@ function LaneChain({
                 lane={lane}
                 role={role}
                 settings={settings}
+                onChange={onChange}
                 onLane={(next) => setLanes(lanes.map((l, j) => (j === i ? next : l)))}
               />
             </div>
@@ -697,11 +712,13 @@ function LaneEditor({
   lane,
   role,
   settings,
+  onChange,
   onLane,
 }: {
   lane: Lane;
   role: Role;
   settings: Settings;
+  onChange: (s: Settings) => void;
   onLane: (lane: Lane) => void;
 }) {
   const provider = settings.providers.find((p) => p.id === lane.providerId);
@@ -834,13 +851,13 @@ function LaneEditor({
             </optgroup>
           </select>
           <p className={hintCls + ' mt-1'}>
-            Speed and pitch sliders are in “Device voice” below.
+            Speed and pitch sliders are under “Device voice” in the dropdown at the top.
           </p>
         </div>
       ) : lane.providerId === LOCAL_TTS_KOKORO_ID ? (
         <div>
           <label className="block text-xs font-semibold text-slate-400 mb-1">
-            Kokoro voice — runs on your phone, free and unlimited (download it under “Local voices” below)
+            Kokoro voice — runs on your phone, free and unlimited (download it under “Local voices” in the dropdown at the top)
           </label>
           <select
             className={selectCls}
@@ -858,7 +875,7 @@ function LaneEditor({
       ) : lane.providerId === LOCAL_TTS_PIPER_ID ? (
         <p className={hintCls}>
           Piper's Lessac voice — fast and natural, runs on your phone, free and unlimited.
-          Download it under “Local voices” below if you haven't yet.
+          Download it under “Local voices” in the dropdown at the top if you haven't yet.
         </p>
       ) : lane.providerId === DEVICE_STT_ID ? (
         <p className={hintCls}>
@@ -911,6 +928,114 @@ function LaneEditor({
           </p>
         )}
       </div>
+      )}
+      {role === 'tts' && provider?.type === 'gemini' && (
+        <GeminiVoicePicker settings={settings} onChange={onChange} />
+      )}
+    </div>
+  );
+}
+
+
+/**
+ * Gemini voice picker — lives INSIDE the Voice-out lane editor, shown only
+ * when that lane's provider is Gemini (pick provider, then its voices show).
+ * Previews are cached on-device after first play, so replays cost no quota.
+ */
+function GeminiVoicePicker({
+  settings,
+  onChange,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+}) {
+  const [state, setState] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle');
+  const [msg, setMsg] = useState('');
+  const [cachedVoices, setCachedVoices] = useState<Set<string>>(new Set());
+  const refreshCached = () =>
+    listCachedPreviewKeys()
+      .then((keys) =>
+        setCachedVoices(
+          new Set(
+            GEMINI_VOICES.filter((v) => keys.has(previewCacheKey(v.name, VOICE_PREVIEW_TEXT))).map(
+              (v) => v.name,
+            ),
+          ),
+        ),
+      )
+      .catch(() => {});
+  useEffect(() => {
+    refreshCached();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const selectedCached = cachedVoices.has(settings.voiceName);
+  const test = async () => {
+    setState('loading');
+    setMsg(selectedCached ? 'Playing saved preview…' : 'Asking Gemini to speak…');
+    try {
+      const { blob, cached } = await previewGeminiVoice(settings, settings.voiceName);
+      refreshCached();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => {
+        setState('idle');
+        setMsg(
+          cached
+            ? 'Saved preview — replaying it costs no quota.'
+            : 'Saved on this device — hearing it again costs no quota.',
+        );
+        URL.revokeObjectURL(url);
+      };
+      audio.onerror = () => {
+        setState('error');
+        setMsg('That preview would not play.');
+        URL.revokeObjectURL(url);
+      };
+      setState('playing');
+      setMsg(cached ? 'Playing saved preview (free)…' : 'Playing…');
+      await audio.play();
+    } catch (e: any) {
+      setState('error');
+      setMsg(e?.message ?? 'No voice came back. The device/local voice always works.');
+    }
+  };
+  return (
+    <div className="mt-2">
+      <label className="block text-xs font-semibold text-slate-400 mb-1">
+        Gemini voice — Kore is closest to Lydia. Previews save on this device, so replays are free.
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <select
+          className="flex-1 min-w-[180px] rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+          value={settings.voiceName}
+          onChange={(e) => onChange({ ...settings, voiceName: e.target.value })}
+          aria-label="Gemini voice"
+        >
+          {GEMINI_VOICES.map((v) => (
+            <option key={v.name} value={v.name}>
+              {v.name} — {v.desc}
+              {cachedVoices.has(v.name) ? ' · saved' : ''}
+            </option>
+          ))}
+        </select>
+        <button
+          className={btnPrimary + ' inline-flex items-center gap-2 shrink-0'}
+          disabled={state === 'loading'}
+          onClick={test}
+        >
+          {state === 'loading' ? (
+            'Loading…'
+          ) : (
+            <>
+              <PlayIcon size={16} /> {selectedCached ? 'Hear it (saved, free)' : 'Hear it'}
+            </>
+          )}
+        </button>
+      </div>
+      {msg && (
+        <p className={'mt-2 text-sm ' + (state === 'error' ? 'text-red-300' : 'text-slate-300')}>
+          {msg}
+        </p>
       )}
     </div>
   );
@@ -983,7 +1108,9 @@ function LocalVoicesSection({
       return;
     }
     setTesting(engine);
-    const ok = await speakLocal(
+    setError('');
+    try {
+    const { ok, error: speakError } = await speakLocalDetailed(
       engine,
       engine === 'kokoro'
         ? "Hi, I'm Lydia. This is my Kokoro voice, running right on your phone."
@@ -993,8 +1120,18 @@ function LocalVoicesSection({
         speed: settings.localVoiceSpeed,
       },
     );
-    setTesting(null);
-    if (!ok) setError('That voice could not speak — try deleting and re-downloading it.');
+    if (!ok) {
+      const msg = speakError ?? 'That voice could not speak — try deleting and re-downloading it.';
+      setError(msg);
+      toast(msg);
+    }
+    } catch (e: any) {
+      const msg = e?.message ?? 'That voice could not speak.';
+      setError(msg);
+      toast(msg);
+    } finally {
+      setTesting((cur) => (cur === engine ? null : cur));
+    }
   };
 
   const useInChain = (engine: LocalVoiceEngine, first: boolean) => {
@@ -1112,6 +1249,7 @@ function LocalVoicesSection({
                   <>
                     <button
                       className={btnGhost + ' inline-flex items-center gap-2'}
+                      disabled={testing !== null && testing !== spec.engine}
                       onClick={() => test(spec.engine)}
                     >
                       {testing === spec.engine ? (
@@ -1174,24 +1312,13 @@ function RolesTab({
   onChange: (s: Settings) => void;
 }) {
   const toast = useToast();
-  const [voiceTest, setVoiceTest] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle');
-  const [voiceMsg, setVoiceMsg] = useState('');
-  const [cachedVoices, setCachedVoices] = useState<Set<string>>(new Set());
+  const [section, setSection] = useState<
+    'chat' | 'voice-out' | 'voice-in' | 'local-voices' | 'device-voice' | 'routing'
+  >('chat');
   const [deviceVoices, setDeviceVoices] = useState<SpeechSynthesisVoice[]>(() => getDeviceVoices());
   const [deviceTest, setDeviceTest] = useState<'idle' | 'playing'>('idle');
 
-  const refreshCached = () =>
-    listCachedPreviewKeys().then((keys) =>
-      setCachedVoices(
-        new Set(
-          GEMINI_VOICES.filter((v) => keys.has(previewCacheKey(v.name, VOICE_PREVIEW_TEXT))).map(
-            (v) => v.name,
-          ),
-        ),
-      ),
-    );
   useEffect(() => {
-    refreshCached();
     let cancelled = false;
     whenVoicesReady().then((v) => {
       if (!cancelled) setDeviceVoices(v);
@@ -1204,7 +1331,6 @@ function RolesTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const selectedCached = cachedVoices.has(settings.voiceName);
   const hasGeminiKey = settings.providers.some((p) => p.type === 'gemini' && p.apiKey.trim());
   const ttsLanes = settings.roles.tts;
   const sttLanes = settings.roles.stt;
@@ -1213,32 +1339,6 @@ function RolesTab({
   );
   const setRoleLanes = (role: Role, lanes: Lane[]) =>
     onChange({ ...settings, roles: { ...settings.roles, [role]: lanes } });
-
-  const testVoice = async () => {
-    setVoiceTest('loading');
-    setVoiceMsg(selectedCached ? 'Playing saved preview…' : 'Asking Gemini to speak…');
-    try {
-      const { blob, cached } = await previewGeminiVoice(settings, settings.voiceName);
-      refreshCached();
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.onended = () => {
-        setVoiceTest('idle');
-        setVoiceMsg(
-          cached
-            ? 'Saved preview — replaying it costs no quota.'
-            : 'Saved on this device — hearing it again costs no quota.',
-        );
-        URL.revokeObjectURL(url);
-      };
-      setVoiceTest('playing');
-      setVoiceMsg(cached ? 'Playing saved preview (free)…' : 'Playing…');
-      await audio.play();
-    } catch (e: any) {
-      setVoiceTest('error');
-      setVoiceMsg(e?.message ?? 'No voice came back. The device voice below always works.');
-    }
-  };
 
   const testDeviceVoice = async () => {
     if (deviceTest === 'playing') {
@@ -1258,10 +1358,31 @@ function RolesTab({
 
   return (
     <div className="space-y-4">
-      <p className={hintCls}>
-        These are the brains Lydia uses. “1st try” is the main one; if it hits a limit or fails,
-        she automatically switches to the backup — you never have to switch by hand. Pick a provider, then pick its model from the dropdown — no typing needed.
-      </p>
+      <div>
+        <label className="block text-sm font-semibold text-slate-200 mb-1" htmlFor="roles-section">
+          What do you want to set up?
+        </label>
+        <select
+          id="roles-section"
+          className="w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-3 font-semibold outline-none focus:border-sky-400/70"
+          value={section}
+          onChange={(e) => setSection(e.target.value as typeof section)}
+          aria-label="Models and voice section"
+        >
+          <option value="chat">Chat brain</option>
+          <option value="voice-out">Voice out (speaking)</option>
+          <option value="voice-in">Voice in (listening)</option>
+          <option value="local-voices">Local voices (free, unlimited)</option>
+          <option value="device-voice">Device voice (free, offline)</option>
+          <option value="routing">Routing &amp; calls</option>
+        </select>
+        <p className={hintCls + ' mt-2'}>
+          “1st try” is the main one; if it hits a limit or fails, Lydia automatically switches
+          to the backup — you never switch by hand. Pick a provider, then pick its model or
+          voice from the dropdown underneath it.
+        </p>
+      </div>
+      {section === 'chat' && (
       <LaneChain
         title={<span className="inline-flex items-center gap-2"><MessageIcon size={18} className="text-sky-300" /> Chat brain</span>}
         explain="The model that writes replies. Kilo (free, no key) is the default; your on-device model or another free provider can carry this too. Gemini is optional — add it under Providers if you want it."
@@ -1269,6 +1390,8 @@ function RolesTab({
         settings={settings}
         onChange={onChange}
       />
+      )}
+      {section === 'voice-out' && (
       <LaneChain
         title={<span className="inline-flex items-center gap-2"><VolumeIcon size={18} className="text-sky-300" /> Voice out (speaking)</span>}
         explain="Turns Lydia's replies into speech. The free device voice is the default, and a downloaded Piper/Kokoro local voice joins this chain automatically. Gemini voice is optional (its free tier runs out fast)."
@@ -1293,6 +1416,8 @@ function RolesTab({
           </button>
         )}
       </LaneChain>
+      )}
+      {section === 'voice-in' && (
       <LaneChain
         title={<span className="inline-flex items-center gap-2"><MicIcon size={18} className="text-sky-300" /> Voice in (listening)</span>}
         explain="Turns your speech into text when you tap the microphone. Groq Whisper is free and accurate; device listening is free with no key at all."
@@ -1330,54 +1455,16 @@ function RolesTab({
             )}
         </div>
       </LaneChain>
+      )}
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
-        <h3 className="font-bold">Gemini voice (optional)</h3>
-        <p className={hintCls + ' mt-1'}>
-          Only used if you add a Gemini key and put a Gemini lane in Voice out above —
-          Lydia speaks with the free device/local voice by default. Kore is the closest
-          match to Lydia's usual voice. Each preview is saved on this device after the first play, so hearing a voice
-          again costs no free quota. Voices marked “saved” replay for free.
-        </p>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <select
-            className="flex-1 min-w-[200px] rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
-            value={settings.voiceName}
-            onChange={(e) => onChange({ ...settings, voiceName: e.target.value })}
-            aria-label="Voice"
-          >
-            {GEMINI_VOICES.map((v) => (
-              <option key={v.name} value={v.name}>
-                {v.name} — {v.desc}
-                {cachedVoices.has(v.name) ? ' · saved' : ''}
-              </option>
-            ))}
-          </select>
-          <button className={btnPrimary + ' inline-flex items-center gap-2'} disabled={voiceTest === 'loading'} onClick={testVoice}>
-            {voiceTest === 'loading' ? (
-              'Loading…'
-            ) : (
-              <>
-                <PlayIcon size={16} /> {selectedCached ? 'Test voice (saved, free)' : 'Test voice'}
-              </>
-            )}
-          </button>
-        </div>
-        {voiceMsg && (
-          <p className={'mt-2 text-sm ' + (voiceTest === 'error' ? 'text-red-300' : 'text-slate-300')}>
-            {voiceMsg}
-          </p>
-        )}
-      </section>
-
-      {hasDeviceTts() && (
+      {section === 'device-voice' && hasDeviceTts() && (
         <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
           <h3 className="font-bold flex items-center gap-2"><SmartphoneIcon size={18} className="text-sky-300" /> Device voice (free, offline)</h3>
           <p className={hintCls + ' mt-1'}>
             These are Google's own voices from your phone's Google Speech Services — the nice
             ones, built in and free. They run on the phone — no key, no quota, no limit,
             works offline. This is Lydia's default voice; a downloaded Piper/Kokoro voice
-            below can take over for a more natural sound.
+            under “Local voices” can take over for a more natural sound.
           </p>
           <div className="mt-3 space-y-3">
             <div>
@@ -1460,8 +1547,22 @@ function RolesTab({
         </section>
       )}
 
-      <LocalVoicesSection settings={settings} onChange={onChange} />
+      {section === 'device-voice' && !hasDeviceTts() && (
+        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+          <h3 className="font-bold">Device voice</h3>
+          <p className={hintCls + ' mt-1'}>
+            This browser doesn't offer a built-in voice. In the Android app, Google's
+            on-device voices show up here — free and offline.
+          </p>
+        </section>
+      )}
 
+      {section === 'local-voices' && (
+        <LocalVoicesSection settings={settings} onChange={onChange} />
+      )}
+
+      {section === 'routing' && (
+      <>
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
         <h3 className="font-bold">Live call mode</h3>
         <p className={hintCls + ' mt-1'}>
@@ -1533,6 +1634,8 @@ function RolesTab({
           <option value="never">Never speak</option>
         </select>
       </section>
+      </>
+      )}
     </div>
   );
 }

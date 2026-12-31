@@ -118,14 +118,14 @@ export async function deleteLocalVoice(engine: LocalVoiceEngine): Promise<void> 
  * Resolves true if speech played, false if the model isn't there / failed,
  * so the voice chain can fall through to the next lane.
  */
-export async function speakLocal(
+export async function speakLocalDetailed(
   engine: LocalVoiceEngine,
   text: string,
   opts: { voice?: string; speed?: number } = {},
-): Promise<boolean> {
-  if (!hasLocalVoices()) return false;
+): Promise<{ ok: boolean; error?: string }> {
+  if (!hasLocalVoices()) return { ok: false, error: 'Local voices need the Android app.' };
   const clean = text.replace(/\[\[REMEMBER:[^\]]*\]\]/g, '').replace(/[*_#>`~]/g, '').trim();
-  if (!clean) return false;
+  if (!clean) return { ok: false, error: 'Nothing to say.' };
   try {
     await Native.speak({
       engine,
@@ -133,10 +133,20 @@ export async function speakLocal(
       voice: opts.voice ?? '',
       speed: opts.speed ?? 1,
     });
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (e: any) {
+    // Never let a native voice failure bubble up as an app crash — the
+    // caller shows this message and falls through to the next voice lane.
+    return { ok: false, error: e?.message ?? 'The local voice failed.' };
   }
+}
+
+export async function speakLocal(
+  engine: LocalVoiceEngine,
+  text: string,
+  opts: { voice?: string; speed?: number } = {},
+): Promise<boolean> {
+  return (await speakLocalDetailed(engine, text, opts)).ok;
 }
 
 export function stopLocalSpeech() {
