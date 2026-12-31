@@ -1,0 +1,1112 @@
+import { useRef, useState } from 'react';
+import {
+  GEMINI_CHAT_MODELS,
+  GEMINI_STT_MODELS,
+  GEMINI_TTS_MODELS,
+  GEMINI_VOICES,
+  Lane,
+  Memory,
+  OPENAI_PRESETS,
+  Provider,
+  Role,
+  Settings,
+  uid,
+} from './types';
+import { synthesizeSpeech, testProvider } from './api';
+import { isIos, useInstallPrompt } from './pwa';
+
+const inputCls =
+  'w-full rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5 text-[15px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-400/70';
+const labelCls = 'block text-sm font-semibold text-slate-200 mb-1';
+const hintCls = 'text-[13px] text-slate-400 leading-snug';
+const btnPrimary =
+  'rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-semibold px-4 py-2.5 disabled:opacity-50';
+const btnGhost =
+  'rounded-xl border border-blue-500/30 text-slate-200 hover:bg-blue-500/10 px-4 py-2.5 font-medium disabled:opacity-50';
+
+function modelSuggestions(provider: Provider | undefined, role: Role): string[] {
+  if (!provider || provider.type !== 'gemini') return [];
+  if (role === 'chat') return GEMINI_CHAT_MODELS;
+  if (role === 'tts') return GEMINI_TTS_MODELS;
+  return GEMINI_STT_MODELS;
+}
+
+/* ---------------- First-run wizard ---------------- */
+
+type WizardStep = 'welcome' | 'gemini' | 'other';
+
+export function Wizard({
+  settings,
+  onChange,
+  onDone,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+  onDone: () => void;
+}) {
+  const [step, setStep] = useState<WizardStep>('welcome');
+  const [key, setKey] = useState('');
+  const [preset, setPreset] = useState(0);
+  const [baseUrl, setBaseUrl] = useState(OPENAI_PRESETS[0].baseUrl);
+  const [model, setModel] = useState(OPENAI_PRESETS[0].model);
+  const [otherKey, setOtherKey] = useState('');
+  const [status, setStatus] = useState<'idle' | 'testing' | 'ok' | 'error'>('idle');
+  const [message, setMessage] = useState('');
+
+  const statusBox = message && (
+    <p
+      className={
+        'mt-3 text-sm rounded-xl px-3 py-2 leading-relaxed ' +
+        (status === 'ok'
+          ? 'bg-emerald-500/15 text-emerald-200'
+          : status === 'error'
+            ? 'bg-red-500/15 text-red-200'
+            : 'bg-blue-500/15 text-sky-200')
+      }
+    >
+      {message}
+    </p>
+  );
+
+  const saveGeminiAndTest = async () => {
+    const trimmed = key.trim();
+    if (!trimmed) {
+      setStatus('error');
+      setMessage('Paste your key in the box first.');
+      return;
+    }
+    setStatus('testing');
+    setMessage('Checking your key with Google…');
+    // Reuse an existing Gemini provider if there is one; otherwise add it.
+    const existing = settings.providers.find((p) => p.type === 'gemini');
+    const gemini: Provider = existing
+      ? { ...existing, apiKey: trimmed }
+      : { id: uid(), name: 'Gemini', type: 'gemini', baseUrl: '', apiKey: trimmed };
+    const providers = existing
+      ? settings.providers.map((p) => (p.id === gemini.id ? gemini : p))
+      : [...settings.providers, gemini];
+    const chatLane = settings.roles.chat.find((l) => l.providerId === gemini.id);
+    const roles = chatLane
+      ? settings.roles
+      : {
+          chat: [
+            { providerId: gemini.id, model: 'gemini-4-hydrogen' },
+            { providerId: gemini.id, model: 'gemini-3.8-flash' },
+          ],
+          tts: [{ providerId: gemini.id, model: 'gemini-3.8-flash-tts' }],
+          stt: [{ providerId: gemini.id, model: 'gemini-transcribe-1' }],
+        };
+    // Save first so the paste is never lost, even if the test fails.
+    onChange({ ...settings, providers, roles });
+    try {
+      const ok = await testProvider(gemini, chatLane?.model);
+      setStatus('ok');
+      setMessage(ok + ' You are all set.');
+    } catch (e: any) {
+      setStatus('error');
+      setMessage(
+        (e?.message ?? 'That key did not work.') +
+          ' I saved it anyway — you can fix it later in Settings → Providers, or go back and pick a different provider.',
+      );
+    }
+  };
+
+  const saveOtherAndTest = async () => {
+    const base = baseUrl.trim().replace(/\/+$/, '');
+    const trimmedModel = model.trim();
+    if (!base) {
+      setStatus('error');
+      setMessage('Enter the provider address (base URL) first.');
+      return;
+    }
+    if (!trimmedModel) {
+      setStatus('error');
+      setMessage('Enter a model name — the provider’s docs list the exact names it accepts.');
+      return;
+    }
+    setStatus('testing');
+    setMessage('Checking the connection…');
+    const name = OPENAI_PRESETS[preset].name.replace(' / local', '');
+    const existing = settings.providers.find(
+      (p) => p.type === 'openai' && p.baseUrl.trim().replace(/\/+$/, '') === base,
+    );
+    const provider: Provider = existing
+      ? { ...existing, apiKey: otherKey.trim() }
+      : { id: uid(), name, type: 'openai', baseUrl: base, apiKey: otherKey.trim() };
+    const providers = existing
+      ? settings.providers.map((p) => (p.id === provider.id ? provider : p))
+      : [...settings.providers, provider];
+    // Make this the chat brain, keeping any existing lanes as backups after it.
+    const rest = settings.roles.chat.filter(
+      (l) => !(l.providerId === provider.id && l.model === trimmedModel),
+    );
+    const roles = {
+      ...settings.roles,
+      chat: [{ providerId: provider.id, model: trimmedModel }, ...rest],
+    };
+    onChange({ ...settings, providers, roles });
+    try {
+      const ok = await testProvider(provider, trimmedModel);
+      setStatus('ok');
+      setMessage(ok + ' You are all set.');
+    } catch (e: any) {
+      setStatus('error');
+      setMessage(
+        (e?.message ?? 'That connection did not work.') +
+          ' I saved it anyway — you can fix it later in Settings → Providers, or go back and pick a different provider.',
+      );
+    }
+  };
+
+  const pickPreset = (i: number) => {
+    setPreset(i);
+    setBaseUrl(OPENAI_PRESETS[i].baseUrl);
+    setModel(OPENAI_PRESETS[i].model);
+    setStatus('idle');
+    setMessage('');
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-6">
+      <div className="fade-up w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-night-850 border border-blue-500/25 p-6 max-h-[92dvh] overflow-y-auto">
+        {step === 'welcome' && (
+          <div>
+            <h2 className="text-2xl font-bold">Hey, I'm Lydia 👋</h2>
+            <p className="mt-3 text-slate-300 leading-relaxed">
+              This is your own AI app. No subscription, no ads — it runs on an API key
+              <em> you</em> own, so nobody can paywall me. You pick the provider:
+            </p>
+            <div className="mt-5 space-y-3">
+              <button
+                className="w-full text-left rounded-2xl border border-blue-400/40 bg-blue-600/15 hover:bg-blue-600/25 px-4 py-3.5"
+                onClick={() => setStep('gemini')}
+              >
+                <span className="font-bold block">✨ Google Gemini — free</span>
+                <span className="text-sm text-slate-300">
+                  Easiest start. Free key, no credit card, includes voice.
+                </span>
+              </button>
+              <button
+                className="w-full text-left rounded-2xl border border-blue-500/30 hover:bg-blue-500/10 px-4 py-3.5"
+                onClick={() => setStep('other')}
+              >
+                <span className="font-bold block">🔌 Another provider</span>
+                <span className="text-sm text-slate-300">
+                  OpenRouter, Groq, a local setup on your own computer, or any
+                  OpenAI-style API you already have a key for.
+                </span>
+              </button>
+              <button
+                className="w-full text-left rounded-2xl border border-slate-500/30 hover:bg-slate-500/10 px-4 py-3.5"
+                onClick={onDone}
+              >
+                <span className="font-bold block">👀 Skip — look around first</span>
+                <span className="text-sm text-slate-300">
+                  Explore the app now, add a provider whenever you're ready in Settings.
+                </span>
+              </button>
+            </div>
+            <p className={hintCls + ' mt-4'}>
+              Keys are stored only on this device and sent only to the provider you pick.
+              You can add more providers later and Lydia will auto-switch if one hits a limit.
+            </p>
+          </div>
+        )}
+
+        {step === 'gemini' && (
+          <div>
+            <h2 className="text-2xl font-bold">Get your free Gemini key</h2>
+            <ol className="mt-4 space-y-3 text-slate-300 leading-relaxed list-decimal pl-5">
+              <li>
+                Open{' '}
+                <a
+                  className="text-sky-300 underline"
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  aistudio.google.com/apikey
+                </a>{' '}
+                and sign in with your Google account.
+              </li>
+              <li>
+                Tap <strong className="text-white">Create API key</strong>. If it asks about a
+                project, pick the default one it offers.
+              </li>
+              <li>Copy the whole key it shows you.</li>
+              <li>Come back here and paste it below.</li>
+            </ol>
+            <p className={hintCls + ' mt-3'}>
+              It's free and doesn't need a credit card. Heads up: on Google's free tier, what
+              you send may be used to improve their products — so keep truly private stuff out
+              until you add another provider.
+            </p>
+            <label className={labelCls + ' mt-5'}>Paste your Gemini API key</label>
+            <input
+              className={inputCls}
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+              placeholder="Paste key here"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+            />
+            {statusBox}
+            <div className="mt-6 flex gap-3">
+              {status === 'ok' ? (
+                <button className={btnPrimary + ' flex-1'} onClick={onDone}>
+                  Start chatting
+                </button>
+              ) : (
+                <button
+                  className={btnPrimary + ' flex-1'}
+                  disabled={status === 'testing'}
+                  onClick={saveGeminiAndTest}
+                >
+                  {status === 'testing' ? 'Testing…' : 'Save & test my key'}
+                </button>
+              )}
+              <button
+                className={btnGhost}
+                onClick={() => {
+                  setStatus('idle');
+                  setMessage('');
+                  setStep('welcome');
+                }}
+              >
+                Back
+              </button>
+            </div>
+            <button className="mt-3 w-full text-sm text-slate-400 underline" onClick={onDone}>
+              Skip for now — I'll add a provider later
+            </button>
+          </div>
+        )}
+
+        {step === 'other' && (
+          <div>
+            <h2 className="text-2xl font-bold">Connect your provider</h2>
+            <p className="mt-3 text-slate-300 leading-relaxed">
+              Pick a preset or type your own address. Anything with an OpenAI-style API works.
+            </p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {OPENAI_PRESETS.map((p, i) => (
+                <button
+                  key={p.name}
+                  className={
+                    'rounded-full px-4 py-2 text-sm font-semibold border ' +
+                    (preset === i
+                      ? 'bg-blue-600 border-blue-500 text-white'
+                      : 'border-blue-500/30 text-slate-300')
+                  }
+                  onClick={() => pickPreset(i)}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+            <p className={hintCls + ' mt-3'}>{OPENAI_PRESETS[preset].hint}</p>
+            <label className={labelCls + ' mt-4'}>Provider address (base URL)</label>
+            <input
+              className={inputCls}
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="https://openrouter.ai/api/v1"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+            />
+            <label className={labelCls + ' mt-4'}>API key</label>
+            <input
+              className={inputCls}
+              value={otherKey}
+              onChange={(e) => setOtherKey(e.target.value)}
+              placeholder="Paste key here (blank is OK for local setups)"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+            />
+            <label className={labelCls + ' mt-4'}>Model name</label>
+            <input
+              className={inputCls}
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              placeholder="Exact model name from the provider"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+            />
+            <p className={hintCls + ' mt-2'}>
+              Voice in/out uses Gemini if you add it later; until then the app uses your
+              device's built-in voice for speaking.
+            </p>
+            {statusBox}
+            <div className="mt-6 flex gap-3">
+              {status === 'ok' ? (
+                <button className={btnPrimary + ' flex-1'} onClick={onDone}>
+                  Start chatting
+                </button>
+              ) : (
+                <button
+                  className={btnPrimary + ' flex-1'}
+                  disabled={status === 'testing'}
+                  onClick={saveOtherAndTest}
+                >
+                  {status === 'testing' ? 'Testing…' : 'Save & test connection'}
+                </button>
+              )}
+              <button
+                className={btnGhost}
+                onClick={() => {
+                  setStatus('idle');
+                  setMessage('');
+                  setStep('welcome');
+                }}
+              >
+                Back
+              </button>
+            </div>
+            <button className="mt-3 w-full text-sm text-slate-400 underline" onClick={onDone}>
+              Skip for now — I'll add a provider later
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Settings ---------------- */
+
+type Tab = 'providers' | 'roles' | 'character' | 'memory' | 'data';
+
+export function SettingsScreen({
+  settings,
+  onChange,
+  memories,
+  onMemories,
+  onClose,
+  onWipe,
+  onImport,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+  memories: Memory[];
+  onMemories: (m: Memory[]) => void;
+  onClose: () => void;
+  onWipe: () => void;
+  onImport: (data: any) => boolean;
+}) {
+  const [tab, setTab] = useState<Tab>('providers');
+  const tabs: { id: Tab; label: string }[] = [
+    { id: 'providers', label: 'Providers' },
+    { id: 'roles', label: 'Models & Voice' },
+    { id: 'character', label: 'Character' },
+    { id: 'memory', label: 'Memory' },
+    { id: 'data', label: 'Your Data' },
+  ];
+  return (
+    <div className="fixed inset-0 z-40 bg-night-950/95 backdrop-blur flex flex-col">
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-blue-500/20 pt-[max(0.75rem,env(safe-area-inset-top))]">
+        <button
+          onClick={onClose}
+          className="rounded-full border border-blue-500/30 w-9 h-9 grid place-items-center text-lg"
+          aria-label="Back to chat"
+        >
+          ←
+        </button>
+        <h2 className="text-lg font-bold">Settings</h2>
+      </div>
+      <div className="flex gap-2 px-4 py-3 overflow-x-auto">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setTab(t.id)}
+            className={
+              'whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold border ' +
+              (tab === t.id
+                ? 'bg-blue-600 border-blue-500 text-white'
+                : 'border-blue-500/30 text-slate-300')
+            }
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex-1 overflow-y-auto px-4 pb-10">
+        <div className="max-w-2xl mx-auto">
+          {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
+          {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
+          {tab === 'character' && <CharacterTab settings={settings} onChange={onChange} />}
+          {tab === 'memory' && <MemoryTab memories={memories} onMemories={onMemories} />}
+          {tab === 'data' && (
+            <DataTab settings={settings} memories={memories} onWipe={onWipe} onImport={onImport} />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProvidersTab({
+  settings,
+  onChange,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+}) {
+  const update = (id: string, patch: Partial<Provider>) =>
+    onChange({
+      ...settings,
+      providers: settings.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    });
+
+  const remove = (id: string) => {
+    const providers = settings.providers.filter((p) => p.id !== id);
+    const roles = { ...settings.roles };
+    (Object.keys(roles) as Role[]).forEach((r) => {
+      roles[r] = roles[r].filter((l) => l.providerId !== id);
+    });
+    onChange({ ...settings, providers, roles });
+  };
+
+  const add = (type: 'gemini' | 'openai') => {
+    const p: Provider = {
+      id: uid(),
+      name: type === 'gemini' ? 'Gemini' : 'New provider',
+      type,
+      baseUrl: type === 'openai' ? 'https://api.openrouter.ai/v1' : '',
+      apiKey: '',
+    };
+    onChange({ ...settings, providers: [...settings.providers, p] });
+  };
+
+  return (
+    <div className="space-y-4">
+      <p className={hintCls}>
+        A provider is a service that runs the AI brain. Gemini is the free one you start with.
+        You can add more later (like OpenRouter, Groq, or a local setup) and Lydia will automatically
+        switch to a backup if one hits its limit. Keys are stored only on this device.
+      </p>
+      {settings.providers.map((p) => (
+        <ProviderCard
+          key={p.id}
+          provider={p}
+          testModel={settings.roles.chat.find((l) => l.providerId === p.id)?.model}
+          onUpdate={(patch) => update(p.id, patch)}
+          onRemove={() => remove(p.id)}
+          canRemove={settings.providers.length > 1}
+        />
+      ))}
+      <div className="flex gap-3">
+        <button className={btnGhost + ' flex-1'} onClick={() => add('gemini')}>
+          + Add Gemini
+        </button>
+        <button className={btnGhost + ' flex-1'} onClick={() => add('openai')}>
+          + Add other provider
+        </button>
+      </div>
+      <p className={hintCls}>
+        “Other provider” means any service with an OpenAI-style address — OpenRouter, Groq, or
+        a local setup running on your own computer. You'll paste its address and key.
+      </p>
+    </div>
+  );
+}
+
+function ProviderCard({
+  provider,
+  testModel,
+  onUpdate,
+  onRemove,
+  canRemove,
+}: {
+  provider: Provider;
+  testModel?: string;
+  onUpdate: (patch: Partial<Provider>) => void;
+  onRemove: () => void;
+  canRemove: boolean;
+}) {
+  const [showKey, setShowKey] = useState(false);
+  const [testState, setTestState] = useState<'idle' | 'testing' | 'ok' | 'error'>('idle');
+  const [testMsg, setTestMsg] = useState('');
+
+  const runTest = async () => {
+    setTestState('testing');
+    setTestMsg('Checking…');
+    try {
+      setTestMsg(await testProvider({ ...provider, apiKey: provider.apiKey.trim(), baseUrl: provider.baseUrl.trim() }, testModel));
+      setTestState('ok');
+    } catch (e: any) {
+      setTestMsg(e?.message ?? 'Test failed.');
+      setTestState('error');
+    }
+  };
+
+  return (
+    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <div className="flex items-center gap-2">
+        <span className="text-xs font-bold uppercase tracking-wide rounded-full bg-blue-600/25 text-sky-200 px-2.5 py-1">
+          {provider.type === 'gemini' ? 'Gemini' : 'OpenAI-style'}
+        </span>
+        <input
+          className="flex-1 bg-transparent font-bold text-[16px] outline-none border-b border-transparent focus:border-sky-400/60 px-1 py-0.5"
+          value={provider.name}
+          onChange={(e) => onUpdate({ name: e.target.value })}
+          aria-label="Provider name"
+        />
+        {canRemove && (
+          <button
+            className="text-red-300 text-sm font-medium px-2 py-1"
+            onClick={() => {
+              if (confirm(`Remove ${provider.name}? Its key will be deleted from this device.`)) onRemove();
+            }}
+          >
+            Remove
+          </button>
+        )}
+      </div>
+
+      {provider.type === 'openai' && (
+        <div>
+          <label className={labelCls}>Provider address (base URL)</label>
+          <input
+            className={inputCls}
+            value={provider.baseUrl}
+            onChange={(e) => onUpdate({ baseUrl: e.target.value })}
+            onBlur={(e) => onUpdate({ baseUrl: e.target.value.trim() })}
+            placeholder="https://openrouter.ai/api/v1"
+            autoCapitalize="off"
+            spellCheck={false}
+          />
+          <p className={hintCls + ' mt-1'}>
+            The address the provider gives you for API access. It usually ends in /v1.
+          </p>
+        </div>
+      )}
+
+      <div>
+        <label className={labelCls}>API key</label>
+        <div className="flex gap-2">
+          <input
+            className={inputCls}
+            type={showKey ? 'text' : 'password'}
+            value={provider.apiKey}
+            onChange={(e) => onUpdate({ apiKey: e.target.value.trim() })}
+            placeholder="Paste key here"
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+          />
+          <button className={btnGhost} onClick={() => setShowKey(!showKey)}>
+            {showKey ? 'Hide' : 'Show'}
+          </button>
+        </div>
+        {provider.type === 'gemini' && (
+          <p className={hintCls + ' mt-1'}>
+            Get a free key at{' '}
+            <a className="text-sky-300 underline" href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
+              aistudio.google.com/apikey
+            </a>
+            .
+          </p>
+        )}
+      </div>
+
+      <div className="flex items-center gap-3">
+        <button className={btnPrimary} disabled={testState === 'testing'} onClick={runTest}>
+          {testState === 'testing' ? 'Testing…' : 'Test connection'}
+        </button>
+        {testMsg && (
+          <span className={'text-sm ' + (testState === 'ok' ? 'text-emerald-300' : testState === 'error' ? 'text-red-300' : 'text-slate-300')}>
+            {testMsg}
+          </span>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function LaneChain({
+  title,
+  explain,
+  role,
+  settings,
+  onChange,
+}: {
+  title: string;
+  explain: string;
+  role: Role;
+  settings: Settings;
+  onChange: (s: Settings) => void;
+}) {
+  const lanes = settings.roles[role];
+  const setLanes = (next: Lane[]) =>
+    onChange({ ...settings, roles: { ...settings.roles, [role]: next } });
+
+  const move = (i: number, dir: -1 | 1) => {
+    const next = [...lanes];
+    const j = i + dir;
+    if (j < 0 || j >= next.length) return;
+    [next[i], next[j]] = [next[j], next[i]];
+    setLanes(next);
+  };
+
+  return (
+    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <h3 className="font-bold">{title}</h3>
+      <p className={hintCls + ' mt-1'}>{explain}</p>
+      <div className="mt-3 space-y-2">
+        {lanes.map((lane, i) => {
+          const provider = settings.providers.find((p) => p.id === lane.providerId);
+          const listId = `${role}-models-${lane.providerId}`;
+          return (
+            <div key={i} className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 p-2.5">
+              <span className="text-xs font-bold text-sky-300 w-14">
+                {i === 0 ? '1st try' : `Backup ${i}`}
+              </span>
+              <select
+                className="rounded-lg bg-night-800 border border-blue-500/25 px-2 py-2 text-sm"
+                value={lane.providerId}
+                onChange={(e) =>
+                  setLanes(lanes.map((l, j) => (j === i ? { ...l, providerId: e.target.value } : l)))
+                }
+                aria-label="Provider"
+              >
+                {settings.providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                className="flex-1 min-w-[150px] rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2 text-sm outline-none focus:border-sky-400/70"
+                value={lane.model}
+                list={listId}
+                onChange={(e) =>
+                  setLanes(lanes.map((l, j) => (j === i ? { ...l, model: e.target.value } : l)))
+                }
+                placeholder="model name"
+                autoCapitalize="off"
+                spellCheck={false}
+                aria-label="Model name"
+              />
+              <datalist id={listId}>
+                {modelSuggestions(provider, role).map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+              <div className="flex gap-1">
+                <button className="px-2 py-1.5 rounded-lg border border-blue-500/25" onClick={() => move(i, -1)} aria-label="Move up">↑</button>
+                <button className="px-2 py-1.5 rounded-lg border border-blue-500/25" onClick={() => move(i, 1)} aria-label="Move down">↓</button>
+                <button
+                  className="px-2 py-1.5 rounded-lg border border-red-500/30 text-red-300"
+                  onClick={() => setLanes(lanes.filter((_, j) => j !== i))}
+                  aria-label="Remove backup"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          );
+        })}
+        {lanes.length === 0 && (
+          <p className="text-sm text-amber-200 bg-amber-500/10 rounded-xl px-3 py-2">
+            Nothing set here yet — add one below so this feature works.
+          </p>
+        )}
+      </div>
+      <button
+        className={btnGhost + ' mt-3 w-full'}
+        onClick={() =>
+          setLanes([
+            ...lanes,
+            {
+              providerId: settings.providers[0]?.id ?? '',
+              model: modelSuggestions(settings.providers[0], role)[0] ?? '',
+            },
+          ])
+        }
+      >
+        + Add a backup
+      </button>
+    </section>
+  );
+}
+
+function RolesTab({
+  settings,
+  onChange,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+}) {
+  const [voiceTest, setVoiceTest] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle');
+  const [voiceMsg, setVoiceMsg] = useState('');
+
+  const testVoice = async () => {
+    setVoiceTest('loading');
+    setVoiceMsg('Asking Gemini to speak…');
+    const blob = await synthesizeSpeech(
+      settings,
+      `Hey, it's ${settings.character.name}. This is how I sound.`,
+    );
+    if (!blob) {
+      setVoiceTest('error');
+      setVoiceMsg("No voice came back. Check your provider key in Providers, then try again. (The app will fall back to your device's built-in voice when chatting.)");
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    audio.onended = () => {
+      setVoiceTest('idle');
+      setVoiceMsg('');
+      URL.revokeObjectURL(url);
+    };
+    setVoiceTest('playing');
+    setVoiceMsg('Playing…');
+    await audio.play().catch(() => {
+      setVoiceTest('error');
+      setVoiceMsg('Your browser blocked the audio. Tap Test voice again.');
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <p className={hintCls}>
+        These are the brains Lydia uses. “1st try” is the main one; if it hits a limit or fails,
+        she automatically switches to the backup — you never have to switch by hand. Model names
+        can be typed in if Google releases a new one.
+      </p>
+      <LaneChain
+        title="💬 Chat brain"
+        explain="The model that writes replies. gemini-4-hydrogen is on the free tier; gemini-3.8-flash makes a good backup."
+        role="chat"
+        settings={settings}
+        onChange={onChange}
+      />
+      <LaneChain
+        title="🔊 Voice out (speaking)"
+        explain="Turns Lydia's replies into speech. If this fails, the app uses your device's built-in voice instead."
+        role="tts"
+        settings={settings}
+        onChange={onChange}
+      />
+      <LaneChain
+        title="🎙️ Voice in (listening)"
+        explain="Turns your speech into text when you tap the microphone. If this fails, the app uses your device's built-in speech recognition."
+        role="stt"
+        settings={settings}
+        onChange={onChange}
+      />
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <h3 className="font-bold">Lydia's voice</h3>
+        <p className={hintCls + ' mt-1'}>
+          Pick the voice that sounds best to you. Kore is the closest match to Lydia's usual
+          voice. Tap Test voice to hear it.
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <select
+            className="flex-1 min-w-[200px] rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
+            value={settings.voiceName}
+            onChange={(e) => onChange({ ...settings, voiceName: e.target.value })}
+            aria-label="Voice"
+          >
+            {GEMINI_VOICES.map((v) => (
+              <option key={v.name} value={v.name}>
+                {v.name} — {v.desc}
+              </option>
+            ))}
+          </select>
+          <button className={btnPrimary} disabled={voiceTest === 'loading'} onClick={testVoice}>
+            {voiceTest === 'loading' ? 'Loading…' : '▶ Test voice'}
+          </button>
+        </div>
+        {voiceMsg && (
+          <p className={'mt-2 text-sm ' + (voiceTest === 'error' ? 'text-red-300' : 'text-slate-300')}>
+            {voiceMsg}
+          </p>
+        )}
+        <label className="mt-4 flex items-center justify-between gap-3 cursor-pointer">
+          <span>
+            <span className="font-semibold block">Speak replies out loud</span>
+            <span className={hintCls}>When on, Lydia reads every reply. Voice chats always get spoken replies.</span>
+          </span>
+          <input
+            type="checkbox"
+            className="w-6 h-6 accent-blue-600"
+            checked={settings.speakReplies}
+            onChange={(e) => onChange({ ...settings, speakReplies: e.target.checked })}
+          />
+        </label>
+      </section>
+    </div>
+  );
+}
+
+function CharacterTab({
+  settings,
+  onChange,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+}) {
+  const c = settings.character;
+  const set = (patch: Partial<typeof c>) =>
+    onChange({ ...settings, character: { ...c, ...patch } });
+  return (
+    <div className="space-y-4">
+      <p className={hintCls}>Who Lydia is. Changes apply to your next message.</p>
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-4">
+        <div>
+          <label className={labelCls}>Name</label>
+          <input className={inputCls} value={c.name} onChange={(e) => set({ name: e.target.value })} />
+        </div>
+        <div>
+          <label className={labelCls}>Greeting</label>
+          <input className={inputCls} value={c.greeting} onChange={(e) => set({ greeting: e.target.value })} />
+          <p className={hintCls + ' mt-1'}>Shown when you start a fresh chat.</p>
+        </div>
+        <div>
+          <label className={labelCls}>Personality</label>
+          <textarea
+            className={inputCls + ' min-h-[160px] leading-relaxed'}
+            value={c.personality}
+            onChange={(e) => set({ personality: e.target.value })}
+          />
+          <p className={hintCls + ' mt-1'}>
+            Plain English is fine — describe how she should talk and act. This is sent to the AI
+            at the start of every chat.
+          </p>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function MemoryTab({
+  memories,
+  onMemories,
+}: {
+  memories: Memory[];
+  onMemories: (m: Memory[]) => void;
+}) {
+  const [draft, setDraft] = useState('');
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editText, setEditText] = useState('');
+
+  const add = () => {
+    const text = draft.trim();
+    if (!text) return;
+    onMemories([{ id: uid(), text, ts: Date.now() }, ...memories]);
+    setDraft('');
+  };
+
+  return (
+    <div className="space-y-4">
+      <p className={hintCls}>
+        Things Lydia remembers about you between chats. She saves these when you say
+        “remember…” in chat, and you can add, edit, or delete them here anytime. Nothing is
+        hidden from you.
+      </p>
+      <div className="flex gap-2">
+        <input
+          className={inputCls}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && add()}
+          placeholder="e.g. My favorite color is blue"
+        />
+        <button className={btnPrimary} onClick={add}>
+          Add
+        </button>
+      </div>
+      {memories.length === 0 && (
+        <p className="text-slate-400 text-sm rounded-2xl border border-blue-500/20 bg-night-850 p-4">
+          No memories yet. Try telling Lydia in chat: “Remember that I like my coffee black.”
+        </p>
+      )}
+      <ul className="space-y-2">
+        {memories.map((m) => (
+          <li key={m.id} className="rounded-2xl bg-night-850 border border-blue-500/20 p-3.5">
+            {editing === m.id ? (
+              <div className="space-y-2">
+                <textarea
+                  className={inputCls}
+                  value={editText}
+                  onChange={(e) => setEditText(e.target.value)}
+                  autoFocus
+                />
+                <div className="flex gap-2">
+                  <button
+                    className={btnPrimary}
+                    onClick={() => {
+                      onMemories(memories.map((x) => (x.id === m.id ? { ...x, text: editText.trim() } : x)));
+                      setEditing(null);
+                    }}
+                  >
+                    Save
+                  </button>
+                  <button className={btnGhost} onClick={() => setEditing(null)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-start gap-3">
+                <p className="flex-1 text-[15px] leading-relaxed">{m.text}</p>
+                <button
+                  className="text-sky-300 text-sm font-medium"
+                  onClick={() => {
+                    setEditing(m.id);
+                    setEditText(m.text);
+                  }}
+                >
+                  Edit
+                </button>
+                <button
+                  className="text-red-300 text-sm font-medium"
+                  onClick={() => onMemories(memories.filter((x) => x.id !== m.id))}
+                >
+                  Delete
+                </button>
+              </div>
+            )}
+            <p className="text-xs text-slate-500 mt-1.5">
+              Saved {new Date(m.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
+            </p>
+          </li>
+        ))}
+      </ul>
+      {memories.length > 0 && (
+        <button
+          className="w-full rounded-xl border border-red-500/40 text-red-200 py-2.5 font-medium"
+          onClick={() => {
+            if (confirm('Delete ALL memories? Lydia will forget everything saved here.')) onMemories([]);
+          }}
+        >
+          Forget everything
+        </button>
+      )}
+    </div>
+  );
+}
+
+function DataTab({
+  settings,
+  memories,
+  onWipe,
+  onImport,
+}: {
+  settings: Settings;
+  memories: Memory[];
+  onWipe: () => void;
+  onImport: (data: any) => boolean;
+}) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [msg, setMsg] = useState('');
+  const { canInstall, installed, install } = useInstallPrompt();
+
+  const exportData = () => {
+    const blob = new Blob(
+      [JSON.stringify({ app: 'lydia', version: 1, settings, memories }, null, 2)],
+      { type: 'application/json' },
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'lydia-backup.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    setMsg('Backup downloaded. Keep it somewhere safe — it contains your API keys.');
+  };
+
+  const importData = async (file: File) => {
+    try {
+      const data = JSON.parse(await file.text());
+      if (onImport(data)) setMsg('Backup restored. Welcome back.');
+      else setMsg('That file does not look like a Lydia backup.');
+    } catch {
+      setMsg('Could not read that file. Make sure it is a Lydia backup (.json).');
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">📲 Install app</h3>
+        {installed ? (
+          <p className={hintCls}>You're using the installed app. Nice.</p>
+        ) : canInstall ? (
+          <>
+            <p className={hintCls}>
+              Install Lydia on this device — home-screen icon, full-screen, works offline
+              for opening and reading your chats.
+            </p>
+            <button className={btnPrimary} onClick={install}>
+              Install app
+            </button>
+          </>
+        ) : (
+          <p className={hintCls}>
+            {isIos()
+              ? 'On iPhone/iPad: open this page in Safari, tap the Share button, then “Add to Home Screen”.'
+              : 'On Android: open this page in Chrome, tap the ⋮ menu, then “Install app” or “Add to Home screen”. On a computer: look for the install icon in Chrome’s address bar.'}{' '}
+            Installing needs the app to be hosted over HTTPS — if you opened it as a
+            downloaded file, host it first (or ask whoever shared it for the link).
+          </p>
+        )}
+      </section>
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Where your stuff lives</h3>
+        <p className={hintCls}>
+          Everything — chats, memories, settings, and API keys — is stored only on this device,
+          in the browser's local storage. There's no account and nothing is uploaded anywhere
+          except your messages going to the provider you picked. When this becomes a real
+          Android app, keys move into the phone's secure key storage.
+        </p>
+        <p className={hintCls}>
+          Clearing your browser data would erase it, so grab a backup now and then.
+        </p>
+      </section>
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Backup</h3>
+        <div className="flex flex-wrap gap-3">
+          <button className={btnPrimary} onClick={exportData}>
+            Download backup
+          </button>
+          <button className={btnGhost} onClick={() => fileRef.current?.click()}>
+            Restore from backup
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) importData(f);
+              e.target.value = '';
+            }}
+          />
+        </div>
+        {msg && <p className="text-sm text-slate-300">{msg}</p>}
+      </section>
+      <section className="rounded-2xl bg-night-850 border border-red-500/25 p-4 space-y-3">
+        <h3 className="font-bold text-red-200">Start over</h3>
+        <p className={hintCls}>
+          Deletes every chat, memory, setting, and API key from this device. There's no undo.
+        </p>
+        <button
+          className="rounded-xl border border-red-500/50 text-red-200 px-4 py-2.5 font-semibold"
+          onClick={() => {
+            if (confirm('Really delete everything and start over?')) onWipe();
+          }}
+        >
+          Delete everything
+        </button>
+      </section>
+    </div>
+  );
+}

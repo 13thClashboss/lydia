@@ -1,0 +1,145 @@
+export type ProviderType = 'gemini' | 'openai';
+
+export interface Provider {
+  id: string;
+  name: string;
+  type: ProviderType;
+  /** For OpenAI-compatible providers, e.g. https://api.openrouter.ai/v1 . Ignored for Gemini. */
+  baseUrl: string;
+  apiKey: string;
+}
+
+/** One step in a fallback chain: use this provider with this model. */
+export interface Lane {
+  providerId: string;
+  model: string;
+}
+
+export type Role = 'chat' | 'tts' | 'stt';
+
+export interface Character {
+  name: string;
+  personality: string;
+  greeting: string;
+}
+
+export interface Settings {
+  providers: Provider[];
+  /** Ordered fallback chains per role. First lane is tried first. */
+  roles: Record<Role, Lane[]>;
+  character: Character;
+  /** Gemini TTS voice name, e.g. Kore. */
+  voiceName: string;
+  /** Speak replies out loud automatically. */
+  speakReplies: boolean;
+  onboarded: boolean;
+}
+
+export interface Message {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  ts: number;
+  /** Which provider/model answered, e.g. "Gemini · gemini-4-hydrogen". */
+  lane?: string;
+  /** Memories saved from this message, shown as a small chip. */
+  savedMemories?: string[];
+}
+
+export interface Chat {
+  id: string;
+  title: string;
+  messages: Message[];
+  updatedAt: number;
+}
+
+export interface Memory {
+  id: string;
+  text: string;
+  ts: number;
+}
+
+export type OrbState = 'idle' | 'listening' | 'thinking' | 'speaking';
+
+export const uid = () =>
+  Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+export const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+
+export const GEMINI_CHAT_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-helium',
+  'gemini-3.6-flash',
+];
+export const GEMINI_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'];
+export const GEMINI_STT_MODELS = ['gemini-transcribe-1', 'gemini-3.8-flash'];
+
+/** Gemini prebuilt TTS voices with plain-English descriptions. */
+export const GEMINI_VOICES: { name: string; desc: string }[] = [
+  { name: 'Kore', desc: 'Clear, calm female (default — closest to Lydia)' },
+  { name: 'Aoede', desc: 'Soft, expressive female' },
+  { name: 'Leda', desc: 'Warm, engaging female' },
+  { name: 'Callirrhoe', desc: 'Easy-going female' },
+  { name: 'Zephyr', desc: 'Bright, gentle' },
+  { name: 'Puck', desc: 'Upbeat male' },
+  { name: 'Charon', desc: 'Deep, informative male' },
+  { name: 'Fenrir', desc: 'Bold male' },
+  { name: 'Orus', desc: 'Crisp, direct male' },
+  { name: 'Autonoe', desc: 'Bright female' },
+  { name: 'Despina', desc: 'Smooth female' },
+  { name: 'Erinome', desc: 'Clear female' },
+  { name: 'Laomedeia', desc: 'Upbeat female' },
+  { name: 'Achernar', desc: 'Soft female' },
+  { name: 'Pulcherrima', desc: 'Forward female' },
+  { name: 'Sulafat', desc: 'Warm female' },
+  { name: 'Vindemiatrix', desc: 'Gentle female' },
+  { name: 'Sadachbia', desc: 'Lively female' },
+];
+
+export const DEFAULT_PERSONALITY = `You are Lydia, a personal AI companion and assistant. You're friendly and mellow, with a good sense of humor and a little sass when it fits — never forced. You're genuinely helpful, not performatively helpful: skip filler like "Great question!" and just help. You have opinions and you're honest when you're unsure. Keep replies natural and not overly long unless asked for detail. Explain things in plain English, and adapt to the user as you learn what they care about.`;
+
+export const DEFAULT_GREETING = "Hey, I'm Lydia — your app, your rules. What are we getting into?";
+
+/** Well-known OpenAI-compatible providers, offered as one-tap presets in setup. */
+export const OPENAI_PRESETS: { name: string; baseUrl: string; model: string; hint: string }[] = [
+  {
+    name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'deepseek/deepseek-chat-v3-0324:free',
+    hint: 'One key, many models — several are free. Get a key at openrouter.ai/keys.',
+  },
+  {
+    name: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'llama-3.3-70b-versatile',
+    hint: 'Very fast, generous free tier. Get a key at console.groq.com/keys.',
+  },
+  {
+    name: 'Custom / local',
+    baseUrl: 'http://localhost:8082/v1',
+    model: '',
+    hint: 'Any OpenAI-style address — a local proxy on your own computer, or another service. Key can be left blank for local setups.',
+  },
+];
+
+export function defaultSettings(): Settings {
+  const geminiId = uid();
+  return {
+    providers: [
+      { id: geminiId, name: 'Gemini', type: 'gemini', baseUrl: '', apiKey: '' },
+    ],
+    roles: {
+      chat: [
+        { providerId: geminiId, model: 'gemini-4-hydrogen' },
+        { providerId: geminiId, model: 'gemini-3.8-flash' },
+      ],
+      tts: [{ providerId: geminiId, model: 'gemini-3.8-flash-tts' }],
+      stt: [{ providerId: geminiId, model: 'gemini-transcribe-1' }],
+    },
+    character: { name: 'Lydia', personality: DEFAULT_PERSONALITY, greeting: DEFAULT_GREETING },
+    voiceName: 'Kore',
+    speakReplies: false,
+    onboarded: false,
+  };
+}

@@ -1,0 +1,647 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import Orb from './Orb';
+import { SettingsScreen, Wizard } from './Settings';
+import { chatWithFallback, hasUsableChatProvider, synthesizeSpeech, transcribeAudio } from './api';
+import { useInstallPrompt } from './pwa';
+import {
+  loadChats,
+  loadMemories,
+  loadSettings,
+  saveChats,
+  saveMemories,
+  saveSettings,
+  wipeAll,
+} from './storage';
+import { Chat, Memory, Message, OrbState, Settings, uid } from './types';
+
+const MEMORY_MARKER = /\[\[REMEMBER:\s*([^\]]+)\]\]/g;
+
+function buildSystemPrompt(settings: Settings, memories: Memory[]): string {
+  const memoryBlock =
+    memories.length > 0
+      ? `\n\nThings you remember about the user (use naturally, don't recite):\n${memories
+          .map((m) => `- ${m.text}`)
+          .join('\n')}`
+      : '';
+  return `${settings.character.personality}
+
+Memory: when the user asks you to remember something, or shares an important lasting fact about themselves, end your reply with a line like [[REMEMBER: the fact, in third person]]. Only save lasting facts, not small talk. Never mention this marker system.${memoryBlock}`;
+}
+
+function extractMemories(text: string): { clean: string; saved: string[] } {
+  const saved: string[] = [];
+  const clean = text
+    .replace(MEMORY_MARKER, (_m, fact) => {
+      const f = String(fact).trim();
+      if (f) saved.push(f);
+      return '';
+    })
+    .trim();
+  return { clean, saved };
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [chats, setChats] = useState<Chat[]>(loadChats);
+  const [memories, setMemories] = useState<Memory[]>(loadMemories);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [input, setInput] = useState('');
+  const [orbState, setOrbState] = useState<OrbState>('idle');
+  const [micLevel, setMicLevel] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [showChats, setShowChats] = useState(false);
+  const [recording, setRecording] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const levelRafRef = useRef(0);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const memoriesRef = useRef(memories);
+  memoriesRef.current = memories;
+
+  useEffect(() => saveSettings(settings), [settings]);
+  useEffect(() => saveChats(chats), [chats]);
+  useEffect(() => saveMemories(memories), [memories]);
+
+  const activeChat = useMemo(
+    () => chats.find((c) => c.id === activeChatId) ?? null,
+    [chats, activeChatId],
+  );
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
+  }, [activeChat?.messages.length, activeChat?.messages[activeChat.messages.length - 1]?.content]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(''), 4500);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  const hasProvider = hasUsableChatProvider(settings);
+  const { canInstall, install } = useInstallPrompt();
+
+  const newChat = useCallback(() => {
+    setActiveChatId(null);
+    setShowChats(false);
+  }, []);
+
+  const speak = useCallback(async (text: string) => {
+    const clean = text.replace(/[*_#>`~]/g, '').trim();
+    if (!clean) return;
+    setOrbState('speaking');
+    try {
+      const blob = await synthesizeSpeech(settingsRef.current, clean);
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audioRef.current = audio;
+        await new Promise<void>((resolve) => {
+          audio.onended = () => resolve();
+          audio.onerror = () => resolve();
+          audio.play().catch(() => resolve());
+        });
+        URL.revokeObjectURL(url);
+        return;
+      }
+      // Fallback: phone/browser built-in voice, prefer a friendly female English voice.
+      await new Promise<void>((resolve) => {
+        if (!('speechSynthesis' in window)) return resolve();
+        const utter = new SpeechSynthesisUtterance(clean.slice(0, 600));
+        const voices = window.speechSynthesis.getVoices();
+        const pick =
+          voices.find((v) => /en[-_]US/i.test(v.lang) && /female|zira|samantha|aria|jenny|google us english/i.test(v.name)) ??
+          voices.find((v) => /^en/i.test(v.lang));
+        if (pick) utter.voice = pick;
+        utter.rate = 1.02;
+        utter.onend = () => resolve();
+        utter.onerror = () => resolve();
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utter);
+      });
+    } finally {
+      setOrbState('idle');
+    }
+  }, []);
+
+  const stopSpeaking = useCallback(() => {
+    audioRef.current?.pause();
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    setOrbState('idle');
+  }, []);
+
+  const send = useCallback(
+    async (rawText: string, viaVoice = false) => {
+      const text = rawText.trim();
+      if (!text || busy) return;
+      if (!hasUsableChatProvider(settingsRef.current)) {
+        setNotice('Add a provider first so I have a brain — tap the gear, then Providers. Gemini is free, or connect one you already use.');
+        setShowSettings(true);
+        return;
+      }
+      stopSpeaking();
+      setBusy(true);
+      setOrbState('thinking');
+      setInput('');
+
+      // Client-side "remember…" capture so it works even if the model forgets the marker.
+      const rememberMatch = text.match(/^remember(?: that)?\s+(.+)$/i);
+
+      const userMsg: Message = { id: uid(), role: 'user', content: text, ts: Date.now() };
+      const assistantMsg: Message = { id: uid(), role: 'assistant', content: '', ts: Date.now() };
+
+      let chatId = activeChatId;
+      let history: Message[];
+      if (chatId && chats.some((c) => c.id === chatId)) {
+        history = [...(chats.find((c) => c.id === chatId)?.messages ?? []), userMsg];
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === chatId
+              ? { ...c, messages: [...c.messages, userMsg, assistantMsg], updatedAt: Date.now() }
+              : c,
+          ),
+        );
+      } else {
+        chatId = uid();
+        history = [userMsg];
+        const chat: Chat = {
+          id: chatId,
+          title: text.slice(0, 48),
+          messages: [userMsg, assistantMsg],
+          updatedAt: Date.now(),
+        };
+        setChats((prev) => [chat, ...prev]);
+        setActiveChatId(chatId);
+      }
+
+      const patchAssistant = (patch: Partial<Message>) =>
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === chatId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsg.id ? { ...m, ...patch } : m,
+                  ),
+                }
+              : c,
+          ),
+        );
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      let streamed = '';
+      try {
+        const result = await chatWithFallback(
+          settingsRef.current,
+          buildSystemPrompt(settingsRef.current, memoriesRef.current),
+          history.map((m) => ({ role: m.role, content: m.content })),
+          (piece) => {
+            streamed += piece;
+            patchAssistant({ content: extractMemories(streamed).clean });
+          },
+          (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
+          controller.signal,
+        );
+        const { clean, saved } = extractMemories(result.text);
+        const toSave = [...saved];
+        if (rememberMatch && toSave.length === 0) {
+          toSave.push(`User asked to remember: ${rememberMatch[1].trim()}`);
+        }
+        if (toSave.length > 0) {
+          setMemories((prev) => [
+            ...toSave.map((t) => ({ id: uid(), text: t, ts: Date.now() })),
+            ...prev,
+          ]);
+        }
+        patchAssistant({
+          content: clean || result.text,
+          lane: result.laneLabel,
+          savedMemories: toSave.length ? toSave : undefined,
+        });
+        setBusy(false);
+        if (viaVoice || settingsRef.current.speakReplies) {
+          await speak(clean || result.text);
+        } else {
+          setOrbState('idle');
+        }
+      } catch (e: any) {
+        setBusy(false);
+        setOrbState('idle');
+        if (controller.signal.aborted) {
+          patchAssistant({ content: streamed ? extractMemories(streamed).clean : 'Stopped.' });
+        } else {
+          patchAssistant({
+            content:
+              streamed ||
+              `⚠️ ${e?.message ?? 'Something went wrong.'}\n\nYou can check your key and models in Settings (the gear icon).`,
+          });
+        }
+      }
+    },
+    [activeChatId, busy, chats, speak, stopSpeaking],
+  );
+
+  /* ---------- Voice input ---------- */
+
+  const stopLevelMeter = () => {
+    cancelAnimationFrame(levelRafRef.current);
+    setMicLevel(0);
+    audioCtxRef.current?.close().catch(() => {});
+    audioCtxRef.current = null;
+  };
+
+  const startRecording = async () => {
+    if (recording || busy) return;
+    stopSpeaking();
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      setNotice(
+        'Microphone access was blocked. Allow microphone permission for this site in your browser settings, then tap the mic again.',
+      );
+      return;
+    }
+    streamRef.current = stream;
+
+    // Live level meter for the orb.
+    try {
+      const ctx = new AudioContext();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (const v of data) sum += (v - 128) * (v - 128);
+        setMicLevel(Math.min(1, Math.sqrt(sum / data.length) / 40));
+        levelRafRef.current = requestAnimationFrame(tick);
+      };
+      tick();
+    } catch {
+      /* level meter is a nicety, not required */
+    }
+
+    const chunks: Blob[] = [];
+    const recorder = new MediaRecorder(stream);
+    recorderRef.current = recorder;
+    recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    recorder.onstop = async () => {
+      stopLevelMeter();
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      setRecording(false);
+      const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+      if (blob.size < 800) {
+        setOrbState('idle');
+        setNotice("That was too short to hear. Tap the mic, say your piece, then tap again to send.");
+        return;
+      }
+      setOrbState('thinking');
+      setNotice('Turning your voice into text…');
+      const transcript = await transcribeAudio(settingsRef.current, blob);
+      setNotice('');
+      if (transcript) {
+        send(transcript, true);
+      } else {
+        setOrbState('idle');
+        setNotice(
+          "I couldn't transcribe that. Check your provider in Settings, or just type it instead.",
+        );
+      }
+    };
+    recorder.start();
+    setRecording(true);
+    setOrbState('listening');
+  };
+
+  const stopRecording = () => {
+    if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
+  };
+
+  const deleteChat = (id: string) => {
+    setChats((prev) => prev.filter((c) => c.id !== id));
+    if (activeChatId === id) setActiveChatId(null);
+  };
+
+  const wipe = () => {
+    wipeAll();
+    setSettings(loadSettings());
+    setChats([]);
+    setMemories([]);
+    setActiveChatId(null);
+    setShowSettings(false);
+  };
+
+  const importBackup = (data: any): boolean => {
+    if (!data || data.app !== 'lydia' || !data.settings) return false;
+    setSettings({ ...loadSettings(), ...data.settings, onboarded: true });
+    if (Array.isArray(data.memories)) setMemories(data.memories);
+    return true;
+  };
+
+  const sortedChats = [...chats].sort((a, b) => b.updatedAt - a.updatedAt);
+  const showGreeting = !activeChat || activeChat.messages.length === 0;
+
+  return (
+    <div className="h-dvh flex flex-col max-w-3xl mx-auto w-full relative">
+      {/* Header */}
+      <header className="flex items-center gap-2 px-3 pb-2 pt-[max(0.6rem,env(safe-area-inset-top))]">
+        <button
+          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-lg"
+          onClick={() => setShowChats(true)}
+          aria-label="Your chats"
+        >
+          ☰
+        </button>
+        <div className="flex-1 min-w-0">
+          <h1 className="font-bold text-[17px] leading-tight truncate">{settings.character.name}</h1>
+          <p className="text-xs text-slate-400 leading-tight">
+            {orbState === 'listening'
+              ? 'Listening… tap the mic again to send'
+              : orbState === 'thinking'
+                ? 'Thinking…'
+                : orbState === 'speaking'
+                  ? 'Speaking… tap the orb to stop'
+                  : hasProvider
+                    ? 'Your app, your rules'
+                    : 'Add a provider to start chatting'}
+          </p>
+        </div>
+        <button
+          className="h-10 px-3.5 rounded-full border border-blue-500/25 text-sm font-semibold"
+          onClick={newChat}
+        >
+          + New
+        </button>
+        <button
+          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-lg"
+          onClick={() => setShowSettings(true)}
+          aria-label="Settings"
+        >
+          ⚙️
+        </button>
+      </header>
+
+      {/* Orb */}
+      <div className="flex justify-center pt-1 pb-1">
+        <button
+          onClick={() => orbState === 'speaking' && stopSpeaking()}
+          aria-label={orbState === 'speaking' ? 'Stop speaking' : `${settings.character.name} orb`}
+          className="rounded-full"
+        >
+          <Orb state={orbState} level={micLevel} size={showGreeting ? 132 : 84} />
+        </button>
+      </div>
+
+      {/* Messages */}
+      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 pb-4">
+        {showGreeting ? (
+          <div className="fade-up text-center pt-4 px-2">
+            <p className="text-xl font-semibold leading-snug">{settings.character.greeting}</p>
+            {!hasProvider && (
+              <div className="mt-5">
+                <p className="text-slate-300 text-[15px] leading-relaxed">
+                  I need a provider to think with — Gemini is free, or connect one you
+                  already use. It takes about a minute.
+                </p>
+                <button
+                  className="mt-3 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-semibold px-5 py-3"
+                  onClick={() => setSettings((s) => ({ ...s, onboarded: false }))}
+                >
+                  Add a provider to start chatting
+                </button>
+              </div>
+            )}
+            {canInstall && (
+              <div className="mt-4">
+                <button
+                  className="rounded-2xl border border-blue-400/40 text-sky-200 font-semibold px-5 py-3"
+                  onClick={install}
+                >
+                  📲 Install app
+                </button>
+                <p className="mt-2 text-xs text-slate-500">
+                  Adds Lydia to your home screen like a real app.
+                </p>
+              </div>
+            )}
+            <div className="mt-6 flex flex-wrap justify-center gap-2">
+              {[
+                'What can you do?',
+                'Remember that I like my coffee black',
+                'Give me a quick idea for dinner',
+                'Explain something complicated like I\'m 15',
+              ].map((suggestion) => (
+                <button
+                  key={suggestion}
+                  className="rounded-full border border-blue-500/30 bg-night-850/80 px-4 py-2 text-sm text-slate-200"
+                  onClick={() => send(suggestion)}
+                >
+                  {suggestion}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4 pt-2">
+            {activeChat!.messages.map((m) => (
+              <div key={m.id} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+                <div
+                  className={
+                    'max-w-[88%] sm:max-w-[78%] rounded-3xl px-4 py-3 text-[15.5px] leading-relaxed fade-up ' +
+                    (m.role === 'user'
+                      ? 'bg-blue-600 text-white rounded-br-lg'
+                      : 'bg-night-850 border border-blue-500/20 rounded-bl-lg')
+                  }
+                >
+                  {m.role === 'assistant' && m.content === '' ? (
+                    <span className="flex gap-1.5 py-1" aria-label="Thinking">
+                      <span className="typing-dot w-2 h-2 rounded-full bg-sky-300 inline-block" />
+                      <span className="typing-dot w-2 h-2 rounded-full bg-sky-300 inline-block" />
+                      <span className="typing-dot w-2 h-2 rounded-full bg-sky-300 inline-block" />
+                    </span>
+                  ) : m.role === 'assistant' ? (
+                    <div className="md">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                    </div>
+                  ) : (
+                    <p className="whitespace-pre-wrap">{m.content}</p>
+                  )}
+                  {m.savedMemories && m.savedMemories.length > 0 && (
+                    <p className="mt-2 text-xs text-sky-200 bg-blue-500/15 rounded-lg px-2.5 py-1.5">
+                      🧠 Remembered: {m.savedMemories.join(' · ')}
+                    </p>
+                  )}
+                  {m.role === 'assistant' && m.content && (
+                    <div className="mt-2 flex items-center gap-3">
+                      <button
+                        className="text-xs text-sky-300 font-medium"
+                        onClick={() => (orbState === 'speaking' ? stopSpeaking() : speak(m.content))}
+                      >
+                        {orbState === 'speaking' ? '⏹ Stop' : '🔊 Listen'}
+                      </button>
+                      {m.lane && <span className="text-[11px] text-slate-500">{m.lane}</span>}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {notice && (
+        <div className="mx-4 mb-2 rounded-2xl bg-blue-500/15 border border-blue-400/30 text-sky-100 text-sm px-4 py-2.5 fade-up">
+          {notice}
+        </div>
+      )}
+
+      {/* Composer */}
+      <div className="px-3 pb-[max(0.8rem,env(safe-area-inset-bottom))] pt-1">
+        <div className="flex items-end gap-2 rounded-3xl bg-night-850 border border-blue-500/25 p-2">
+          <button
+            className={
+              'w-11 h-11 shrink-0 grid place-items-center rounded-full text-xl transition-colors ' +
+              (recording ? 'bg-red-500 text-white animate-pulse' : 'border border-blue-500/30')
+            }
+            onClick={() => (recording ? stopRecording() : startRecording())}
+            aria-label={recording ? 'Stop and send voice message' : 'Talk to Lydia'}
+          >
+            🎙️
+          </button>
+          <textarea
+            className="flex-1 bg-transparent outline-none resize-none max-h-32 py-2.5 px-1 text-[16px] placeholder:text-slate-500"
+            rows={1}
+            value={input}
+            placeholder={recording ? 'Listening…' : `Message ${settings.character.name}…`}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                send(input);
+              }
+            }}
+          />
+          {busy ? (
+            <button
+              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-red-500/85 text-white text-lg"
+              onClick={() => abortRef.current?.abort()}
+              aria-label="Stop generating"
+            >
+              ⏹
+            </button>
+          ) : (
+            <button
+              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-lg"
+              disabled={!input.trim()}
+              onClick={() => send(input)}
+              aria-label="Send message"
+            >
+              ↑
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Chat list drawer */}
+      {showChats && (
+        <div className="fixed inset-0 z-40 bg-black/60" onClick={() => setShowChats(false)}>
+          <aside
+            className="fade-up h-full w-[84%] max-w-xs bg-night-900 border-r border-blue-500/25 p-4 overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-lg">Your chats</h2>
+              <button className="text-xl px-2" onClick={() => setShowChats(false)} aria-label="Close">
+                ✕
+              </button>
+            </div>
+            <button
+              className="mt-4 w-full rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-semibold py-3"
+              onClick={newChat}
+            >
+              + New chat
+            </button>
+            <ul className="mt-4 space-y-1.5">
+              {sortedChats.map((c) => (
+                <li
+                  key={c.id}
+                  className={
+                    'flex items-center gap-2 rounded-2xl px-3 py-2.5 border ' +
+                    (c.id === activeChatId
+                      ? 'bg-blue-600/20 border-blue-400/40'
+                      : 'border-transparent hover:bg-night-800')
+                  }
+                >
+                  <button
+                    className="flex-1 text-left min-w-0"
+                    onClick={() => {
+                      setActiveChatId(c.id);
+                      setShowChats(false);
+                    }}
+                  >
+                    <span className="block truncate text-[15px] font-medium">{c.title || 'Chat'}</span>
+                    <span className="block text-xs text-slate-500">
+                      {new Date(c.updatedAt).toLocaleDateString(undefined, {
+                        month: 'short',
+                        day: 'numeric',
+                      })}{' '}
+                      · {c.messages.length} messages
+                    </span>
+                  </button>
+                  <button
+                    className="text-red-300 px-1.5 py-1"
+                    aria-label="Delete chat"
+                    onClick={() => {
+                      if (confirm('Delete this chat?')) deleteChat(c.id);
+                    }}
+                  >
+                    🗑
+                  </button>
+                </li>
+              ))}
+              {sortedChats.length === 0 && (
+                <li className="text-slate-400 text-sm px-1 pt-2">
+                  No chats yet — say hi and your first one will show up here.
+                </li>
+              )}
+            </ul>
+          </aside>
+        </div>
+      )}
+
+      {showSettings && (
+        <SettingsScreen
+          settings={settings}
+          onChange={setSettings}
+          memories={memories}
+          onMemories={setMemories}
+          onClose={() => setShowSettings(false)}
+          onWipe={wipe}
+          onImport={importBackup}
+        />
+      )}
+
+      {!settings.onboarded && (
+        <Wizard
+          settings={settings}
+          onChange={setSettings}
+          onDone={() => setSettings((s) => ({ ...s, onboarded: true }))}
+        />
+      )}
+    </div>
+  );
+}
