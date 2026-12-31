@@ -13,7 +13,7 @@ android {
     defaultConfig {
         applicationId "app.lydia.assistant"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode (System.getenv('LYDIA_VERSION_CODE') ?: '1').toInteger()
+        versionCode System.getenv('LYDIA_VERSION_CODE')?.trim() ? System.getenv('LYDIA_VERSION_CODE').trim().toInteger() : 1
         versionName "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
