@@ -14,6 +14,9 @@ on:
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -51,3 +54,10 @@ jobs:
           name: lydia-debug-apk
           path: lydia-debug.apk
           retention-days: 30
+      - name: Publish APK to latest release (direct install, no unzip)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Lydia (latest build)
+          body: Direct-install APK, rebuilt on every push to main.
+          files: lydia-debug.apk
