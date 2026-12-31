@@ -3,6 +3,7 @@ package app.lydia.assistant
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.util.Log
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -358,7 +359,6 @@ class LocalTtsPlugin : Plugin() {
                         voices = "$dir/voices.bin",
                         tokens = "$dir/tokens.txt",
                         dataDir = "$dir/espeak-ng-data",
-                        lang = "en-us",
                     ),
                     numThreads = 4,
                     provider = "cpu",
@@ -473,7 +473,12 @@ class LocalTtsPlugin : Plugin() {
                     // Producer synthesizes sentence N+1 while the player
                     // writes N. It is ALWAYS joined before this lock is
                     // released, even when interrupted.
-                    val queue = LinkedBlockingQueue<ShortArray?>()
+                    // LinkedBlockingQueue FORBIDS null elements: put(null) throws NPE.
+                    // That NPE escaped the producer thread uncaught and Android
+                    // killed the whole app every time a local voice finished
+                    // generating. Use an empty-array sentinel instead.
+                    val queue = LinkedBlockingQueue<ShortArray>()
+                    val doneSentinel = ShortArray(0)
                     val producerError = arrayOfNulls<Throwable>(1)
                     producer = Thread {
                         try {
@@ -490,8 +495,12 @@ class LocalTtsPlugin : Plugin() {
                         } catch (e: Throwable) {
                             producerError[0] = e
                         } finally {
-                            queue.put(null)
+                            queue.put(doneSentinel)
                         }
+                    }
+                    producer.setUncaughtExceptionHandler { _, e ->
+                        Log.e("LocalTts", "producer thread failed", e)
+                        producerError[0] = e
                     }
                     producer.start()
 
@@ -505,6 +514,7 @@ class LocalTtsPlugin : Plugin() {
                             if (!producer.isAlive && queue.isEmpty()) break
                             continue
                         }
+                        if (pcm.isEmpty()) break // done sentinel
                         producedAny = true
                         var offset = 0
                         while (offset < pcm.size && speakGeneration.get() == generation) {
