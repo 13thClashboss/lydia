@@ -97,17 +97,18 @@ export default function App() {
   const navRef = useRef({ showSettings, showChats, inCall });
   navRef.current = { showSettings, showChats, inCall };
 
-  // Android back button: go back INSIDE the app first — hang up a call,
-  // close the chat drawer, close Settings — and only exit from the root
-  // chat screen with nothing open. (Without this listener Capacitor exits
-  // the app on every back press.)
+  // Android back button: go back INSIDE the app first — close the chat
+  // drawer, close Settings — and only exit from the root chat screen with
+  // nothing open. During a call the back button does nothing: it must
+  // never end the call. (Without this listener Capacitor exits the app
+  // on every back press.)
   useEffect(() => {
     if (!isNativeApp()) return;
     let handle: { remove: () => Promise<void> } | undefined;
     CapacitorApp.addListener('backButton', () => {
       const nav = navRef.current;
       if (nav.inCall) {
-        window.dispatchEvent(new Event('lydia:hang-up'));
+        return; // ignore — call continues
       } else if (nav.showChats) {
         setShowChats(false);
       } else if (nav.showSettings) {
