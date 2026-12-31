@@ -42,16 +42,14 @@ npm run preview    # serves the production build locally
 
 ## First use
 
-The setup wizard offers three paths — nothing is forced:
-
-- **Google Gemini (free):** step-by-step to a free key from
-  https://aistudio.google.com/apikey (no credit card), paste, live test.
-- **Another provider:** free presets (Kilo — no key at all — OpenRouter,
-  Requesty, NVIDIA NIM, Groq, Cloudflare), plus any OpenAI-compatible address
-  (including a local proxy on your own computer; key can be blank for local
-  setups).
-- **Skip:** explore the app first; add a provider anytime in
-  Settings → Providers. Chatting unlocks as soon as one provider is connected.
+No setup popup and no Gemini by default: a fresh install opens straight
+into chat and works out of the box — Kilo Gateway (free, no key) for chat,
+the device Google voice for speaking, device listening for voice-in, and
+the free local call mode. Everything else is an optional upgrade in
+Settings: free provider presets (OpenRouter, Requesty, NVIDIA NIM, Groq,
+Cloudflare), an on-device model, Piper/Kokoro local voices (auto-added to
+the voice-out chain when downloaded), or a Gemini key (only needed for
+image generation and Gemini Live calls).
 
 Connection tests send a tiny real chat request (not a model-list call, which
 some newer keys are rejected by) and show the provider's actual error message
@@ -63,8 +61,8 @@ On-device model (Android app: download/load the phone-local brain), Models &
 Voice (ordered fallback chains per role — chat, voice out, voice in — plus
 voice picker with test button), Character (name/personality/greeting), Memory
 (view/edit/delete), Your Data (install, backup/restore, wipe). The 📞 button
-starts a live voice call (Gemini Live, free tier ~20 sessions/day, or the
-free unlimited local call — see below).
+starts a live voice call (free unlimited local call by default; Gemini
+Live optional, free tier ~20 sessions/day — see below).
 
 **Local voices (Android app):** Settings → Models & Voice → Local voices
 downloads Piper (~64 MB, fast — start here) or Kokoro-82M (~98 MB, best
@@ -76,12 +74,17 @@ first) → local/device voice, tap the orb to interrupt.
 
 ## Defaults (Dec 2026, all editable in Settings)
 
-- Chat: `gemini-4-hydrogen` → backup `gemini-3.8-flash` (both free tier)
-- Voice out: `gemini-3.8-flash-tts`, voice **Kore** (clear, calm female);
-  falls back to the device's built-in speech synthesis
-- Voice in: `gemini-transcribe-1`; falls back with a plain-English notice
-- Streaming via Gemini `streamGenerateContent?alt=sse` with `x-goog-api-key`
-  header; OpenAI-compatible providers stream via `/chat/completions`
+- Chat: Kilo Gateway `kilo-auto/free` (free, no key); on-device model
+  first when downloaded + enabled; coding/hard questions route to cloud
+  lanes (smart routing)
+- Voice out: device Google voice (free, offline); a downloaded
+  Piper/Kokoro local voice auto-joins as 1st try
+- Voice in: device listening (free, no key)
+- Calls: local call (free, unlimited) by default; Gemini Live optional
+- Gemini is never a default — it is an optional provider the user can
+  add (image generation + Gemini Live need a free Gemini key)
+- OpenAI-compatible providers stream via `/chat/completions`; Gemini
+  (when added) streams via `streamGenerateContent?alt=sse`
 - On error/rate-limit before any text arrives, the next lane in the chain
   answers automatically and the reply shows which provider/model was used
 
@@ -89,7 +92,7 @@ first) → local/device voice, tap the orb to interrupt.
 
 - `src/App.tsx` — chat UI, orb states, voice recording, memory capture
 - `src/Orb.tsx` — canvas orb (idle / listening / thinking / speaking)
-- `src/Settings.tsx` — setup wizard + all settings tabs
+- `src/Settings.tsx` — all settings tabs
 - `src/api.ts` — provider calls: chat streaming + fallback, TTS, STT, key test,
   plain-English error surfacing
 - `src/pwa.ts` — service-worker registration + install-prompt handling

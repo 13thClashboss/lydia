@@ -55,7 +55,7 @@ export interface Settings {
   kokoroVoice: number;
   /** Local neural voice (Kokoro/Piper) speaking speed (1 = normal). */
   localVoiceSpeed: number;
-  /** Live call engine: auto (Gemini if key, else local), local (free), gemini. */
+  /** Live call engine: local (free, default), auto (Gemini if key, else local), gemini. */
   callMode: 'auto' | 'local' | 'gemini';
 }
 
@@ -118,7 +118,7 @@ export const GEMINI_IMAGE_MODELS = ['gemini-3.8-flash-image', 'gemini-2.5-flash-
 
 /** Gemini prebuilt TTS voices with plain-English descriptions. */
 export const GEMINI_VOICES: { name: string; desc: string }[] = [
-  { name: 'Kore', desc: 'Clear, calm female (default — closest to Lydia)' },
+  { name: 'Kore', desc: 'Clear, calm female (closest to Lydia)' },
   { name: 'Aoede', desc: 'Soft, expressive female' },
   { name: 'Leda', desc: 'Warm, engaging female' },
   { name: 'Callirrhoe', desc: 'Easy-going female' },
@@ -221,32 +221,22 @@ export const OPENAI_PRESETS: OpenAiPreset[] = [
 ];
 
 export function defaultSettings(): Settings {
-  const geminiId = uid();
   const kiloId = uid();
   const kilo = OPENAI_PRESETS[0]; // Kilo Gateway — free, no key
   return {
-    // Beginner defaults: works out of the box with zero setup. Kilo chat
-    // (no key), device Google voice out, device listening in — all free.
-    // Gemini lanes sit behind them for when a key is added. Existing users'
-    // saved settings are never touched by this.
+    // Beginner defaults: works out of the box with zero setup and no Gemini.
+    // Kilo chat (no key), device Google voice out, device listening in —
+    // all free. A downloaded Piper/Kokoro local voice auto-joins the
+    // voice-out chain (see Settings). Gemini is an optional provider the
+    // user can add in Settings → Providers; it is never a default.
+    // Existing users' saved settings are never touched by this.
     providers: [
       { id: kiloId, name: 'Kilo Gateway', type: 'openai', baseUrl: kilo.baseUrl, apiKey: '' },
-      { id: geminiId, name: 'Gemini', type: 'gemini', baseUrl: '', apiKey: '' },
     ],
     roles: {
-      chat: [
-        { providerId: kiloId, model: kilo.model },
-        { providerId: geminiId, model: 'gemini-4-hydrogen' },
-        { providerId: geminiId, model: 'gemini-3.8-flash' },
-      ],
-      tts: [
-        { providerId: DEVICE_TTS_ID, model: '' },
-        { providerId: geminiId, model: 'gemini-3.8-flash-tts' },
-      ],
-      stt: [
-        { providerId: DEVICE_STT_ID, model: '' },
-        { providerId: geminiId, model: 'gemini-transcribe-1' },
-      ],
+      chat: [{ providerId: kiloId, model: kilo.model }],
+      tts: [{ providerId: DEVICE_TTS_ID, model: '' }],
+      stt: [{ providerId: DEVICE_STT_ID, model: '' }],
     },
     character: { name: 'Lydia', personality: DEFAULT_PERSONALITY, greeting: DEFAULT_GREETING },
     voiceName: 'Kore',
@@ -261,7 +251,7 @@ export function defaultSettings(): Settings {
     smartRouting: true,
     kokoroVoice: 1,
     localVoiceSpeed: 1,
-    callMode: 'auto',
+    callMode: 'local',
   };
 }
 

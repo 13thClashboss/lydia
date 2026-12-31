@@ -76,7 +76,7 @@ export default function App() {
   const [showChats, setShowChats] = useState(false);
   const [recording, setRecording] = useState(false);
   const [inCall, setInCall] = useState(false);
-  const [callEngine, setCallEngine] = useState<'gemini' | 'local'>('gemini');
+  const [callEngine, setCallEngine] = useState<'gemini' | 'local'>('local');
 
   const abortRef = useRef<AbortController | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -475,7 +475,7 @@ export default function App() {
     // Call engine: settings.callMode — 'local' is the free unlimited call
     // (device listening -> chat brain -> local/device voice), 'gemini' is
     // Gemini Live, 'auto' picks Gemini when a key exists, else local.
-    const mode = settings.callMode ?? 'auto';
+    const mode = settings.callMode ?? 'local';
     const useLocal = mode === 'local' || (mode === 'auto' && !geminiKey);
     if (!useLocal && !geminiKey) {
       setNotice(

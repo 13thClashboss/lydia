@@ -908,7 +908,26 @@ function LocalVoicesSection({
     setProgress({ percent: 0, phase: 'downloading' });
     try {
       await downloadLocalVoice(engine, (percent, phase) => setProgress({ percent, phase }));
-      toast(engine === 'piper' ? 'Piper voice ready — free and unlimited' : 'Kokoro voice ready — free and unlimited');
+      // Auto-add the freshly downloaded voice to the voice-out chain as the
+      // 1st try (ahead of the device voice) so it just works — no extra
+      // tap needed. If it's already in the chain, leave the user's order.
+      if (!inChain(engine)) {
+        const lane = {
+          providerId: laneIdFor(engine),
+          model: engine === 'kokoro' ? String(settings.kokoroVoice ?? 1) : '',
+        };
+        onChange({
+          ...settings,
+          roles: { ...settings.roles, tts: [lane, ...settings.roles.tts] },
+        });
+        toast(
+          engine === 'piper'
+            ? 'Piper voice ready and set as your voice — free and unlimited'
+            : 'Kokoro voice ready and set as your voice — free and unlimited',
+        );
+      } else {
+        toast(engine === 'piper' ? 'Piper voice ready — free and unlimited' : 'Kokoro voice ready — free and unlimited');
+      }
     } catch (e: any) {
       setError(e?.message ?? 'Download failed. Check your connection and try again.');
     } finally {
@@ -1205,14 +1224,14 @@ function RolesTab({
       </p>
       <LaneChain
         title={<span className="inline-flex items-center gap-2"><MessageIcon size={18} className="text-sky-300" /> Chat brain</span>}
-        explain="The model that writes replies. Your on-device model or a free provider can carry this — Gemini's free tier runs out fast, so save it for voice."
+        explain="The model that writes replies. Kilo (free, no key) is the default; your on-device model or another free provider can carry this too. Gemini is optional — add it under Providers if you want it."
         role="chat"
         settings={settings}
         onChange={onChange}
       />
       <LaneChain
         title={<span className="inline-flex items-center gap-2"><VolumeIcon size={18} className="text-sky-300" /> Voice out (speaking)</span>}
-        explain="Turns Lydia's replies into speech. Gemini sounds best but its free tier runs out — when it does, she switches to the free device voice automatically instead of going silent."
+        explain="Turns Lydia's replies into speech. The free device voice is the default, and a downloaded Piper/Kokoro local voice joins this chain automatically. Gemini voice is optional (its free tier runs out fast)."
         role="tts"
         settings={settings}
         onChange={onChange}
@@ -1273,10 +1292,11 @@ function RolesTab({
       </LaneChain>
 
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
-        <h3 className="font-bold">Lydia's Gemini voice</h3>
+        <h3 className="font-bold">Gemini voice (optional)</h3>
         <p className={hintCls + ' mt-1'}>
-          Pick the voice that sounds best to you. Kore is the closest match to Lydia's usual
-          voice. Each preview is saved on this device after the first play, so hearing a voice
+          Only used if you add a Gemini key and put a Gemini lane in Voice out above —
+          Lydia speaks with the free device/local voice by default. Kore is the closest
+          match to Lydia's usual voice. Each preview is saved on this device after the first play, so hearing a voice
           again costs no free quota. Voices marked “saved” replay for free.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
@@ -1315,9 +1335,9 @@ function RolesTab({
           <h3 className="font-bold flex items-center gap-2"><SmartphoneIcon size={18} className="text-sky-300" /> Device voice (free, offline)</h3>
           <p className={hintCls + ' mt-1'}>
             These are Google's own voices from your phone's Google Speech Services — the nice
-            ones, built in and free. They run on the phone, so they never touch your Gemini
-            quota (different from the Gemini cloud voices above). No key, no limit, works
-            offline — this is what Lydia falls back to when Gemini's free tier runs out.
+            ones, built in and free. They run on the phone — no key, no quota, no limit,
+            works offline. This is Lydia's default voice; a downloaded Piper/Kokoro voice
+            below can take over for a more natural sound.
           </p>
           <div className="mt-3 space-y-3">
             <div>
@@ -1412,12 +1432,12 @@ function RolesTab({
         </p>
         <select
           className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
-          value={settings.callMode ?? 'auto'}
+          value={settings.callMode ?? 'local'}
           onChange={(e) => onChange({ ...settings, callMode: e.target.value as Settings['callMode'] })}
           aria-label="Live call mode"
         >
+          <option value="local">Local call (free, unlimited) — default</option>
           <option value="auto">Automatic — Gemini Live if I have a key, else local call</option>
-          <option value="local">Local call (free, unlimited)</option>
           <option value="gemini">Gemini Live (about 20 free sessions a day)</option>
         </select>
       </section>
@@ -1448,7 +1468,7 @@ function RolesTab({
         <p className={hintCls + ' mt-1'}>
           Lydia picks the right brain for each message: everyday chat stays on your
           on-device model (fast, private, unlimited), coding and hard questions go to a
-          cloud model, “draw me…” requests make a picture with Gemini, and voice messages
+          cloud model, “draw me…” requests make a picture (needs an optional free Gemini key), and voice messages
           always get a spoken reply. Turn it off to always use your 1st-try order above.
         </p>
       </section>
