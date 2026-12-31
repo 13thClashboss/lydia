@@ -1,0 +1,53 @@
+name: Build Lydia Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'capacitor.config.ts'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install web dependencies
+        run: npm ci
+      - name: Build web core
+        run: npm run build
+      - name: Generate icons (binary PNGs are not committed)
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 scripts/generate-icons.py
+          python3 scripts/generate-android-icons.py
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.2'
+      - name: Build debug APK
+        working-directory: android
+        run: gradle assembleDebug --stacktrace
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk lydia-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lydia-debug-apk
+          path: lydia-debug.apk
+          retention-days: 30
