@@ -1,4 +1,11 @@
-import { GEMINI_BASE, Lane, Message, Provider, Settings } from './types';
+import { DEVICE_STT_ID, DEVICE_TTS_ID, GEMINI_BASE, Lane, Message, Provider, Settings } from './types';
+import {
+  getCachedPreview,
+  hasDeviceRecognition,
+  hasDeviceTts,
+  previewCacheKey,
+  putCachedPreview,
+} from './deviceVoice';
 import { chatLocal, isNativeApp, tierLabel } from './localModel';
 
 export interface ChatTurn {
@@ -313,6 +320,34 @@ export async function testProvider(provider: Provider, model?: string): Promise<
   return `Connection works — ${provider.name} answered.`;
 }
 
+/* ---------------- Voice notices + Gemini quota guard ---------------- */
+
+const voiceNoticeListeners = new Set<(msg: string) => void>();
+/** Plain-English heads-ups about voice fallbacks (quota hit, switched lanes). */
+export function onVoiceNotice(cb: (msg: string) => void): () => void {
+  voiceNoticeListeners.add(cb);
+  return () => voiceNoticeListeners.delete(cb);
+}
+function emitVoiceNotice(msg: string) {
+  voiceNoticeListeners.forEach((cb) => cb(msg));
+}
+
+/**
+ * Providers whose Gemini free quota ran out (HTTP 429) this session.
+ * Their voice lanes are skipped instead of hammering the limit on every
+ * reply. Keyed by a fingerprint of the key, so pasting a fresh key
+ * automatically clears the cooldown.
+ */
+const voiceCooldowns = new Map<string, string>(); // providerId -> key fingerprint
+const keyFingerprint = (key: string) => `${key.length}:${key.slice(-4)}`;
+
+function markVoiceCooldown(provider: Provider) {
+  voiceCooldowns.set(provider.id, keyFingerprint(cleanKey(provider)));
+}
+export function isVoiceCoolingDown(provider: Provider): boolean {
+  return voiceCooldowns.get(provider.id) === keyFingerprint(cleanKey(provider));
+}
+
 /* ---------------- Voice out (TTS) ---------------- */
 
 function pcmToWavBlob(pcm: Uint8Array, sampleRate = 24000): Blob {
@@ -343,66 +378,148 @@ function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
-/** Returns an audio Blob for the text, or null if no TTS lane could do it. */
-export async function synthesizeSpeech(settings: Settings, text: string): Promise<Blob | null> {
-  const clean = text
+const cleanForSpeech = (text: string) =>
+  text
     .replace(/\[\[REMEMBER:[^\]]*\]\]/g, '')
     .replace(/[*_#>`~]/g, '')
     .slice(0, 1200)
     .trim();
+
+/** One Gemini TTS call. Throws with .status set on HTTP failure (429 = quota). */
+async function geminiTts(
+  provider: Provider,
+  model: string,
+  voiceName: string,
+  text: string,
+): Promise<Blob> {
+  const res = await apiFetch(
+    `${GEMINI_BASE}/models/${encodeURIComponent(model.trim())}:generateContent`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey(provider) },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: `Say this in a friendly, natural way: ${text}` }] }],
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+          },
+        },
+      }),
+    },
+    provider.name,
+  );
+  if (!res.ok) {
+    const err: any = new Error(friendlyError(res.status, await res.text().catch(() => ''), provider.name));
+    err.status = res.status;
+    throw err;
+  }
+  const json = await res.json();
+  const part = (json?.candidates?.[0]?.content?.parts ?? []).find((p: any) => p?.inlineData?.data);
+  if (!part) throw new Error('Gemini sent back no audio.');
+  const mime: string = part.inlineData.mimeType ?? '';
+  const bytes = base64ToBytes(part.inlineData.data);
+  if (mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg')) {
+    return new Blob([bytes.buffer as ArrayBuffer], { type: mime.split(';')[0] });
+  }
+  const rateMatch = mime.match(/rate=(\d+)/);
+  return pcmToWavBlob(bytes, rateMatch ? parseInt(rateMatch[1], 10) : 24000);
+}
+
+export type SpeechResult =
+  | { kind: 'audio'; blob: Blob; laneLabel: string }
+  | { kind: 'device'; voiceName: string; laneLabel: string }
+  | null;
+
+/**
+ * Speak through the Voice-out fallback chain, in order. A device-voice lane
+ * (free, offline) can sit anywhere in the chain. If every cloud lane fails —
+ * or Gemini's free quota is used up — the device voice is the last resort,
+ * so replies are never silent.
+ */
+export async function synthesizeSpeech(settings: Settings, text: string): Promise<SpeechResult> {
+  const clean = cleanForSpeech(text);
   if (!clean) return null;
+  let quotaHit = false;
   for (const lane of settings.roles.tts) {
+    if (lane.providerId === DEVICE_TTS_ID) {
+      if (hasDeviceTts())
+        return { kind: 'device', voiceName: lane.model, laneLabel: 'Device voice (free, offline)' };
+      continue;
+    }
     const provider = settings.providers.find((p) => p.id === lane.providerId);
     if (!provider) continue;
     try {
       if (provider.type === 'gemini') {
-        if (!cleanKey(provider)) continue;
-        const res = await apiFetch(
-          `${GEMINI_BASE}/models/${encodeURIComponent(lane.model.trim())}:generateContent`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cleanKey(provider) },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: `Say this in a friendly, natural way: ${clean}` }] }],
-              generationConfig: {
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: { prebuiltVoiceConfig: { voiceName: settings.voiceName } },
-                },
-              },
-            }),
-          },
-          provider.name,
-        );
-        if (!res.ok) continue;
-        const json = await res.json();
-        const part = (json?.candidates?.[0]?.content?.parts ?? []).find((p: any) => p?.inlineData?.data);
-        if (!part) continue;
-        const mime: string = part.inlineData.mimeType ?? '';
-        const bytes = base64ToBytes(part.inlineData.data);
-        if (mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3') || mime.includes('ogg')) {
-          return new Blob([bytes.buffer as ArrayBuffer], { type: mime.split(';')[0] });
-        }
-        const rateMatch = mime.match(/rate=(\d+)/);
-        return pcmToWavBlob(bytes, rateMatch ? parseInt(rateMatch[1], 10) : 24000);
-      } else {
-        const base = cleanBase(provider);
-        const res = await apiFetch(`${base}/audio/speech`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(cleanKey(provider) ? { Authorization: `Bearer ${cleanKey(provider)}` } : {}),
-          },
-          body: JSON.stringify({ model: lane.model.trim(), input: clean, voice: settings.voiceName.toLowerCase() }),
-        }, provider.name);
-        if (!res.ok) continue;
-        return await res.blob();
+        if (!cleanKey(provider) || isVoiceCoolingDown(provider)) continue;
+        const blob = await geminiTts(provider, lane.model, settings.voiceName, clean);
+        return { kind: 'audio', blob, laneLabel: `${provider.name} · ${lane.model}` };
       }
-    } catch {
+      const base = cleanBase(provider);
+      const res = await apiFetch(`${base}/audio/speech`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(cleanKey(provider) ? { Authorization: `Bearer ${cleanKey(provider)}` } : {}),
+        },
+        body: JSON.stringify({ model: lane.model.trim(), input: clean, voice: settings.voiceName.toLowerCase() }),
+      }, provider.name);
+      if (!res.ok) continue;
+      return { kind: 'audio', blob: await res.blob(), laneLabel: `${provider.name} · ${lane.model}` };
+    } catch (e: any) {
+      if (provider.type === 'gemini' && e?.status === 429) {
+        markVoiceCooldown(provider);
+        quotaHit = true;
+      }
       continue;
     }
   }
+  if (hasDeviceTts()) {
+    if (quotaHit)
+      emitVoiceNotice('Gemini free limit hit — switched to device voice (free, offline).');
+    return { kind: 'device', voiceName: '', laneLabel: 'Device voice (free, offline)' };
+  }
   return null;
+}
+
+/** Short on purpose: previews should cost as little free quota as possible. */
+export const VOICE_PREVIEW_TEXT = "Hi, I'm Lydia.";
+
+/**
+ * Hear a Gemini voice. Each voice's preview is saved on the device after the
+ * first play, so testing it again later costs zero quota.
+ */
+export async function previewGeminiVoice(
+  settings: Settings,
+  voiceName: string,
+): Promise<{ blob: Blob; cached: boolean }> {
+  const key = previewCacheKey(voiceName, VOICE_PREVIEW_TEXT);
+  const saved = await getCachedPreview(key);
+  if (saved) return { blob: saved, cached: true };
+  const provider = settings.providers.find((p) => p.type === 'gemini' && cleanKey(p));
+  if (!provider)
+    throw new Error(
+      'No Gemini key saved yet — add one in Providers to hear these voices, or use the free device voice below.',
+    );
+  if (isVoiceCoolingDown(provider))
+    throw new Error(
+      "Gemini's free limit is used up for now, so new voice previews are paused. Voices you've already heard still replay for free, and the device voice below always works.",
+    );
+  const lane = settings.roles.tts.find((l) => l.providerId === provider.id);
+  try {
+    const blob = await geminiTts(provider, lane?.model || 'gemini-3.8-flash-tts', voiceName, VOICE_PREVIEW_TEXT);
+    await putCachedPreview(key, blob);
+    return { blob, cached: false };
+  } catch (e: any) {
+    if (e?.status === 429) {
+      markVoiceCooldown(provider);
+      emitVoiceNotice('Gemini free limit hit — switched to device voice (free, offline).');
+      throw new Error(
+        "Gemini's free limit just ran out — that's why previews stopped. Voices you've already heard replay for free from the saved copies, and the device voice below never runs out.",
+      );
+    }
+    throw e;
+  }
 }
 
 /* ---------------- Voice in (STT) ---------------- */
@@ -416,14 +533,46 @@ export function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+const audioFilename = (mime: string) =>
+  'recording.' +
+  (mime.includes('mp4') || mime.includes('m4a')
+    ? 'm4a'
+    : mime.includes('wav')
+      ? 'wav'
+      : mime.includes('ogg')
+        ? 'ogg'
+        : 'webm');
+
+/**
+ * True when tapping the mic should listen with the device's built-in speech
+ * recognition (free) instead of recording for a cloud transcriber: the device
+ * lane is first, or every lane before it is unusable (no key / quota used up),
+ * or there's no usable cloud lane at all.
+ */
+export function shouldUseDeviceRecognition(settings: Settings): boolean {
+  if (!hasDeviceRecognition()) return false;
+  const lanes = settings.roles.stt;
+  const deviceIdx = lanes.findIndex((l) => l.providerId === DEVICE_STT_ID);
+  const usableCloud = (lane: Lane) => {
+    const p = settings.providers.find((x) => x.id === lane.providerId);
+    if (!p) return false;
+    if (p.type === 'gemini') return !!cleanKey(p) && !isVoiceCoolingDown(p);
+    return !!cleanBase(p);
+  };
+  if (deviceIdx === -1) return !lanes.some(usableCloud);
+  return !lanes.slice(0, deviceIdx).some(usableCloud);
+}
+
 /** Transcribe recorded audio through the STT fallback chain. Returns null if none worked. */
 export async function transcribeAudio(settings: Settings, audio: Blob): Promise<string | null> {
+  let quotaHit = false;
   for (const lane of settings.roles.stt) {
+    if (lane.providerId === DEVICE_STT_ID) continue; // live-only lane, handled by the mic button
     const provider = settings.providers.find((p) => p.id === lane.providerId);
     if (!provider) continue;
     try {
       if (provider.type === 'gemini') {
-        if (!cleanKey(provider)) continue;
+        if (!cleanKey(provider) || isVoiceCoolingDown(provider)) continue;
         const data = await blobToBase64(audio);
         const res = await apiFetch(
           `${GEMINI_BASE}/models/${encodeURIComponent(lane.model.trim())}:generateContent`,
@@ -443,6 +592,11 @@ export async function transcribeAudio(settings: Settings, audio: Blob): Promise<
           },
           provider.name,
         );
+        if (res.status === 429) {
+          markVoiceCooldown(provider);
+          quotaHit = true;
+          continue;
+        }
         if (!res.ok) continue;
         const json = await res.json();
         const text = (json?.candidates?.[0]?.content?.parts ?? [])
@@ -451,10 +605,13 @@ export async function transcribeAudio(settings: Settings, audio: Blob): Promise<
           .trim();
         if (text) return text;
       } else {
+        // OpenAI-style transcription — this is the Groq Whisper lane
+        // (model whisper-large-v3-turbo) and any compatible provider.
         const base = cleanBase(provider);
         const form = new FormData();
-        form.append('file', audio, 'recording.webm');
-        form.append('model', lane.model);
+        form.append('file', audio, audioFilename(audio.type || 'audio/webm'));
+        form.append('model', lane.model.trim());
+        form.append('response_format', 'json');
         const res = await apiFetch(`${base}/audio/transcriptions`, {
           method: 'POST',
           headers: cleanKey(provider) ? { Authorization: `Bearer ${cleanKey(provider)}` } : {},
@@ -468,10 +625,18 @@ export async function transcribeAudio(settings: Settings, audio: Blob): Promise<
       continue;
     }
   }
+  if (quotaHit)
+    emitVoiceNotice(
+      hasDeviceRecognition()
+        ? 'Gemini free limit hit — switched to device listening (free). Tap the mic and talk again.'
+        : 'Gemini free limit hit. Add Groq Whisper under Models & Voice for free voice-in.',
+    );
   return null;
 }
 
 export function laneLabel(settings: Settings, lane: Lane): string {
+  if (lane.providerId === DEVICE_TTS_ID) return 'Device voice (free, offline)';
+  if (lane.providerId === DEVICE_STT_ID) return 'Device listening (free)';
   const p = settings.providers.find((x) => x.id === lane.providerId);
   return `${p?.name ?? 'Unknown'} · ${lane.model}`;
 }

@@ -60,6 +60,8 @@ export const loadSettings = (): Settings => {
   return {
     ...d,
     ...s,
+    // Old "speak replies" toggle -> reply style (on meant always speak).
+    replyStyle: s.replyStyle ?? (s.speakReplies ? 'always' : 'match'),
     providers,
     roles: { ...d.roles, ...(s.roles ?? {}) },
     character,

@@ -4,7 +4,15 @@ import remarkGfm from 'remark-gfm';
 import Orb from './Orb';
 import LiveCall, { CallTurn } from './LiveCall';
 import { SettingsScreen, Wizard } from './Settings';
-import { chatWithFallback, hasUsableChatProvider, synthesizeSpeech, transcribeAudio } from './api';
+import {
+  chatWithFallback,
+  hasUsableChatProvider,
+  onVoiceNotice,
+  shouldUseDeviceRecognition,
+  synthesizeSpeech,
+  transcribeAudio,
+} from './api';
+import { speakDevice, startDeviceRecognition, stopDeviceSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
 import { ensureLocalReady, isNativeApp } from './localModel';
 import {
@@ -65,6 +73,7 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const recognitionRef = useRef<DeviceRecognition | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -72,6 +81,9 @@ export default function App() {
   memoriesRef.current = memories;
 
   useEffect(() => saveSettings(settings), [settings]);
+
+  // Voice fallback heads-ups ("Gemini free limit hit — switched to device voice").
+  useEffect(() => onVoiceNotice((msg) => setNotice(msg)), []);
 
   // Android app: warm up the on-device brain so the first reply is instant.
   useEffect(() => {
@@ -114,9 +126,9 @@ export default function App() {
     if (!clean) return;
     setOrbState('speaking');
     try {
-      const blob = await synthesizeSpeech(settingsRef.current, clean);
-      if (blob) {
-        const url = URL.createObjectURL(blob);
+      const result = await synthesizeSpeech(settingsRef.current, clean);
+      if (result?.kind === 'audio') {
+        const url = URL.createObjectURL(result.blob);
         const audio = new Audio(url);
         audioRef.current = audio;
         await new Promise<void>((resolve) => {
@@ -127,20 +139,12 @@ export default function App() {
         URL.revokeObjectURL(url);
         return;
       }
-      // Fallback: phone/browser built-in voice, prefer a friendly female English voice.
-      await new Promise<void>((resolve) => {
-        if (!('speechSynthesis' in window)) return resolve();
-        const utter = new SpeechSynthesisUtterance(clean.slice(0, 600));
-        const voices = window.speechSynthesis.getVoices();
-        const pick =
-          voices.find((v) => /en[-_]US/i.test(v.lang) && /female|zira|samantha|aria|jenny|google us english/i.test(v.name)) ??
-          voices.find((v) => /^en/i.test(v.lang));
-        if (pick) utter.voice = pick;
-        utter.rate = 1.02;
-        utter.onend = () => resolve();
-        utter.onerror = () => resolve();
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(utter);
+      // Device voice lane, or the free last resort when cloud voice is out of quota.
+      const s = settingsRef.current;
+      await speakDevice(clean, {
+        voiceName: (result?.kind === 'device' && result.voiceName) || s.deviceVoiceName || undefined,
+        rate: s.deviceVoiceRate,
+        pitch: s.deviceVoicePitch,
       });
     } finally {
       setOrbState('idle');
@@ -149,7 +153,7 @@ export default function App() {
 
   const stopSpeaking = useCallback(() => {
     audioRef.current?.pause();
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    stopDeviceSpeech();
     setOrbState('idle');
   }, []);
 
@@ -243,7 +247,8 @@ export default function App() {
           savedMemories: toSave.length ? toSave : undefined,
         });
         setBusy(false);
-        if (viaVoice || settingsRef.current.speakReplies) {
+        const replyStyle = settingsRef.current.replyStyle ?? 'match';
+        if (replyStyle === 'always' || (replyStyle === 'match' && viaVoice)) {
           await speak(clean || result.text);
         } else {
           setOrbState('idle');
@@ -277,6 +282,28 @@ export default function App() {
   const startRecording = async () => {
     if (recording || busy) return;
     stopSpeaking();
+    // Free device listening when it's the chosen lane (or cloud voice-in is
+    // out of quota / not set up) — no recording upload, no key, no limit.
+    if (shouldUseDeviceRecognition(settingsRef.current)) {
+      const rec = startDeviceRecognition();
+      if (rec) {
+        recognitionRef.current = rec;
+        setRecording(true);
+        setOrbState('listening');
+        setNotice('Listening with your device (free)… tap the mic again when done.');
+        const transcript = await rec.result;
+        recognitionRef.current = null;
+        setRecording(false);
+        setNotice('');
+        if (transcript) {
+          send(transcript, true);
+        } else {
+          setOrbState('idle');
+          setNotice("I didn't catch that. Tap the mic and try again, a little closer.");
+        }
+        return;
+      }
+    }
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -342,6 +369,10 @@ export default function App() {
   };
 
   const stopRecording = () => {
+    if (recognitionRef.current) {
+      recognitionRef.current.stop();
+      return;
+    }
     if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
   };
 

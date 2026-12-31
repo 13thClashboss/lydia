@@ -30,14 +30,27 @@ export interface Settings {
   character: Character;
   /** Gemini TTS voice name, e.g. Kore. */
   voiceName: string;
-  /** Speak replies out loud automatically. */
+  /** @deprecated replaced by replyStyle; kept so old saves migrate cleanly. */
   speakReplies: boolean;
+  /** When replies are spoken: match how the user sent it, always, or never. */
+  replyStyle: 'match' | 'always' | 'never';
+  /** Preferred device (Google Speech Services) voice name; '' = automatic. */
+  deviceVoiceName: string;
   onboarded: boolean;
   /** Android app only: try the downloaded on-device model before cloud lanes. */
   localFirst: boolean;
   /** Which on-device tier to use: 'low' | 'mid' | 'high'. */
   localTier: 'low' | 'mid' | 'high';
+  /** Device-voice speaking speed (1 = normal). */
+  deviceVoiceRate: number;
+  /** Device-voice pitch (1 = normal). */
+  deviceVoicePitch: number;
 }
+
+/** Lane providerId for the phone/browser's built-in voice (free, offline, no key). */
+export const DEVICE_TTS_ID = 'device-tts';
+/** Lane providerId for the phone/browser's built-in speech recognition (free, no key). */
+export const DEVICE_STT_ID = 'device-stt';
 
 export interface Message {
   id: string;
@@ -194,15 +207,22 @@ export function defaultSettings(): Settings {
         { providerId: geminiId, model: 'gemini-4-hydrogen' },
         { providerId: geminiId, model: 'gemini-3.8-flash' },
       ],
-      tts: [{ providerId: geminiId, model: 'gemini-3.8-flash-tts' }],
+      tts: [
+        { providerId: geminiId, model: 'gemini-3.8-flash-tts' },
+        { providerId: DEVICE_TTS_ID, model: '' },
+      ],
       stt: [{ providerId: geminiId, model: 'gemini-transcribe-1' }],
     },
     character: { name: 'Lydia', personality: DEFAULT_PERSONALITY, greeting: DEFAULT_GREETING },
     voiceName: 'Kore',
     speakReplies: false,
+    replyStyle: 'match',
+    deviceVoiceName: '',
     onboarded: false,
     localFirst: false,
     localTier: 'mid',
+    deviceVoiceRate: 1,
+    deviceVoicePitch: 1,
   };
 }
 

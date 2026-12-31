@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
+  DEVICE_STT_ID,
+  DEVICE_TTS_ID,
   GEMINI_CHAT_MODELS,
   GEMINI_STT_MODELS,
   GEMINI_TTS_MODELS,
@@ -14,7 +16,18 @@ import {
   Settings,
   uid,
 } from './types';
-import { synthesizeSpeech, testProvider } from './api';
+import { VOICE_PREVIEW_TEXT, onVoiceNotice, previewGeminiVoice, testProvider } from './api';
+import {
+  getDeviceVoices,
+  hasDeviceRecognition,
+  hasDeviceTts,
+  isGoogleVoice,
+  listCachedPreviewKeys,
+  previewCacheKey,
+  speakDevice,
+  stopDeviceSpeech,
+  whenVoicesReady,
+} from './deviceVoice';
 import { isIos, useInstallPrompt } from './pwa';
 import {
   DeviceInfo,
@@ -90,7 +103,16 @@ function modelSuggestions(provider: Provider | undefined, role: Role): string[] 
     if (role === 'tts') return GEMINI_TTS_MODELS;
     return GEMINI_STT_MODELS;
   }
-  return presetForProvider(provider)?.models ?? [];
+  const preset = presetForProvider(provider);
+  const models = preset?.models ?? [];
+  const isGroq = (preset?.name ?? '').startsWith('Groq') || provider.baseUrl.includes('api.groq.com');
+  if (role === 'stt') {
+    // Voice-in models only — Groq's Whisper is the free one worth using.
+    if (isGroq) return ['whisper-large-v3-turbo', 'whisper-large-v3'];
+    return models.filter((m) => /whisper|transcri/i.test(m));
+  }
+  if (role === 'tts') return models.filter((m) => /tts|speech/i.test(m));
+  return models.filter((m) => !/whisper/i.test(m));
 }
 
 /** Ask an OpenAI-style provider for its live model list (works keyless for Kilo/OpenRouter). */
@@ -177,7 +199,10 @@ export function Wizard({
             { providerId: gemini.id, model: 'gemini-4-hydrogen' },
             { providerId: gemini.id, model: 'gemini-3.8-flash' },
           ],
-          tts: [{ providerId: gemini.id, model: 'gemini-3.8-flash-tts' }],
+          tts: [
+            { providerId: gemini.id, model: 'gemini-3.8-flash-tts' },
+            { providerId: DEVICE_TTS_ID, model: '' },
+          ],
           stt: [{ providerId: gemini.id, model: 'gemini-transcribe-1' }],
         };
     // Save first so the paste is never lost, even if the test fails.
@@ -796,12 +821,14 @@ function LaneChain({
   role,
   settings,
   onChange,
+  children,
 }: {
   title: string;
   explain: string;
   role: Role;
   settings: Settings;
   onChange: (s: Settings) => void;
+  children?: React.ReactNode;
 }) {
   const toast = useToast();
   const lanes = settings.roles[role];
@@ -949,6 +976,7 @@ function LaneChain({
       >
         + Add a backup
       </button>
+      {children}
     </section>
   );
 }
@@ -966,6 +994,17 @@ function LaneEditor({
   onLane: (lane: Lane) => void;
 }) {
   const provider = settings.providers.find((p) => p.id === lane.providerId);
+  const [deviceVoices, setDeviceVoices] = useState<SpeechSynthesisVoice[]>(() => getDeviceVoices());
+  useEffect(() => {
+    if (lane.providerId !== DEVICE_TTS_ID) return;
+    let cancelled = false;
+    whenVoicesReady().then((v) => {
+      if (!cancelled) setDeviceVoices(v);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lane.providerId]);
   const curated = modelSuggestions(provider, role);
   const [fetched, setFetched] = useState<string[]>([]);
   const [fetchState, setFetchState] = useState<'idle' | 'loading' | 'error'>('idle');
@@ -982,7 +1021,13 @@ function LaneEditor({
     fetchProviderModels(provider)
       .then((ids) => {
         if (cancelled) return;
-        setFetched(ids.slice(0, 300));
+        const relevant =
+          role === 'stt'
+            ? ids.filter((m) => /whisper|transcri/i.test(m))
+            : role === 'tts'
+              ? ids.filter((m) => /tts|speech/i.test(m))
+              : ids.filter((m) => !/whisper/i.test(m));
+        setFetched(relevant.slice(0, 300));
         setFetchState('idle');
       })
       .catch(() => {
@@ -999,6 +1044,10 @@ function LaneEditor({
   const showCustom = custom || (lane.model !== '' && !inList && fetchState !== 'loading');
 
   const pickProvider = (providerId: string) => {
+    if (providerId === DEVICE_TTS_ID || providerId === DEVICE_STT_ID) {
+      onLane({ providerId, model: '' });
+      return;
+    }
     const next = settings.providers.find((p) => p.id === providerId);
     const firstModel = modelSuggestions(next, role)[0] ?? '';
     onLane({ providerId, model: firstModel });
@@ -1022,8 +1071,53 @@ function LaneEditor({
               {p.name}
             </option>
           ))}
+          {role === 'tts' && hasDeviceTts() && (
+            <option value={DEVICE_TTS_ID}>📱 Device voice (free, offline)</option>
+          )}
+          {role === 'stt' && hasDeviceRecognition() && (
+            <option value={DEVICE_STT_ID}>📱 Device listening (free)</option>
+          )}
         </select>
       </div>
+      {lane.providerId === DEVICE_TTS_ID ? (
+        <div>
+          <label className="block text-xs font-semibold text-slate-400 mb-1">
+            Device voice — Google's built-in phone voices are free, no key, no quota
+          </label>
+          <select
+            className={selectCls}
+            value={lane.model}
+            onChange={(e) => onLane({ ...lane, model: e.target.value })}
+            aria-label="Device voice"
+          >
+            <option value="">Automatic (best Google voice)</option>
+            {deviceVoices.some(isGoogleVoice) && (
+              <optgroup label="Google voices — free, on-device, no quota">
+                {deviceVoices.filter(isGoogleVoice).map((v) => (
+                  <option key={v.name} value={v.name}>
+                    {v.name} ({v.lang})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            <optgroup label="Other device voices">
+              {deviceVoices.filter((v) => !isGoogleVoice(v)).map((v) => (
+                <option key={v.name} value={v.name}>
+                  {v.name} ({v.lang})
+                </option>
+              ))}
+            </optgroup>
+          </select>
+          <p className={hintCls + ' mt-1'}>
+            Speed and pitch sliders are in “Device voice” below.
+          </p>
+        </div>
+      ) : lane.providerId === DEVICE_STT_ID ? (
+        <p className={hintCls}>
+          Uses your phone's built-in speech recognition — free, no key, no limit. When this is
+          the 1st try (or the lanes above it can't run), tapping the mic listens with the device.
+        </p>
+      ) : (
       <div>
         <label className="block text-xs font-semibold text-slate-400 mb-1">
           Model{' '}
@@ -1069,6 +1163,7 @@ function LaneEditor({
           </p>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -1080,34 +1175,87 @@ function RolesTab({
   settings: Settings;
   onChange: (s: Settings) => void;
 }) {
+  const toast = useToast();
   const [voiceTest, setVoiceTest] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle');
   const [voiceMsg, setVoiceMsg] = useState('');
+  const [cachedVoices, setCachedVoices] = useState<Set<string>>(new Set());
+  const [deviceVoices, setDeviceVoices] = useState<SpeechSynthesisVoice[]>(() => getDeviceVoices());
+  const [deviceTest, setDeviceTest] = useState<'idle' | 'playing'>('idle');
+
+  const refreshCached = () =>
+    listCachedPreviewKeys().then((keys) =>
+      setCachedVoices(
+        new Set(
+          GEMINI_VOICES.filter((v) => keys.has(previewCacheKey(v.name, VOICE_PREVIEW_TEXT))).map(
+            (v) => v.name,
+          ),
+        ),
+      ),
+    );
+  useEffect(() => {
+    refreshCached();
+    let cancelled = false;
+    whenVoicesReady().then((v) => {
+      if (!cancelled) setDeviceVoices(v);
+    });
+    const off = onVoiceNotice((msg) => toast(msg));
+    return () => {
+      cancelled = true;
+      off();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const selectedCached = cachedVoices.has(settings.voiceName);
+  const hasGeminiKey = settings.providers.some((p) => p.type === 'gemini' && p.apiKey.trim());
+  const ttsLanes = settings.roles.tts;
+  const sttLanes = settings.roles.stt;
+  const groqProvider = settings.providers.find(
+    (p) => p.type === 'openai' && p.baseUrl.includes('api.groq.com'),
+  );
+  const setRoleLanes = (role: Role, lanes: Lane[]) =>
+    onChange({ ...settings, roles: { ...settings.roles, [role]: lanes } });
 
   const testVoice = async () => {
     setVoiceTest('loading');
-    setVoiceMsg('Asking Gemini to speak…');
-    const blob = await synthesizeSpeech(
-      settings,
-      `Hey, it's ${settings.character.name}. This is how I sound.`,
-    );
-    if (!blob) {
+    setVoiceMsg(selectedCached ? 'Playing saved preview…' : 'Asking Gemini to speak…');
+    try {
+      const { blob, cached } = await previewGeminiVoice(settings, settings.voiceName);
+      refreshCached();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => {
+        setVoiceTest('idle');
+        setVoiceMsg(
+          cached
+            ? 'Saved preview — replaying it costs no quota.'
+            : 'Saved on this device — hearing it again costs no quota.',
+        );
+        URL.revokeObjectURL(url);
+      };
+      setVoiceTest('playing');
+      setVoiceMsg(cached ? 'Playing saved preview (free)…' : 'Playing…');
+      await audio.play();
+    } catch (e: any) {
       setVoiceTest('error');
-      setVoiceMsg("No voice came back. Check your provider key in Providers, then try again. (The app will fall back to your device's built-in voice when chatting.)");
+      setVoiceMsg(e?.message ?? 'No voice came back. The device voice below always works.');
+    }
+  };
+
+  const testDeviceVoice = async () => {
+    if (deviceTest === 'playing') {
+      stopDeviceSpeech();
+      setDeviceTest('idle');
       return;
     }
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    audio.onended = () => {
-      setVoiceTest('idle');
-      setVoiceMsg('');
-      URL.revokeObjectURL(url);
-    };
-    setVoiceTest('playing');
-    setVoiceMsg('Playing…');
-    await audio.play().catch(() => {
-      setVoiceTest('error');
-      setVoiceMsg('Your browser blocked the audio. Tap Test voice again.');
+    setDeviceTest('playing');
+    const lane = ttsLanes.find((l) => l.providerId === DEVICE_TTS_ID);
+    await speakDevice("Hi, I'm Lydia. This is my device voice — free and offline.", {
+      voiceName: lane?.model || settings.deviceVoiceName || undefined,
+      rate: settings.deviceVoiceRate,
+      pitch: settings.deviceVoicePitch,
     });
+    setDeviceTest('idle');
   };
 
   return (
@@ -1118,31 +1266,79 @@ function RolesTab({
       </p>
       <LaneChain
         title="💬 Chat brain"
-        explain="The model that writes replies. gemini-4-hydrogen is on the free tier; gemini-3.8-flash makes a good backup."
+        explain="The model that writes replies. Your on-device model or a free provider can carry this — Gemini's free tier runs out fast, so save it for voice."
         role="chat"
         settings={settings}
         onChange={onChange}
       />
       <LaneChain
         title="🔊 Voice out (speaking)"
-        explain="Turns Lydia's replies into speech. If this fails, the app uses your device's built-in voice instead."
+        explain="Turns Lydia's replies into speech. Gemini sounds best but its free tier runs out — when it does, she switches to the free device voice automatically instead of going silent."
         role="tts"
         settings={settings}
         onChange={onChange}
-      />
+      >
+        {hasDeviceTts() && !ttsLanes.some((l) => l.providerId === DEVICE_TTS_ID) && (
+          <button
+            className={btnGhost + ' mt-2 w-full'}
+            onClick={() => {
+              const deviceLane = { providerId: DEVICE_TTS_ID, model: '' };
+              setRoleLanes('tts', hasGeminiKey ? [...ttsLanes, deviceLane] : [deviceLane, ...ttsLanes]);
+              toast(
+                hasGeminiKey
+                  ? 'Device voice added as backup — free, offline, no limit'
+                  : 'Device voice is now the 1st try — free, offline, no key needed',
+              );
+            }}
+          >
+            📱 {hasGeminiKey ? 'Add device voice (free, offline) as backup' : 'Use device voice first (free, offline)'}
+          </button>
+        )}
+      </LaneChain>
       <LaneChain
         title="🎙️ Voice in (listening)"
-        explain="Turns your speech into text when you tap the microphone. If this fails, the app uses your device's built-in speech recognition."
+        explain="Turns your speech into text when you tap the microphone. Groq Whisper is free and accurate; device listening is free with no key at all."
         role="stt"
         settings={settings}
         onChange={onChange}
-      />
+      >
+        <div className="mt-2 space-y-2">
+          {groqProvider &&
+            !sttLanes.some((l) => l.providerId === groqProvider.id) && (
+              <button
+                className={btnGhost + ' w-full'}
+                onClick={() => {
+                  setRoleLanes('stt', [
+                    ...sttLanes,
+                    { providerId: groqProvider.id, model: 'whisper-large-v3-turbo' },
+                  ]);
+                  toast('Groq Whisper added for voice-in — free');
+                }}
+              >
+                🎙️ Add Groq Whisper (free) as voice-in backup
+              </button>
+            )}
+          {hasDeviceRecognition() &&
+            !sttLanes.some((l) => l.providerId === DEVICE_STT_ID) && (
+              <button
+                className={btnGhost + ' w-full'}
+                onClick={() => {
+                  setRoleLanes('stt', [...sttLanes, { providerId: DEVICE_STT_ID, model: '' }]);
+                  toast('Device listening added — free, no key');
+                }}
+              >
+                📱 Add device listening (free) as backup
+              </button>
+            )}
+        </div>
+      </LaneChain>
 
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
-        <h3 className="font-bold">Lydia's voice</h3>
+        <h3 className="font-bold">Lydia's Gemini voice</h3>
         <p className={hintCls + ' mt-1'}>
           Pick the voice that sounds best to you. Kore is the closest match to Lydia's usual
-          voice. Tap Test voice to hear it.
+          voice. Each preview is saved on this device after the first play, so hearing a voice
+          again costs no free quota. Voices marked “saved” replay for free.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <select
@@ -1154,11 +1350,16 @@ function RolesTab({
             {GEMINI_VOICES.map((v) => (
               <option key={v.name} value={v.name}>
                 {v.name} — {v.desc}
+                {cachedVoices.has(v.name) ? ' · saved ✓' : ''}
               </option>
             ))}
           </select>
           <button className={btnPrimary} disabled={voiceTest === 'loading'} onClick={testVoice}>
-            {voiceTest === 'loading' ? 'Loading…' : '▶ Test voice'}
+            {voiceTest === 'loading'
+              ? 'Loading…'
+              : selectedCached
+                ? '▶ Test voice (saved, free)'
+                : '▶ Test voice'}
           </button>
         </div>
         {voiceMsg && (
@@ -1166,18 +1367,113 @@ function RolesTab({
             {voiceMsg}
           </p>
         )}
-        <label className="mt-4 flex items-center justify-between gap-3 cursor-pointer">
-          <span>
-            <span className="font-semibold block">Speak replies out loud</span>
-            <span className={hintCls}>When on, Lydia reads every reply. Voice chats always get spoken replies.</span>
-          </span>
-          <input
-            type="checkbox"
-            className="w-6 h-6 accent-blue-600"
-            checked={settings.speakReplies}
-            onChange={(e) => onChange({ ...settings, speakReplies: e.target.checked })}
-          />
-        </label>
+      </section>
+
+      {hasDeviceTts() && (
+        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+          <h3 className="font-bold">📱 Device voice (free, offline)</h3>
+          <p className={hintCls + ' mt-1'}>
+            These are Google's own voices from your phone's Google Speech Services — the nice
+            ones, built in and free. They run on the phone, so they never touch your Gemini
+            quota (different from the Gemini cloud voices above). No key, no limit, works
+            offline — this is what Lydia falls back to when Gemini's free tier runs out.
+          </p>
+          <div className="mt-3 space-y-3">
+            <div>
+              <label className="block text-sm font-semibold text-slate-200 mb-1">
+                Google voice
+              </label>
+              <select
+                className="w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
+                value={settings.deviceVoiceName}
+                onChange={(e) => onChange({ ...settings, deviceVoiceName: e.target.value })}
+                aria-label="Google device voice"
+              >
+                <option value="">Automatic (best Google voice)</option>
+                {deviceVoices.some(isGoogleVoice) && (
+                  <optgroup label="Google voices — free, on-device, no quota">
+                    {deviceVoices.filter(isGoogleVoice).map((v) => (
+                      <option key={v.name} value={v.name}>
+                        {v.name} ({v.lang})
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <optgroup label="Other device voices">
+                  {deviceVoices.filter((v) => !isGoogleVoice(v)).map((v) => (
+                    <option key={v.name} value={v.name}>
+                      {v.name} ({v.lang})
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
+            <label className="block">
+              <span className="text-sm font-semibold text-slate-200">
+                Speed — {settings.deviceVoiceRate.toFixed(2)}×
+              </span>
+              <input
+                type="range"
+                min={0.6}
+                max={1.6}
+                step={0.05}
+                className="w-full accent-blue-600"
+                value={settings.deviceVoiceRate}
+                onChange={(e) =>
+                  onChange({ ...settings, deviceVoiceRate: parseFloat(e.target.value) })
+                }
+                aria-label="Device voice speed"
+              />
+            </label>
+            <label className="block">
+              <span className="text-sm font-semibold text-slate-200">
+                Pitch — {settings.deviceVoicePitch.toFixed(2)}×
+              </span>
+              <input
+                type="range"
+                min={0.6}
+                max={1.6}
+                step={0.05}
+                className="w-full accent-blue-600"
+                value={settings.deviceVoicePitch}
+                onChange={(e) =>
+                  onChange({ ...settings, deviceVoicePitch: parseFloat(e.target.value) })
+                }
+                aria-label="Device voice pitch"
+              />
+            </label>
+            <button className={btnGhost} onClick={testDeviceVoice}>
+              {deviceTest === 'playing' ? '⏹ Stop' : '▶ Hear the device voice (free)'}
+            </button>
+            {deviceVoices.length === 0 && (
+              <p className={hintCls}>
+                No device voices reported yet — they usually appear after a moment, or after
+                installing a voice in your phone's text-to-speech settings.
+              </p>
+            )}
+          </div>
+        </section>
+      )}
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <h3 className="font-bold">Reply style</h3>
+        <p className={hintCls + ' mt-1'}>
+          Match how I sent it: type a message, get a text reply; talk to Lydia, she talks back
+          (and you still get the text). Always speak reads every reply out loud. Never speak
+          keeps replies text-only.
+        </p>
+        <select
+          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
+          value={settings.replyStyle ?? 'match'}
+          onChange={(e) =>
+            onChange({ ...settings, replyStyle: e.target.value as Settings['replyStyle'] })
+          }
+          aria-label="Reply style"
+        >
+          <option value="match">Match how I sent it (recommended)</option>
+          <option value="always">Always speak</option>
+          <option value="never">Never speak</option>
+        </select>
       </section>
     </div>
   );
