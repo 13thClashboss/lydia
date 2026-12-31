@@ -126,7 +126,7 @@ export function Wizard({
     }
     setStatus('testing');
     setMessage('Checking the connection…');
-    const name = OPENAI_PRESETS[preset].name.replace(' / local', '');
+    const name = OPENAI_PRESETS[preset].name.replace(/\s*\(.*\)\s*$/, '').replace(' / local', '');
     const existing = settings.providers.find(
       (p) => p.type === 'openai' && p.baseUrl.trim().replace(/\/+$/, '') === base,
     );
@@ -192,8 +192,8 @@ export function Wizard({
               >
                 <span className="font-bold block">🔌 Another provider</span>
                 <span className="text-sm text-slate-300">
-                  OpenRouter, Groq, a local setup on your own computer, or any
-                  OpenAI-style API you already have a key for.
+                  Free options like Kilo (no key at all), OpenRouter, Groq and more —
+                  or any OpenAI-style API you already have a key for.
                 </span>
               </button>
               <button
@@ -321,7 +321,7 @@ export function Wizard({
               className={inputCls}
               value={otherKey}
               onChange={(e) => setOtherKey(e.target.value)}
-              placeholder="Paste key here (blank is OK for local setups)"
+              placeholder="Paste key here (blank is OK for Kilo and local setups)"
               autoComplete="off"
               autoCapitalize="off"
               spellCheck={false}
@@ -475,19 +475,62 @@ function ProvidersTab({
       id: uid(),
       name: type === 'gemini' ? 'Gemini' : 'New provider',
       type,
-      baseUrl: type === 'openai' ? 'https://api.openrouter.ai/v1' : '',
+      baseUrl: type === 'openai' ? 'https://openrouter.ai/api/v1' : '',
       apiKey: '',
     };
     onChange({ ...settings, providers: [...settings.providers, p] });
   };
 
+  // One-tap free providers: adds the provider and puts it in the chat
+  // fallback chain as a backup, so it actually gets used when the main
+  // brain hits a limit. Kilo needs no key; the others just need a key pasted.
+  const addPreset = (preset: (typeof OPENAI_PRESETS)[number]) => {
+    const existing = settings.providers.find(
+      (p) => p.type === 'openai' && p.baseUrl.trim().replace(/\/+$/, '') === preset.baseUrl,
+    );
+    const provider: Provider = existing ?? {
+      id: uid(),
+      name: preset.name.replace(/\s*\(.*\)\s*$/, ''),
+      type: 'openai',
+      baseUrl: preset.baseUrl,
+      apiKey: '',
+    };
+    const providers = existing ? settings.providers : [...settings.providers, provider];
+    const alreadyLane = settings.roles.chat.some(
+      (l) => l.providerId === provider.id && l.model === preset.model,
+    );
+    const roles = alreadyLane
+      ? settings.roles
+      : {
+          ...settings.roles,
+          chat: [...settings.roles.chat, { providerId: provider.id, model: preset.model }],
+        };
+    onChange({ ...settings, providers, roles });
+  };
+
   return (
     <div className="space-y-4">
       <p className={hintCls}>
-        A provider is a service that runs the AI brain. Gemini is the free one you start with.
-        You can add more later (like OpenRouter, Groq, or a local setup) and Lydia will automatically
-        switch to a backup if one hits its limit. Keys are stored only on this device.
+        A provider is a service that runs the AI brain. There are lots of free ones —
+        Kilo needs no key at all, and OpenRouter, Requesty, NVIDIA NIM, Groq and
+        Cloudflare all have free tiers. Add a few and Lydia will automatically switch
+        to a backup if one hits its limit, so you never have to switch by hand.
+        Keys are stored only on this device.
       </p>
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <h3 className="font-bold">Add a free provider (one tap)</h3>
+        <p className={hintCls + ' mt-1'}>
+          Adds it as a backup brain. Then paste its key below if it needs one
+          (Kilo doesn't), and reorder anytime in Models &amp; Voice.
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {OPENAI_PRESETS.slice(0, 6).map((preset) => (
+            <button key={preset.name} className={btnGhost} onClick={() => addPreset(preset)}>
+              + {preset.name}
+            </button>
+          ))}
+        </div>
+      </section>
       {settings.providers.map((p) => (
         <ProviderCard
           key={p.id}
@@ -507,8 +550,9 @@ function ProvidersTab({
         </button>
       </div>
       <p className={hintCls}>
-        “Other provider” means any service with an OpenAI-style address — OpenRouter, Groq, or
-        a local setup running on your own computer. You'll paste its address and key.
+        “Other provider” means any service with an OpenAI-style address — the free ones
+        above, or a local setup running on your own computer. You'll paste its address
+        and key (Kilo and local setups can leave the key blank).
       </p>
     </div>
   );

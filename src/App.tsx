@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import Orb from './Orb';
+import LiveCall, { CallTurn } from './LiveCall';
 import { SettingsScreen, Wizard } from './Settings';
 import { chatWithFallback, hasUsableChatProvider, synthesizeSpeech, transcribeAudio } from './api';
 import { useInstallPrompt } from './pwa';
@@ -55,6 +56,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showChats, setShowChats] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [inCall, setInCall] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -331,6 +333,57 @@ export default function App() {
     if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
   };
 
+  /* ---------- Live call (Gemini Live) ---------- */
+
+  const geminiKey = settings.providers.find((p) => p.type === 'gemini' && p.apiKey.trim())?.apiKey ?? '';
+
+  const startCall = () => {
+    if (!geminiKey) {
+      setNotice(
+        'Live calls run on Gemini Live, so they need a free Gemini key (about 20 live sessions a day on the free tier). Add one in Settings → Providers, then tap the phone again.',
+      );
+      setShowSettings(true);
+      return;
+    }
+    stopSpeaking();
+    if (recording) stopRecording();
+    setInCall(true);
+  };
+
+  const endCall = (turns: CallTurn[]) => {
+    setInCall(false);
+    setOrbState('idle');
+    const messages: Message[] = turns
+      .filter((t) => t.text.trim())
+      .map((t) => ({
+        id: uid(),
+        role: t.role,
+        content: t.text.trim(),
+        ts: Date.now(),
+        lane: t.role === 'assistant' ? 'Live call · gemini-live-1' : undefined,
+      }));
+    if (messages.length === 0) return;
+    if (activeChatId && chats.some((c) => c.id === activeChatId)) {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === activeChatId
+            ? { ...c, messages: [...c.messages, ...messages], updatedAt: Date.now() }
+            : c,
+        ),
+      );
+    } else {
+      const chat: Chat = {
+        id: uid(),
+        title: `📞 ${messages[0].content.slice(0, 44)}`,
+        messages,
+        updatedAt: Date.now(),
+      };
+      setChats((prev) => [chat, ...prev]);
+      setActiveChatId(chat.id);
+    }
+    setNotice('Call ended — transcript saved to this chat.');
+  };
+
   const deleteChat = (id: string) => {
     setChats((prev) => prev.filter((c) => c.id !== id));
     if (activeChatId === id) setActiveChatId(null);
@@ -380,6 +433,14 @@ export default function App() {
                     : 'Add a provider to start chatting'}
           </p>
         </div>
+        <button
+          className="w-10 h-10 grid place-items-center rounded-full border border-emerald-400/40 bg-emerald-500/10 text-lg"
+          onClick={startCall}
+          aria-label={`Live voice call with ${settings.character.name}`}
+          title="Live voice call"
+        >
+          📞
+        </button>
         <button
           className="h-10 px-3.5 rounded-full border border-blue-500/25 text-sm font-semibold"
           onClick={newChat}
@@ -621,6 +682,16 @@ export default function App() {
             </ul>
           </aside>
         </div>
+      )}
+
+      {inCall && (
+        <LiveCall
+          apiKey={geminiKey}
+          voiceName={settings.voiceName}
+          characterName={settings.character.name}
+          systemInstruction={`${buildSystemPrompt(settings, memories)}\n\nYou are on a live voice call. Talk like a real conversation: short, natural replies, no markdown, no lists read aloud. If the user asks you to remember something, say you will — it gets saved from the transcript.`}
+          onClose={endCall}
+        />
       )}
 
       {showSettings && (

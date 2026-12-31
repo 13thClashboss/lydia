@@ -101,19 +101,43 @@ export const DEFAULT_PERSONALITY = `You are Lydia, a personal AI companion and a
 
 export const DEFAULT_GREETING = "Hey, I'm Lydia — your app, your rules. What are we getting into?";
 
-/** Well-known OpenAI-compatible providers, offered as one-tap presets in setup. */
+/** Free OpenAI-compatible providers first, offered as one-tap presets in setup. */
 export const OPENAI_PRESETS: { name: string; baseUrl: string; model: string; hint: string }[] = [
   {
-    name: 'OpenRouter',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    model: 'deepseek/deepseek-chat-v3-0324:free',
-    hint: 'One key, many models — several are free. Get a key at openrouter.ai/keys.',
+    name: 'Kilo Gateway (free, no key)',
+    baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
+    model: 'kilo-auto/free',
+    hint: 'Easiest free start: no account and no key needed — just leave the key box blank. About 200 requests/hour. Heads up: free models may train on your prompts, so keep secrets and private stuff out.',
   },
   {
-    name: 'Groq',
+    name: 'OpenRouter (free models)',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'openrouter/free',
+    hint: 'One key, a ton of models. The openrouter/free model only ever picks free models, so it costs nothing — other model names there can cost money unless they end in :free. Free limit is about 50 requests/day. Get a key at openrouter.ai/keys.',
+  },
+  {
+    name: 'Requesty (free)',
+    baseUrl: 'https://router.requesty.ai/v1',
+    model: 'google/gemma-4-31b-it',
+    hint: 'Free tier with about 200 requests/day, no credit card. Get a key at requesty.ai.',
+  },
+  {
+    name: 'NVIDIA NIM (free)',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    model: 'z-ai/glm-5.3-flash',
+    hint: 'Free, about 40 requests/minute, lots of models. Needs phone verification. Get a key at build.nvidia.com.',
+  },
+  {
+    name: 'Groq (free)',
     baseUrl: 'https://api.groq.com/openai/v1',
-    model: 'llama-3.3-70b-versatile',
-    hint: 'Very fast, generous free tier. Get a key at console.groq.com/keys.',
+    model: 'openai/gpt-oss-120b',
+    hint: 'Very fast, generous free tier, no credit card. Get a key at console.groq.com/keys. Bonus: Groq also does Whisper voice-in if you add it under Models & Voice.',
+  },
+  {
+    name: 'Cloudflare Workers AI (free)',
+    baseUrl: 'https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1',
+    model: '@cf/openai/gpt-oss-120b',
+    hint: 'Free tier of 10,000 neurons/day (plenty for chatting). Replace YOUR_ACCOUNT_ID in the address with your Cloudflare account ID, and paste an API token from your Cloudflare dashboard as the key.',
   },
   {
     name: 'OmniRoute (your PC)',
