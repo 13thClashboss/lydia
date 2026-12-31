@@ -46,9 +46,10 @@ jobs:
           gradle-version: '9.8.2'
       - name: Decode stable signing key
         env:
-          LYDIA_KEYSTORE_B64: ${{ secrets.LYDIA_KEYSTORE_B64 }}
+          LYDIA_KEYSTORE_PASSWORD: ${{ secrets.LYDIA_KEYSTORE_PASSWORD }}
         run: |
-          if [ -n "$LYDIA_KEYSTORE_B64" ]; then echo "$LYDIA_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/lydia.p12"; echo "LYDIA_KEYSTORE=$RUNNER_TEMP/lydia.p12" >> "$GITHUB_ENV"; fi
+          base64 -d android/lydia-keystore.enc.b64 | openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LYDIA_KEYSTORE_PASSWORD -out "$RUNNER_TEMP/lydia.p12"
+          echo "LYDIA_KEYSTORE=$RUNNER_TEMP/lydia.p12" >> "$GITHUB_ENV"
           echo "LYDIA_VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
       - name: Build debug APK
         working-directory: android
