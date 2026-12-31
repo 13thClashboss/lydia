@@ -270,7 +270,8 @@ export async function startCloneRecording(maxSec = 30): Promise<{
       let off = 0;
       for (const c of chunks) { merged.set(c, off); off += c.length; }
       const durationSec = total / sampleRate;
-      return { wavBase64: encodeWavBase64(merged, sampleRate, 24000), durationSec };
+      const best = pickBestWindow(merged, sampleRate);
+      return { wavBase64: await encodeWavBase64(best.samples, sampleRate, 24000), durationSec: best.samples.length / sampleRate };
     },
     cancel: () => {
       if (done) return;
@@ -286,13 +287,14 @@ export interface ImportedCloneAudio {
   durationSec: number;
   /** Seconds in the file the user picked. */
   originalDurationSec: number;
-  /** True when the file was longer than 30s and only the first 30s was kept. */
+  /** True when the file was longer than 12s and the cleanest 12s window was kept. */
   trimmed: boolean;
 }
 
 /**
  * Import an audio file (mp3/wav/m4a/ogg/…) as a Pocket clone reference:
- * decode with WebAudio, downmix to mono, keep the first 30 seconds,
+ * decode with WebAudio, downmix to mono, keep the cleanest 12 seconds
+ * (Pocket clones best from 10–12s; longer references dilute the voice),
  * resample to Pocket's 24 kHz and encode the same 16-bit WAV the mic
  * recording path produces, so saving goes through the identical native path.
  */
@@ -313,31 +315,78 @@ export async function importCloneAudioFile(file: File): Promise<ImportedCloneAud
     const originalDurationSec = buffer.duration;
     if (originalDurationSec < 5) {
       throw new Error(
-        `That file is only ${originalDurationSec.toFixed(1)}s — a clone needs at least 5 seconds of clear speech (10–30s works best).`,
+        `That file is only ${originalDurationSec.toFixed(1)}s — a clone needs at least 5 seconds of clear speech (10–12s works best).`,
       );
     }
-    const trimmed = originalDurationSec > 30;
-    const keepSec = Math.min(30, originalDurationSec);
-    const keepFrames = Math.min(buffer.length, Math.floor(keepSec * buffer.sampleRate));
-    // Downmix every channel to mono (average), first keepFrames only.
-    const mono = new Float32Array(keepFrames);
+    // Downmix every channel to mono (average).
+    const mono = new Float32Array(buffer.length);
     for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
       const data = buffer.getChannelData(ch);
-      for (let i = 0; i < keepFrames; i++) mono[i] += data[i] / buffer.numberOfChannels;
+      for (let i = 0; i < buffer.length; i++) mono[i] += data[i] / buffer.numberOfChannels;
     }
+    const best = pickBestWindow(mono, buffer.sampleRate);
     return {
-      wavBase64: encodeWavBase64(mono, buffer.sampleRate, 24000),
-      durationSec: keepFrames / buffer.sampleRate,
+      wavBase64: await encodeWavBase64(best.samples, buffer.sampleRate, 24000),
+      durationSec: best.samples.length / buffer.sampleRate,
       originalDurationSec,
-      trimmed,
+      trimmed: best.trimmed,
     };
   } finally {
     ctx.close().catch(() => {});
   }
 }
 
+/**
+ * Pocket clones best from 10–12s of clean, loud speech; a 30s reference
+ * dilutes the voice (quiet, robotic output). Keep the loudest,
+ * least-silent 12s window.
+ */
+function pickBestWindow(
+  samples: Float32Array,
+  sampleRate: number,
+  maxSec = 12,
+): { samples: Float32Array; trimmed: boolean } {
+  const win = Math.floor(maxSec * sampleRate);
+  if (samples.length <= win) return { samples, trimmed: false };
+  const hop = Math.floor(sampleRate / 2);
+  let bestStart = 0;
+  let bestScore = -1;
+  for (let start = 0; start + win <= samples.length; start += hop) {
+    let sumSq = 0;
+    let silent = 0;
+    let n = 0;
+    for (let i = start; i < start + win; i += 4) {
+      sumSq += samples[i] * samples[i];
+      if (Math.abs(samples[i]) < 0.01) silent++;
+      n++;
+    }
+    const score = Math.sqrt(sumSq / n) * (1 - silent / n);
+    if (score > bestScore) { bestScore = score; bestStart = start; }
+  }
+  return { samples: samples.subarray(bestStart, bestStart + win), trimmed: true };
+}
+
 /** Resample float PCM to targetRate and encode a 16-bit mono WAV as base64. */
-function encodeWavBase64(samples: Float32Array, fromRate: number, targetRate: number): string {
+async function encodeWavBase64(samplesIn: Float32Array, fromRate: number, targetRate: number): Promise<string> {
+  // Proper band-limited resample via OfflineAudioContext. The old
+  // box-average downsample muffled/aliased the reference, which the clone
+  // then reproduced as scratchy, robotic quality.
+  let samples = samplesIn;
+  if (fromRate !== targetRate && typeof OfflineAudioContext !== 'undefined') {
+    try {
+      const frames = Math.max(1, Math.round((samplesIn.length / fromRate) * targetRate));
+      const off = new OfflineAudioContext(1, frames, targetRate);
+      const buf = off.createBuffer(1, samplesIn.length, fromRate);
+      buf.copyToChannel(samplesIn as Float32Array<ArrayBuffer>, 0);
+      const src = off.createBufferSource();
+      src.buffer = buf;
+      src.connect(off.destination);
+      src.start();
+      const rendered = await off.startRendering();
+      samples = rendered.getChannelData(0);
+      fromRate = targetRate;
+    } catch { /* fall through to the manual resampler below */ }
+  }
   const ratio = fromRate / targetRate;
   const outLen = Math.floor(samples.length / ratio);
   const buffer = new ArrayBuffer(44 + outLen * 2);

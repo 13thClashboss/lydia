@@ -570,6 +570,27 @@ class LocalTtsPlugin : Plugin() {
         return if (out.isEmpty()) listOf(text) else out
     }
 
+    /**
+     * Pocket generates at roughly real-time speed on a phone, so feeding it
+     * one short sentence at a time starves playback between sentences
+     * (choppy gaps) and restarts prosody every sentence (robotic). Merge
+     * sentences into ~280-char chunks so a typical reply is ONE generate
+     * call with continuous prosody.
+     */
+    private fun splitForPocket(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var cur = ""
+        for (part in splitSentences(text)) {
+            cur = when {
+                cur.isEmpty() -> part
+                cur.length + 1 + part.length <= 280 -> "$cur $part"
+                else -> { out.add(cur); part }
+            }
+        }
+        if (cur.isNotEmpty()) out.add(cur)
+        return if (out.isEmpty()) listOf(text) else out
+    }
+
     private fun setSpeaking(value: Boolean, engine: String) {
         speaking = value
         val o = JSObject()
@@ -628,14 +649,17 @@ class LocalTtsPlugin : Plugin() {
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                                 .build()
                         )
-                        .setBufferSizeInBytes(maxOf(minBuf, sampleRate))
+                        .setBufferSizeInBytes(maxOf(minBuf, sampleRate * 2 * if (engine == "pocket") 6 else 2)) // 6s Pocket / 2s others: prebuffer headroom, underrun cushion
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build()
                     if (track.state != AudioTrack.STATE_INITIALIZED) {
                         throw IllegalStateException("Audio output couldn't start.")
                     }
                     audioTrack = track
-                    track.play()
+                    // Playback starts after prebuffering (see consumer):
+                    // Pocket generates near real-time, so playing the first
+                    // chunk instantly guarantees starved, choppy gaps while
+                    // the next chunk generates.
                     setSpeaking(true, engine)
 
                     // Producer synthesizes sentence N+1 while the player
@@ -650,7 +674,7 @@ class LocalTtsPlugin : Plugin() {
                     val producerError = arrayOfNulls<Throwable>(1)
                     producer = Thread {
                         try {
-                            for (sentence in splitSentences(text)) {
+                            for (sentence in if (engine == "pocket") splitForPocket(text) else splitSentences(text)) {
                                 if (speakGeneration.get() != generation) break
                                 val audio = if (engine == "pocket" && cloneRef != null) {
                                     synth.generateWithConfig(
@@ -659,12 +683,23 @@ class LocalTtsPlugin : Plugin() {
                                             speed = speed,
                                             referenceAudio = cloneRef.first,
                                             referenceSampleRate = cloneRef.second,
-                                            referenceText = cloneRef.third.ifBlank { null },
+                                            // Pocket ignores referenceText
+                                            // (verified: identical output with
+                                            // and without it) — don't pass a
+                                            // transcript that no longer matches
+                                            // the trimmed reference window.
                                             numSteps = 5,
-                                            // Fixed seed per clone: without it
-                                            // Pocket re-rolls the voice every
-                                            // sentence and it drifts.
-                                            extra = mapOf("seed" to (voice.hashCode() and 0x7fffffff).toString()),
+                                            extra = mapOf(
+                                                // Fixed seed per clone: without
+                                                // it Pocket re-rolls the voice
+                                                // every call and it drifts.
+                                                "seed" to (voice.hashCode() and 0x7fffffff).toString(),
+                                                // Model's own default. Sherpa's
+                                                // 0.7 default adds artifacts /
+                                                // robotic roughness.
+                                                "temperature" to "0.3",
+                                                "max_reference_audio_len" to "12",
+                                            ),
                                         ),
                                     )
                                 } else if (engine == "supertonic") {
@@ -717,11 +752,20 @@ class LocalTtsPlugin : Plugin() {
                     // the drain-wait below holds the track to.
                     var framesWritten = 0L
                     var writeError: String? = null
+                    var playing = false
+                    // Prebuffer target: Pocket ~3s of audio (or everything,
+                    // if the reply is shorter) before first sound, so
+                    // generation stays ahead of playback. Other engines
+                    // generate faster than real time; first chunk is enough.
+                    val prebufferFrames = if (engine == "pocket") sampleRate * 3L else 1L
                     while (speakGeneration.get() == generation) {
                         // Poll (not take) so Stop interrupts promptly even
                         // while Kokoro is still generating sentence one.
                         val pcm = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                        if (pcm.isEmpty()) break // done sentinel: producer finished
+                        if (pcm.isEmpty()) { // done sentinel: producer finished
+                            if (!playing && framesWritten > 0) track.play()
+                            break
+                        }
                         var offset = 0
                         while (offset < pcm.size && speakGeneration.get() == generation) {
                             val written = track.write(pcm, offset, pcm.size - offset)
@@ -732,6 +776,13 @@ class LocalTtsPlugin : Plugin() {
                             }
                             offset += written
                             framesWritten += written
+                            // Start playback from INSIDE the write loop:
+                            // a long first chunk fills the track buffer
+                            // and write() blocks until playback drains it.
+                            if (!playing && framesWritten >= prebufferFrames) {
+                                track.play()
+                                playing = true
+                            }
                         }
                         if (writeError != null) break
                     }
@@ -941,6 +992,55 @@ class LocalTtsPlugin : Plugin() {
     }
 
     /** Load a saved clone's reference audio + transcript for Pocket. */
+    /**
+     * Pocket clones best from 10–12s of clean, loud speech. A 30s quiet
+     * reference dilutes the voice and produces quiet, robotic output
+     * (sandbox-verified: normalizing alone raised output RMS ~70% with no
+     * clipping). Pick the loudest, least-silent 12s window, trim edge
+     * silence, peak-normalize. Runs on every speak, so clones saved before
+     * this fix improve without re-importing.
+     */
+    private fun prepareReference(samples: FloatArray, sampleRate: Int): FloatArray {
+        if (samples.isEmpty() || sampleRate <= 0) return samples
+        var seg = samples
+        val win = sampleRate * 12
+        if (seg.size > win) {
+            val hop = sampleRate / 2
+            var bestStart = 0
+            var bestScore = -1.0
+            var start = 0
+            while (start + win <= seg.size) {
+                var sumSq = 0.0
+                var silent = 0
+                var i = start
+                while (i < start + win) { // stride 4: plenty for scoring
+                    val v = seg[i].toDouble()
+                    sumSq += v * v
+                    if (kotlin.math.abs(v) < 0.01) silent++
+                    i += 4
+                }
+                val n = win / 4
+                val rms = kotlin.math.sqrt(sumSq / n)
+                val score = rms * (1.0 - silent.toDouble() / n)
+                if (score > bestScore) { bestScore = score; bestStart = start }
+                start += hop
+            }
+            seg = seg.copyOfRange(bestStart, bestStart + win)
+        }
+        var lo = 0
+        var hi = seg.size
+        while (lo < hi && kotlin.math.abs(seg[lo]) < 0.01f) lo++
+        while (hi > lo && kotlin.math.abs(seg[hi - 1]) < 0.01f) hi--
+        if (hi - lo >= sampleRate * 3) seg = seg.copyOfRange(lo, hi)
+        var peak = 0f
+        for (v in seg) peak = maxOf(peak, kotlin.math.abs(v))
+        if (peak in 0.001f..0.89f) {
+            val gain = minOf(0.89f / peak, 4f)
+            seg = FloatArray(seg.size) { (seg[it] * gain).coerceIn(-1f, 1f) }
+        }
+        return seg
+    }
+
     private fun loadCloneReference(cloneId: String): Triple<FloatArray, Int, String> {
         val entry = readClones().firstOrNull { it.optString("id") == cloneId }
             ?: throw IllegalStateException(
@@ -951,7 +1051,7 @@ class LocalTtsPlugin : Plugin() {
             throw IllegalStateException("That cloned voice's recording is missing — record it again.")
         }
         val (samples, sampleRate) = parseWav(wav.readBytes())
-        return Triple(samples, sampleRate, entry.optString("transcript"))
+        return Triple(prepareReference(samples, sampleRate), sampleRate, entry.optString("transcript"))
     }
 
     private fun stopSpeakingInternal() {

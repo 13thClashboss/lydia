@@ -1490,7 +1490,7 @@ function PocketClones({
                 {take.source === 'imported'
                   ? `${take.fileName ?? 'Audio file'} — ${take.durationSec.toFixed(1)}s` +
                     (take.trimmed
-                      ? ` kept (file was ${take.originalDurationSec?.toFixed(1)}s, first 30s used)`
+                      ? ` kept (file was ${take.originalDurationSec?.toFixed(1)}s, cleanest 12s kept — Pocket clones best from a short, clean clip)`
                       : '')
                   : `Got ${take.durationSec.toFixed(0)}s — sounds good?`}
               </span>
@@ -1522,10 +1522,7 @@ function PocketClones({
           )}
         </div>
         <p className={hintCls}>
-          Recording: quiet room, phone a hand's length away, normal speaking voice. Importing:
-          mp3, wav, m4a or ogg, 5–30 seconds of one clear voice (longer files keep the first
-          30s). Either way, 10–20 seconds clones best — and the transcript above must match the
-          audio word for word.
+          10–12 seconds, one clear voice, quiet room. Transcript must match exactly.
         </p>
         {error && <p className="text-sm text-red-300">{error}</p>}
       </div>
