@@ -158,31 +158,96 @@ export async function deleteLocalVoice(engine: LocalVoiceEngine): Promise<void> 
   await refreshLocalVoiceState().catch(() => {});
 }
 
+/** Native generation/playback progress (slow engines report per chunk). */
+export interface LocalSpeechProgress {
+  phase: 'generating' | 'playing';
+  chunk: number;
+  chunks: number;
+  elapsedMs: number;
+}
+
 /**
  * Speak with a downloaded local neural voice, sentence by sentence.
  * Resolves true if speech played, false if the model isn't there / failed,
  * so the voice chain can fall through to the next lane.
+ *
+ * Inactivity timeout: if the native side reports no progress (and does
+ * not settle) for a full minute, stop it and fail with a friendly error
+ * instead of leaving the UI in "generating" forever — ZipVoice on a
+ * phone once sat there for minutes. Progress events reset the timer, so
+ * a long reply that keeps generating/playing is never cut off; only a
+ * wedged generation is. The native side has its own shorter stall
+ * limits and normally rejects first with the same message.
  */
 export async function speakLocalDetailed(
   engine: LocalVoiceEngine,
   text: string,
-  opts: { voice?: string; speed?: number } = {},
+  opts: {
+    voice?: string;
+    speed?: number;
+    onProgress?: (p: LocalSpeechProgress) => void;
+  } = {},
 ): Promise<{ ok: boolean; error?: string }> {
   if (!hasLocalVoices()) return { ok: false, error: 'Local voices need the Android app.' };
   const clean = text.replace(/\[\[REMEMBER:[^\]]*\]\]/g, '').replace(/[*_#>`~]/g, '').trim();
   if (!clean) return { ok: false, error: 'Nothing to say.' };
+  let handle: { remove: () => Promise<void> } | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    await Native.speak({
-      engine,
-      text: clean.slice(0, 4000),
-      voice: opts.voice ?? '',
-      speed: opts.speed ?? 1,
+    const result = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      let settled = false;
+      const done = (r: { ok: boolean; error?: string }) => {
+        if (!settled) {
+          settled = true;
+          resolve(r);
+        }
+      };
+      const armInactivityTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          stopLocalSpeech();
+          done({
+            ok: false,
+            error:
+              'The cloned voice is taking too long to generate on this phone, ' +
+              'so I stopped it and switched voices. Try again, or pick ' +
+              'Kokoro/Supertonic for everyday replies.',
+          });
+        }, 60_000);
+      };
+      armInactivityTimer();
+      Native.addListener('speakingState', (d: any) => {
+        if (d?.engine !== engine) return;
+        if (d?.phase === 'generating' || d?.phase === 'playing') {
+          armInactivityTimer();
+          opts.onProgress?.({
+            phase: d.phase,
+            chunk: d.chunk ?? 1,
+            chunks: d.chunks ?? 1,
+            elapsedMs: d.elapsedMs ?? 0,
+          });
+        }
+      })
+        .then((h) => {
+          handle = h;
+          if (settled) h.remove().catch(() => {});
+        })
+        .catch(() => {});
+      Native.speak({
+        engine,
+        text: clean.slice(0, 4000),
+        voice: opts.voice ?? '',
+        speed: opts.speed ?? 1,
+      }).then(
+        () => done({ ok: true }),
+        (e: any) => done({ ok: false, error: e?.message ?? 'The local voice failed.' }),
+      );
     });
-    return { ok: true };
-  } catch (e: any) {
-    // Never let a native voice failure bubble up as an app crash — the
-    // caller shows this message and falls through to the next voice lane.
-    return { ok: false, error: e?.message ?? 'The local voice failed.' };
+    return result;
+  } finally {
+    if (timer) clearTimeout(timer);
+    // Assigned inside the addListener .then above; TS can't see that.
+    await (handle as { remove: () => Promise<void> } | null)?.remove().catch(() => {});
   }
 }
 

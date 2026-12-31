@@ -564,7 +564,13 @@ class LocalTtsPlugin : Plugin() {
                         dataDir = "$dir/espeak-ng-data",
                         lexicon = "$dir/lexicon.txt",
                     ),
-                    numThreads = 4,
+                    // Sandbox benchmark (sherpa 1.13.8, Lydia reference,
+                    // test sentence, int8 distill): 2 threads generated in
+                    // 4.6-4.9s vs 7.8s at 4 threads and 10.9s at 1 (steps=4
+                    // run) — ORT intra-op scaling saturates and extra
+                    // threads just contend with the producer/UI. 2 is the
+                    // fastest sensible setting, not 4.
+                    numThreads = 2,
                     provider = "cpu",
                 )
             )
@@ -621,17 +627,34 @@ class LocalTtsPlugin : Plugin() {
     }
 
     /**
-     * ZipVoice generates slower than real-time on a phone and NO sound
-     * plays until a whole chunk finishes generating, so one big merged
-     * chunk means a long silent wait that looks like nothing happened.
-     * Merge only up to ~160 chars: the first chunk finishes (and starts
-     * playing, after the prebuffer) sooner, and the producer generates
-     * the next chunk while it plays.
+     * ZipVoice generates slower than real-time and NO sound plays until a
+     * whole chunk finishes generating, so time-to-first-sound is the first
+     * chunk's generation time. The first chunk is therefore the FIRST
+     * SENTENCE ONLY (capped ~90 chars at a clause boundary) — sandbox:
+     * generation time tracks chunk length, so a short first chunk is the
+     * difference between sound in a few seconds and a long silent wait
+     * that looks stuck. Later chunks merge up to ~160 chars; the producer
+     * generates them while earlier audio plays.
      */
     private fun splitForZipVoice(text: String): List<String> {
+        val sentences = splitSentences(text)
+        if (sentences.isEmpty()) return listOf(text)
         val out = mutableListOf<String>()
+        var first = sentences.first()
+        if (first.length > 90) {
+            val window = first.substring(0, 90)
+            val cut = maxOf(
+                window.lastIndexOf(", "), window.lastIndexOf("; "),
+                window.lastIndexOf(" — "), window.lastIndexOf(' '),
+            )
+            if (cut >= 30) {
+                out.add(first.substring(0, cut + 1).trim())
+                first = first.substring(cut + 1).trim()
+            }
+        }
+        if (first.isNotEmpty()) out.add(first)
         var cur = ""
-        for (part in splitSentences(text)) {
+        for (part in sentences.drop(1)) {
             cur = when {
                 cur.isEmpty() -> part
                 cur.length + 1 + part.length <= 160 -> "$cur $part"
@@ -650,6 +673,23 @@ class LocalTtsPlugin : Plugin() {
         notifyListeners("speakingState", o)
     }
 
+    /**
+     * Progress while a (slow) engine generates: phase "generating" per
+     * chunk, then "playing" at first sound. The UI shows this with an
+     * elapsed timer so a multi-second ZipVoice generation never looks
+     * like a hang, and the JS inactivity timeout resets on each event.
+     */
+    private fun emitProgress(engine: String, phase: String, chunk: Int, chunks: Int, startedAtMs: Long) {
+        val o = JSObject()
+        o.put("speaking", true)
+        o.put("engine", engine)
+        o.put("phase", phase)
+        o.put("chunk", chunk)
+        o.put("chunks", chunks)
+        o.put("elapsedMs", System.currentTimeMillis() - startedAtMs)
+        notifyListeners("speakingState", o)
+    }
+
     @PluginMethod
     fun speak(call: PluginCall) {
         val engine = call.getString("engine") ?: "piper"
@@ -661,6 +701,15 @@ class LocalTtsPlugin : Plugin() {
             return
         }
         val generation = speakGeneration.incrementAndGet()
+        // The JS promise must settle promptly on cancel/timeout even though
+        // a native generate() already running cannot be interrupted: the
+        // consumer settles the call, then joins the producer in the
+        // background (still holding synthLock, so no engine switch/delete
+        // can free the model under it). Guard against double-settling.
+        val callSettled = AtomicBoolean(false)
+        fun settleResolve() { if (callSettled.compareAndSet(false, true)) call.resolve() }
+        fun settleReject(msg: String) { if (callSettled.compareAndSet(false, true)) call.reject(msg) }
+        val startedAtMs = System.currentTimeMillis()
         speakExecutor.execute {
             // Hold synthLock for the WHOLE speak (create + every generate +
             // playback). Engine switches, deletes and destroy wait their
@@ -669,6 +718,13 @@ class LocalTtsPlugin : Plugin() {
                 var track: AudioTrack? = null
                 var producer: Thread? = null
                 try {
+                    // Queued behind a previous speak and already superseded
+                    // (Stop / a newer speak): settle immediately instead of
+                    // generating speech nobody will hear.
+                    if (speakGeneration.get() != generation) {
+                        settleResolve()
+                        return@withLock
+                    }
                     val synth = ensureEngine(engine)
                     // Cloning engines condition on the reference recording
                     // every utterance; load it once per speak, before
@@ -715,11 +771,9 @@ class LocalTtsPlugin : Plugin() {
                         throw IllegalStateException("Audio output couldn't start.")
                     }
                     audioTrack = track
-                    // Playback starts after prebuffering (see consumer):
-                    // ZipVoice generates near real-time, so playing the first
-                    // chunk instantly guarantees starved, choppy gaps while
-                    // the next chunk generates.
                     setSpeaking(true, engine)
+                    val chunks = if (isCloneEngine) splitForZipVoice(text) else splitSentences(text)
+                    emitProgress(engine, "generating", 1, chunks.size, startedAtMs)
 
                     // Producer synthesizes sentence N+1 while the player
                     // writes N. It is ALWAYS joined before this lock is
@@ -737,16 +791,24 @@ class LocalTtsPlugin : Plugin() {
                     val consumerDone = AtomicBoolean(false)
                     producer = Thread {
                         try {
-                            for (sentence in if (isCloneEngine) splitForZipVoice(text) else splitSentences(text)) {
+                            for ((chunkIndex, sentence) in chunks.withIndex()) {
                                 if (speakGeneration.get() != generation) break
+                                emitProgress(engine, "generating", chunkIndex + 1, chunks.size, startedAtMs)
+                                val chunkStartedMs = System.currentTimeMillis()
                                 val audio = if (engine == "zipvoice" && cloneRef != null) {
                                     // ZipVoice conditions on BOTH the
                                     // reference audio and its exact
                                     // transcript (sandbox: a mismatched
                                     // transcript truncated output to
-                                    // 2.8s vs 6-7s matched). numSteps=4
-                                    // is the distilled model's setting
-                                    // in the official sherpa example.
+                                    // 2.8s vs 6-7s matched). numSteps=3:
+                                    // sandbox t2/ref9.6/test-sentence
+                                    // generated in 6.1s vs 8.1s at the
+                                    // example's 4 and 4.7s at 2, with
+                                    // RMS/HF quality proxies close to 4
+                                    // (2 was audibly thinner on paper:
+                                    // RMS 0.100 vs 0.156). 3 is the
+                                    // lowest step count that keeps the
+                                    // voice full.
                                     synth.generateWithConfig(
                                         sentence,
                                         GenerationConfig(
@@ -754,7 +816,7 @@ class LocalTtsPlugin : Plugin() {
                                             referenceAudio = cloneRef.first,
                                             referenceSampleRate = cloneRef.second,
                                             referenceText = cloneRef.third,
-                                            numSteps = 4,
+                                            numSteps = 3,
                                         ),
                                     )
                                 } else if (engine == "supertonic") {
@@ -772,6 +834,12 @@ class LocalTtsPlugin : Plugin() {
                                 } else {
                                     synth.generate(sentence, sid, speed)
                                 }
+                                Log.i(
+                                    "LocalTts",
+                                    "$engine chunk ${chunkIndex + 1}/${chunks.size} generated in " +
+                                        "${System.currentTimeMillis() - chunkStartedMs}ms " +
+                                        "(${(audio.samples.size * 1000L) / maxOf(1, audio.sampleRate)}ms audio)",
+                                )
                                 if (audio.samples.isEmpty()) {
                                     throw IllegalStateException(
                                         "ZipVoice generated no audio — the recording and its " +
@@ -816,107 +884,153 @@ class LocalTtsPlugin : Plugin() {
                     // framesWritten is the contract the drain-wait below
                     // holds the track to.
                     //
-                    // PREBUFFER WITHOUT DEADLOCK: chunks are accumulated
-                    // in `pending` until ~3s is generated (cloning engines
-                    // generate near real-time; playing chunk 1 instantly
-                    // starves playback between chunks = choppy), and only
-                    // THEN is play() called and the pending audio written.
-                    // The previous version wrote first and called play()
-                    // from inside the write loop once 3s was written —
-                    // but AudioTrack.write() in MODE_STREAM is BLOCKING:
-                    // it does not return until every sample is copied in,
-                    // and a merged clone chunk (well
-                    // over the 6s track buffer) fills the buffer and
-                    // blocks forever waiting for playback that was never
-                    // started. That deadlock meant no sound and a speak
-                    // promise that never resolved.
+                    // Playback starts on the FIRST generated chunk. The
+                    // old 3s prebuffer added its whole wait on top of a
+                    // slow ZipVoice generation before any sound; with the
+                    // first chunk now one short sentence, playing it as
+                    // soon as it exists is the fastest first sound, and
+                    // the producer generates chunk N+1 while N plays.
+                    //
+                    // Writes are NON-BLOCKING: a blocking MODE_STREAM
+                    // write() on a full/paused track can park forever
+                    // (Stop pauses the track), which no generation check
+                    // can interrupt. Non-blocking + poll keeps cancel and
+                    // the stall timeout below always reachable.
                     var framesWritten = 0L
                     var writeError: String? = null
                     var playing = false
-                    val prebufferFrames = if (isCloneEngine) sampleRate * 3L else 1L
-                    val pending = mutableListOf<ShortArray>()
-                    var pendingFrames = 0L
+                    var timedOut = false
+                    var lastChunkAtMs = System.currentTimeMillis()
+                    // Generation stall limits: no first chunk in 45s (or
+                    // no next chunk in 75s once speaking) means something
+                    // is wedged — reject with a friendly error so the
+                    // voice chain falls through to the next lane instead
+                    // of "generating" for minutes. Sandbox generation is
+                    // single-digit seconds per chunk; these limits are
+                    // generous headroom, not the expected path.
+                    val firstChunkTimeoutMs = 45_000L
+                    val nextChunkTimeoutMs = 75_000L
 
                     fun writeChunk(pcm: ShortArray): Boolean {
                         var offset = 0
                         while (offset < pcm.size && speakGeneration.get() == generation) {
-                            val written = track.write(pcm, offset, pcm.size - offset)
-                            if (written <= 0) {
-                                // Never silently drop the rest of a sentence.
-                                writeError = "Audio output stopped (code $written)."
-                                return false
+                            val written = track.write(
+                                pcm, offset, pcm.size - offset,
+                                AudioTrack.WRITE_NON_BLOCKING,
+                            )
+                            when {
+                                written > 0 -> {
+                                    offset += written
+                                    framesWritten += written
+                                }
+                                written == 0 -> Thread.sleep(10) // buffer full; playback drains it
+                                else -> {
+                                    // Never silently drop the rest of a sentence.
+                                    writeError = "Audio output stopped (code $written)."
+                                    return false
+                                }
                             }
-                            offset += written
-                            framesWritten += written
                         }
                         return speakGeneration.get() == generation
-                    }
-
-                    fun startPlayback(): Boolean {
-                        if (!playing) {
-                            track.play()
-                            playing = true
-                        }
-                        for (chunk in pending) {
-                            if (!writeChunk(chunk)) return false
-                        }
-                        pending.clear()
-                        pendingFrames = 0
-                        return true
                     }
 
                     while (speakGeneration.get() == generation) {
                         // Poll (not take) so Stop interrupts promptly even
                         // while the engine is still generating chunk one.
-                        val pcm = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                        if (pcm.isEmpty()) { // done sentinel: producer finished
-                            if (pendingFrames > 0) startPlayback()
-                            break
+                        val pcm = queue.poll(200, TimeUnit.MILLISECONDS)
+                        if (pcm == null) {
+                            val stallMs = System.currentTimeMillis() - lastChunkAtMs
+                            val limit = if (framesWritten == 0L) firstChunkTimeoutMs else nextChunkTimeoutMs
+                            if (stallMs > limit) {
+                                timedOut = true
+                                break
+                            }
+                            continue
                         }
+                        if (pcm.isEmpty()) break // done sentinel: producer finished
+                        lastChunkAtMs = System.currentTimeMillis()
                         if (!playing) {
-                            pending.add(pcm)
-                            pendingFrames += pcm.size
-                            if (pendingFrames >= prebufferFrames && !startPlayback()) break
-                        } else if (!writeChunk(pcm)) {
-                            break
+                            track.play()
+                            playing = true
+                            emitProgress(engine, "playing", 1, chunks.size, startedAtMs)
                         }
+                        if (!writeChunk(pcm)) break
                         if (writeError != null) break
                     }
                     // Consumer is done reading (finished, interrupted, or
                     // write error): release the producer from any queue
                     // wait before joining it.
                     consumerDone.set(true)
+                    val interrupted = speakGeneration.get() != generation
+                    if (timedOut || interrupted || writeError != null) {
+                        // Settle the JS promise NOW: a native generate()
+                        // already running cannot be interrupted, and making
+                        // the UI wait for producer.join() is exactly how
+                        // cancel/timeout used to hang for minutes. The
+                        // producer is still joined below, before the lock
+                        // is released, so the model is never freed or
+                        // reused under a running generate().
+                        when {
+                            timedOut -> settleReject(
+                                "The cloned voice is taking too long to generate on this " +
+                                    "phone, so I stopped it and switched voices. Try again, " +
+                                    "or pick Kokoro/Supertonic for everyday replies."
+                            )
+                            interrupted -> settleResolve() // stopped on purpose
+                            else -> settleReject(writeError!!)
+                        }
+                        if (timedOut) {
+                            // Stop the producer after its current chunk and
+                            // silence anything buffered.
+                            speakGeneration.incrementAndGet()
+                            try { track.pause() } catch (_: Throwable) {}
+                            try { track.flush() } catch (_: Throwable) {}
+                        }
+                    }
                     // Never release the lock (or the track) while generate()
                     // may still be running in the producer.
                     producer.join()
 
-                    if (speakGeneration.get() == generation && writeError == null && framesWritten > 0) {
+                    if (!callSettled.get() && writeError == null && framesWritten > 0) {
                         // Drain: wait until the playback head has actually
                         // played every written frame. Releasing/flushing
                         // before this point discards whatever is still in
-                        // the buffer — that was the cut-off ending.
+                        // the buffer — that was the cut-off ending. If the
+                        // head stops advancing (track wedged/paused by the
+                        // system), give up instead of waiting forever.
+                        var lastHead = -1L
+                        var headStalledSinceMs = System.currentTimeMillis()
                         while (speakGeneration.get() == generation &&
                             track.playbackHeadPosition.toLong() < framesWritten
                         ) {
+                            val head = track.playbackHeadPosition.toLong()
+                            if (head != lastHead) {
+                                lastHead = head
+                                headStalledSinceMs = System.currentTimeMillis()
+                            } else if (System.currentTimeMillis() - headStalledSinceMs > 3_000) {
+                                writeError = "Audio output stalled."
+                                break
+                            }
                             Thread.sleep(20)
                         }
                     }
 
                     when {
-                        speakGeneration.get() != generation -> call.resolve() // interrupted on purpose
+                        callSettled.get() -> Unit // cancel/timeout/write-error already settled above
+                        speakGeneration.get() != generation -> settleResolve() // interrupted during drain
                         framesWritten == 0L -> {
-                            val why = writeError ?: producerError[0]?.message
-                            call.reject(
+                            val why = producerError[0]?.message
+                            settleReject(
                                 if (why.isNullOrBlank()) "The local voice couldn't generate speech."
                                 else "The local voice couldn't generate speech: $why"
                             )
                         }
-                        writeError != null -> call.reject(writeError)
-                        else -> call.resolve()
+                        writeError != null -> settleReject(writeError!!)
+                        else -> settleResolve()
                     }
                 } catch (e: Throwable) {
+                    settleReject(e.message ?: "Local voice failed.")
                     try { producer?.join() } catch (_: Throwable) {}
-                    call.reject(e.message ?: "Local voice failed.")
                 } finally {
                     setSpeaking(false, engine)
                     // Flush ONLY on explicit interrupt: flushing after a
@@ -1123,12 +1237,14 @@ class LocalTtsPlugin : Plugin() {
      * ZipVoice re-processes the whole reference for EVERY chunk, and no
      * audio exists until a chunk finishes generating — sandbox-measured
      * (sherpa-onnx 1.13.8, Lydia reference): a 28.5s reference took
-     * 27-44s of silence before the first sound, a 10s reference 10s, same
-     * output quality. That dead silence is why the clone test "didn't
-     * work". So cap long references at ~10s, cut in a silence gap (a
-     * sentence boundary), and trim the transcript to the matching whole
-     * sentences. Short references pass through untouched. Runs at speak
-     * time, so existing clones get faster without re-importing.
+     * 27-44s of silence before the first sound; ~9.6s took ~6-10s and a
+     * 6s reference 8.5s at steps=4 (less at steps=3), same output
+     * quality. That dead silence is why the clone test "didn't work" and
+     * then looked stuck. So cap long references at ~8s, cut in the
+     * silence gap nearest 8s (a sentence boundary), and trim the
+     * transcript to the matching whole sentences. Short references pass
+     * through untouched. Runs at speak time, so existing clones get
+     * faster without re-importing.
      */
     private fun trimReferenceForZipVoice(
         samples: FloatArray,
@@ -1136,13 +1252,16 @@ class LocalTtsPlugin : Plugin() {
         transcript: String,
     ): Pair<FloatArray, String> {
         val durationSec = samples.size.toDouble() / sampleRate
-        if (durationSec <= 12.0 || transcript.isBlank()) return samples to transcript
+        if (durationSec <= 10.0 || transcript.isBlank()) return samples to transcript
 
-        // Find the longest silence gap (>=250ms) whose centre lands in
-        // 6-14s: that is a sentence boundary near the 10s target.
+        // Find the silence gap (>=250ms) whose centre is nearest the 8s
+        // target within 5-11s: a sentence boundary near the cap. (Nearest,
+        // not longest — the longest gap in the old 6-14s window kept
+        // ~10s+ references and the extra seconds are re-processed on
+        // every chunk.)
         val frame = maxOf(1, sampleRate / 50) // 20ms frames
         var bestCut = -1
-        var bestGap = 0
+        var bestDistance = Double.MAX_VALUE
         var gapStart = -1
         var i = 0
         while (i + frame <= samples.size) {
@@ -1158,8 +1277,9 @@ class LocalTtsPlugin : Plugin() {
                 if (gapStart >= 0) {
                     val gapLen = i - gapStart
                     val centreSec = (gapStart + gapLen / 2).toDouble() / sampleRate
-                    if (gapLen >= sampleRate / 4 && centreSec in 6.0..14.0 && gapLen > bestGap) {
-                        bestGap = gapLen
+                    val distance = kotlin.math.abs(centreSec - 8.0)
+                    if (gapLen >= sampleRate / 4 && centreSec in 5.0..11.0 && distance < bestDistance) {
+                        bestDistance = distance
                         bestCut = gapStart + gapLen / 2
                     }
                     gapStart = -1
@@ -1167,7 +1287,7 @@ class LocalTtsPlugin : Plugin() {
             }
             i += frame
         }
-        val cut = if (bestCut > 0) bestCut else minOf(samples.size, sampleRate * 10)
+        val cut = if (bestCut > 0) bestCut else minOf(samples.size, sampleRate * 8)
         val cutFraction = cut.toDouble() / samples.size
 
         // Keep the whole sentences whose share of the transcript best

@@ -1151,6 +1151,9 @@ function CloneManager({
   const [importing, setImporting] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null); // clone id being tested
+  const [testPhase, setTestPhase] = useState<'generating' | 'playing'>('generating');
+  const [testElapsedSec, setTestElapsedSec] = useState(0);
+  const testTokenRef = useRef(0); // bumped on stop so a late settle can't toast
   const [error, setError] = useState('');
   const recorderRef = useRef<Awaited<ReturnType<typeof startCloneRecording>> | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1324,27 +1327,51 @@ function CloneManager({
 
   const testClone = async (clone: ClonedVoice) => {
     if (testingId === clone.id) {
+      // Cancel: stop native speech and settle the UI immediately. The
+      // token bump makes the still-pending speak promise a no-op when
+      // it settles, so no late error toast appears after stopping.
+      testTokenRef.current++;
       stopLocalSpeech();
       setTestingId(null);
       return;
     }
+    const token = ++testTokenRef.current;
     setTestingId(clone.id);
+    setTestPhase('generating');
+    setTestElapsedSec(0);
     setError('');
-    // ZipVoice generates the whole sentence before any sound plays, and on
-    // a phone that can take a while — say so up front instead of leaving
-    // silent dead air that looks like nothing happened.
-    toast('Generating the cloned voice… first sound can take a bit');
-    const { ok, error: speakError } = await speakLocalDetailed(
-      'zipvoice',
-      `Hi, I'm Lydia, speaking in the cloned voice called ${clone.name}. How does it sound?`,
-      { voice: clone.id, speed: settings.localVoiceSpeed },
-    );
-    if (!ok) {
-      const msg = speakError ?? 'That clone could not speak.';
-      setError(msg);
-      toast(msg);
+    // ZipVoice generates a whole chunk before any sound plays, and on a
+    // phone that takes seconds — show a live elapsed timer and phase
+    // instead of silent dead air that looks stuck. A generation that
+    // wedges times out (native + JS) with a friendly error.
+    toast('Generating the cloned voice… first sound can take a few seconds');
+    const startedAt = Date.now();
+    const ticker = setInterval(() => {
+      if (testTokenRef.current === token)
+        setTestElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 500);
+    try {
+      const { ok, error: speakError } = await speakLocalDetailed(
+        'zipvoice',
+        `Hi, I'm Lydia, speaking in the cloned voice called ${clone.name}. How does it sound?`,
+        {
+          voice: clone.id,
+          speed: settings.localVoiceSpeed,
+          onProgress: (p) => {
+            if (testTokenRef.current === token) setTestPhase(p.phase);
+          },
+        },
+      );
+      if (testTokenRef.current !== token) return; // stopped by the user
+      if (!ok) {
+        const msg = speakError ?? 'That clone could not speak.';
+        setError(msg);
+        toast(msg);
+      }
+    } finally {
+      clearInterval(ticker);
+      if (testTokenRef.current === token) setTestingId(null);
     }
-    setTestingId((cur) => (cur === clone.id ? null : cur));
   };
 
   return (
@@ -1353,7 +1380,7 @@ function CloneManager({
       <p className={hintCls + ' mt-1'}>
         Record or import 5–30 seconds of a voice and ZipVoice learns to speak in it. Only clone
         your own voice, or someone who said yes — never use a clone to pretend to be somebody.
-        The audio stays on this phone. Shorter, clean recordings (about 10 seconds) clone best
+        The audio stays on this phone. Shorter, clean recordings (about 8 seconds) clone best
         and start speaking sooner.
       </p>
 
@@ -1382,7 +1409,7 @@ function CloneManager({
                     onClick={() => testClone(clone)}
                   >
                     {testingId === clone.id ? (
-                      <><StopIcon size={15} /> Generating… stop</>
+                      <><StopIcon size={15} /> {testPhase === 'playing' ? 'Speaking' : 'Generating'}… {testElapsedSec}s · stop</>
                     ) : (
                       <><PlayIcon size={16} /> Hear clone</>
                     )}

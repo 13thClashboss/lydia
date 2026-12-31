@@ -19,7 +19,7 @@ import { classifyIntent, prefersCloud } from './router';
 import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
 import { ensureLocalReady, isNativeApp } from './localModel';
-import { hasLocalVoices, refreshLocalVoiceState, speakLocal, stopLocalSpeech } from './localTts';
+import { hasLocalVoices, refreshLocalVoiceState, speakLocalDetailed, stopLocalSpeech } from './localTts';
 import {
   loadChats,
   loadMemories,
@@ -212,12 +212,14 @@ export default function App() {
       const result = await synthesizeSpeech(settingsRef.current, clean);
       if (result?.kind === 'local') {
         // Kokoro/Piper/Supertonic on the phone — free, unlimited, sentence-streamed.
-        const spokeLocal = await speakLocal(result.engine, clean, {
+        const local = await speakLocalDetailed(result.engine, clean, {
           voice: result.voice,
           speed: settingsRef.current.localVoiceSpeed,
         });
-        if (spokeLocal) return;
-        // Local voice failed — fall through to the device voice below.
+        if (local.ok) return;
+        // Local voice failed/timed out — say why, then fall through to
+        // the device voice below so the reply is never silent.
+        if (local.error) setNotice(local.error);
       }
       if (result?.kind === 'audio') {
         const url = URL.createObjectURL(result.blob);
