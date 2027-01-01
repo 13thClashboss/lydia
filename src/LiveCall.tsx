@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb';
 import { OrbState } from './types';
 import { CallControls } from './CallControls';
+import { XIcon } from './icons';
 import {
   cleanupTranscript,
   onCallAudioFocusLost,
@@ -115,6 +116,7 @@ export default function LiveCall({
   const receivedAudioSecRef = useRef(0); // reply audio received this turn
   const loudBuffersRef = useRef(0); // consecutive loud mic buffers (barge-in)
   const speakingSinceRef = useRef(0);
+  const micLevelRef = useRef({ at: 0, value: 0 });
 
   useEffect(() => {
     transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight });
@@ -441,7 +443,15 @@ export default function LiveCall({
         let sum = 0;
         for (const v of input) sum += v * v;
         const rms = Math.sqrt(sum / input.length);
-        setMicLevel(Math.min(1, rms * 4));
+        // Throttle the orb level updates to ~10/s; per-buffer state updates
+        // re-rendered the whole call screen every 90 ms.
+        const level = Math.min(1, rms * 4);
+        const nowMs = Date.now();
+        if (nowMs - micLevelRef.current.at >= 100 && Math.abs(level - micLevelRef.current.value) >= 0.03) {
+          micLevelRef.current.at = nowMs;
+          micLevelRef.current.value = level;
+          setMicLevel(level);
+        }
 
         // Local barge-in: sustained loud speech over her playback
         // (echo cancellation is on, so this is the user, not the
@@ -515,57 +525,78 @@ export default function LiveCall({
             ? `${characterName} is speaking — just talk to interrupt`
             : 'Listening — go ahead and talk';
 
+  const interrupt = () => {
+    if (status === 'speaking') {
+      flushPlayback();
+      commitTurn('assistant');
+    }
+  };
+
   if (control) {
-    const recent = turns.slice(-3);
     return (
-      <div className="voice-screen voice-control fixed inset-0 z-50 flex flex-col justify-end items-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] bg-transparent">
+      <div className="voice-screen voice-control fixed inset-0 z-50 flex flex-col">
         <ControlEdgeGlow />
-        <div className="voice-control-sheet pointer-events-auto w-full max-w-md rounded-3xl px-4 pt-3 pb-1">
-          <p className="text-[11px] uppercase tracking-[.2em] text-neutral-300 text-center">
-            Control mode · {characterName} · Live
-          </p>
-          <div className="mt-1 flex items-center gap-3">
-            {readyRef.current && wsRef.current ? (
-              <LiveVision socket={wsRef.current}>
-                <Orb state={orbState} level={muted ? 0 : micLevel} size={92} />
-              </LiveVision>
-            ) : (
-              <Orb state={orbState} level={0} size={92} />
-            )}
-            <div ref={transcriptRef} className="flex-1 min-w-0 max-h-32 overflow-y-auto space-y-1" aria-label="Call transcript">
-              {recent.map((t, i) => (
-                <p
-                  key={i}
-                  className={
-                    'text-[13.5px] leading-snug ' +
-                    (t.role === 'user' ? 'text-neutral-400 text-right' : 'text-neutral-100')
-                  }
-                >
-                  {t.text}
-                </p>
-              ))}
-              {!partialUser && !partialAssistant && recent.length === 0 && status !== 'error' && (
-                <p className="text-neutral-400 text-[13.5px] leading-snug">
-                  Listening. Talk freely — “nevermind” cancels, “instead…” changes the plan.
-                </p>
+        <header className="voice-live-head">
+          <span className="voice-live-dot" aria-hidden="true" />
+          <h2 className="voice-live-title">Live with {characterName}</h2>
+          <button className="voice-live-x" onClick={finish} aria-label="End call">
+            <XIcon size={18} />
+          </button>
+        </header>
+        <div ref={transcriptRef} className="voice-live-scroll space-y-3" aria-label="Call transcript">
+          {turns.map((t, i) => (
+            <p key={i} className={t.role === 'user' ? 'voice-live-user' : 'voice-live-reply'}>
+              {t.text}
+            </p>
+          ))}
+          {partialAssistant && (
+            <p className="voice-live-reply opacity-80">
+              {spokenFraction > 0 && spokenFraction < 1 ? (
+                <>
+                  <span>{partialAssistant.slice(0, Math.floor(partialAssistant.length * spokenFraction))}</span>
+                  <span className="opacity-55">
+                    {partialAssistant.slice(Math.floor(partialAssistant.length * spokenFraction))}
+                  </span>
+                </>
+              ) : (
+                partialAssistant
               )}
-              {partialAssistant && (
-                <p className="text-[13.5px] leading-snug text-neutral-100 opacity-80">{partialAssistant}</p>
-              )}
-              {partialUser && (
-                <p className="text-[13.5px] leading-snug text-neutral-400 text-right">{partialUser}</p>
-              )}
-            </div>
-          </div>
-          <p className="mt-1 text-[13px] text-neutral-300 text-center" aria-live="polite">
-            {statusText}
-          </p>
-          {error && (
-            <p className="mt-2 rounded-2xl bg-neutral-500/15 border border-neutral-400/30 text-neutral-100 text-xs px-3 py-2 leading-relaxed">
-              {error}
             </p>
           )}
-          <CallControls muted={muted} toggle={toggleMute} finish={finish} />
+          {partialUser && <p className="voice-live-user opacity-70">{partialUser}</p>}
+          {!partialUser && !partialAssistant && turns.length === 0 && status !== 'error' && (
+            <p className="voice-live-hint">
+              Listening. Talk freely — “nevermind” cancels, “instead…” changes the plan.
+            </p>
+          )}
+          {status === 'connecting' && turns.length === 0 && (
+            <p className="voice-live-hint">Connecting…</p>
+          )}
+          {error && <p className="voice-live-error">{error}</p>}
+        </div>
+        <div className="voice-live-bottom">
+          <p className="voice-live-status" aria-live="polite">
+            {statusText}
+          </p>
+          <div className="voice-live-bar">
+            {readyRef.current && wsRef.current ? (
+              <LiveVision socket={wsRef.current}>
+                <button className="shrink-0 rounded-full" onClick={interrupt} aria-label="Interrupt">
+                  <Orb state={orbState} level={muted ? 0 : micLevel} size={64} />
+                </button>
+              </LiveVision>
+            ) : (
+              <button className="shrink-0 rounded-full" onClick={interrupt} aria-label="Interrupt">
+                <Orb state={orbState} level={0} size={64} />
+              </button>
+            )}
+            <CallControls
+              muted={muted}
+              toggle={toggleMute}
+              finish={finish}
+              interrupt={status === 'speaking' ? interrupt : undefined}
+            />
+          </div>
         </div>
       </div>
     );
