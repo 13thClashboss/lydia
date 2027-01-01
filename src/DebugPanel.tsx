@@ -1,8 +1,8 @@
 /**
  * Debug panel: view and share app logs, record the screen, take
  * screenshots, and share or delete the saved captures. Opens from the
- * header button in App.tsx. Everything stays on the device until the
- * user taps Share.
+ * floating Debug button (DebugLauncher, mounted in main.tsx). Everything
+ * stays on the device until the user taps Share.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -24,7 +24,7 @@ import {
   getDebugEntries,
   subscribeDebugLog,
 } from './debugLog';
-import { StopIcon, TrashIcon, XIcon } from './icons';
+import { LinesIcon, StopIcon, TrashIcon, XIcon } from './icons';
 
 const fmtSize = (bytes: number) => {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -156,7 +156,11 @@ export default function DebugPanel({ onClose }: { onClose: () => void }) {
   const shown = entries.slice(-250);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/95 flex flex-col">
+    <dialog
+      open
+      onClose={onClose}
+      className="fixed inset-0 z-50 m-0 w-full h-full max-w-none max-h-none border-0 p-0 bg-black/95 text-neutral-50 flex flex-col"
+    >
       <div className="flex items-center gap-2 px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] max-w-2xl w-full mx-auto">
         <h2 className="flex-1 text-xl font-semibold tracking-tight">Debug</h2>
         <button
@@ -325,6 +329,28 @@ export default function DebugPanel({ onClose }: { onClose: () => void }) {
           </section>
         </div>
       </div>
-    </div>
+    </dialog>
+  );
+}
+
+/**
+ * Small floating button that opens the Debug panel. Mounted from
+ * main.tsx so the panel works without touching App.tsx. Hidden on the
+ * assistant panel and call surfaces.
+ */
+export function DebugLauncher() {
+  const [open, setOpen] = useState(false);
+  const params = new URLSearchParams(location.search);
+  if (params.get('panel') === '1' || params.has('call')) return null;
+  if (open) return <DebugPanel onClose={() => setOpen(false)} />;
+  return (
+    <button
+      onClick={() => setOpen(true)}
+      aria-label="Debug tools"
+      title="Debug tools"
+      className="fixed right-3 bottom-[calc(env(safe-area-inset-bottom)+5rem)] z-30 w-10 h-10 grid place-items-center rounded-full glass-chip text-neutral-300 opacity-75 hover:opacity-100 active:opacity-100 transition-opacity"
+    >
+      <LinesIcon size={17} />
+    </button>
   );
 }
