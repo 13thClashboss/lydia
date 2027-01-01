@@ -41,6 +41,7 @@ import {
 import { speechQueue } from './voiceFlow';
 import { isNativeApp, localDownloaded, refreshLocalState } from './localModel';
 import { createFrameCoalescer } from './perf';
+import { debugLog } from './debugLog';
 import { Chat, Memory, Message, OrbState, Settings, uid } from './types';
 import {
   EXTRA_TOOL,
@@ -171,6 +172,7 @@ export async function runChatTurn(ctx: AgentTurnDeps) {
   const s = settingsRef.current;
   const smart = s.smartRouting !== false;
   const route = classifyIntent(text, viaVoice);
+  debugLog('route', `${text.slice(0, 100)} → ${route.intent}`, { voice: viaVoice, smart });
   const localWouldAnswer = isNativeApp() && (s.localFirst || (smart && localDownloaded(s.localTier)));
   const shouldSpeak =
     s.replyStyle === 'always' || (viaVoice && s.replyStyle !== 'never');
@@ -309,6 +311,11 @@ export async function runChatTurn(ctx: AgentTurnDeps) {
         { preferCloud },
       );
       streamCoalescer.cancel();
+      debugLog('model', result.laneLabel, {
+        answeredBy: result.answeredBy,
+        usedFallback: result.usedFallback,
+        cloudFailures: result.cloudFailures?.map((f) => `${f.laneLabel}: ${f.reason}`),
+      });
       const mem = extractMemories(result.text);
       if (!privateData) saved = [...saved, ...mem.saved];
       const special = [...mem.clean.matchAll(EXTRA_TOOL)];
@@ -330,6 +337,12 @@ export async function runChatTurn(ctx: AgentTurnDeps) {
         break;
       }
       await queue?.finish(stripToolMarkup(clean));
+      debugLog('tools', `step ${step + 1}`, {
+        device: toolRes.calls.filter((c) => !c.needsConfirm).map((c) => c.command.kind),
+        browse: browse.calls.map((a) => a.action),
+        phone: phone.calls.length,
+        screen: special.map((s) => s[1]),
+      });
       const confirmCall = toolRes.calls.find((c) => c.needsConfirm);
       const runCalls = toolRes.calls.filter((c) => !c.needsConfirm);
       const results: string[] = [];
@@ -484,6 +497,7 @@ export async function runChatTurn(ctx: AgentTurnDeps) {
     // Voice-out already happened sentence-by-sentence via the speech queue.
     setOrbState('idle');
   } catch (e: any) {
+    debugLog('error', `chat turn failed: ${e?.message ?? e}`);
     setBusy(false);
     setOrbState('idle');
     if (controller.signal.aborted) {
