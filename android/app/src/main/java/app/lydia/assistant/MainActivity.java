@@ -20,6 +20,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(AutomationPlugin.class);
         registerPlugin(PhoneControlPlugin.class);
         registerPlugin(CallPlugin.class);
+        registerPlugin(WhisperPlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         applyLockScreenVisibility(getIntent());
