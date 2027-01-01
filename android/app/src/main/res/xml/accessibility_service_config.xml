@@ -1,33 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Lydia accessibility service (Phase 5).
-
-  Disclosure (also shown in-app before the user is sent to Settings, see
-  AutomationPlugin.DISCLOSURE): when the user turns this service on, Lydia
-  can read the text and layout of the screen in other apps, tap, type,
-  scroll, press Back/Home, and take a screenshot of the current screen —
-  only when the user (or a routine the user created) asks her to act.
-  Password fields are never read or typed into. Nothing is recorded in the
-  background: events only track which app is in front. The in-app kill
-  switch stops all reading/acting instantly, and turning the service off
-  here revokes everything.
-
-  Attribute notes:
-  - flagRetrieveInteractiveWindows + canRetrieveWindowContent: needed for
-    rootInActiveWindow tree snapshots.
-  - canPerformGestures: tap/swipe fallback when a node has no click action.
-  - canTakeScreenshot: API 30+ screenshot action (ignored below API 30).
-  - No flagRequestTouchExplorationMode / flagRequestFilterKeyEvents: Lydia
-    never intercepts the user's own touches or keystrokes.
-  - notificationTimeout 100ms keeps event churn low; events are only used
-    to remember the foreground package.
--->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds"
-    android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:canTakeScreenshot="true"
-    android:description="Lets Lydia read the current screen and tap, type, and scroll for you when you ask. Password fields are never read or typed into. Turn this off any time to revoke access."
+    android:description="@string/app_name"
     android:notificationTimeout="100" />
