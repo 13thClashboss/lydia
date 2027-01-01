@@ -328,16 +328,18 @@ await check('Chat orbs stop animating (still + off-screen pause, fewer points)',
   assert.match(orb, /fibonacciSphere\(720\)/);
   assert.match(orb, /fibonacciSphere\(140\)/);
   assert.match(orb, /bucketIdx/);
-  const app = read('src/App.tsx');
+  const app = read('src/App.tsx') + read('src/AppShared.tsx');
   assert.match(app, /<Orb state="idle" size=\{32\} still \/>/);
 });
 
 await check('Streamed tokens are coalesced and message rows are memoised', () => {
   const app = read('src/App.tsx');
-  assert.match(app, /createFrameCoalescer/);
-  assert.match(app, /const MessageRow = memo\(function MessageRow/);
+  const shared = read('src/AppShared.tsx');
+  const send = read('src/useSend.ts');
+  assert.match(send, /createFrameCoalescer\(/);
+  assert.match(shared, /export const MessageRow = memo\(function MessageRow/);
   assert.match(app, /<MessageRow/);
-  assert.doesNotMatch(app, /behavior: 'smooth'/);
+  assert.doesNotMatch(app + shared + send, /behavior: 'smooth'/);
 });
 
 await check('Chat writes are debounced and flushed on hide', () => {
@@ -399,13 +401,13 @@ await check('Phone loop planner gets a phone-only system prompt', () => {
   const agent = read('src/agent.ts');
   assert.match(agent, /PHONE_LOOP_SYSTEM/);
   assert.match(agent, /isCompoundPhoneTask\(original\)/);
-  const app = read('src/App.tsx');
-  assert.match(app, /PHONE_LOOP_SYSTEM/);
-  assert.doesNotMatch(app, /askModel: async \(prompt\) => \{[\s\S]{0,160}buildSystemPrompt/);
+  const send = read('src/useSend.ts');
+  assert.match(send, /PHONE_LOOP_SYSTEM/);
+  assert.doesNotMatch(send, /askModel: async \(prompt\) => \{[\s\S]{0,160}buildSystemPrompt/);
 });
 
 await check('Phone markers run alone (no mixed basic tool calls in the same reply)', () => {
-  const app = read('src/App.tsx');
+  const app = read('src/useSend.ts');
   assert.match(app, /if \(phone\.calls\.length === 0\) \{[\s\S]{0,220}for \(const \[, name, value\] of special\)/);
   const agent = read('src/agent.ts');
   assert.match(agent, /if \(phone\.calls\.length === 0\) \{[\s\S]{0,220}for \(const \[name,value\] of special\)/);
