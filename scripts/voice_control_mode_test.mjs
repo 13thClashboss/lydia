@@ -22,6 +22,8 @@ await build({
       export * from './src/ControlMode.tsx';
       export * from './src/router.ts';
       export * from './src/phone/agentLoop.ts';
+      export * from './src/storage.ts';
+      export * from './src/perf.ts';
     `,
     resolveDir: appDir,
     loader: 'tsx',
@@ -31,6 +33,22 @@ await build({
   format: 'esm',
   outfile: out,
   logLevel: 'silent',
+});
+// Minimal localStorage so storage.ts can be tested in Node.
+const lstore = new Map();
+let lwrites = 0;
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    getItem: (k) => (lstore.has(k) ? lstore.get(k) : null),
+    setItem: (k, v) => {
+      lwrites += 1;
+      lstore.set(k, String(v));
+    },
+    removeItem: (k) => {
+      lstore.delete(k);
+    },
+  },
 });
 const mod = await import(pathToFileURL(out).href);
 const {
@@ -208,14 +226,19 @@ await check('Whisper plugin is registered and preferred for voice-in', () => {
   assert.match(phoneIndex, /refreshWhisperReady\(\)/);
 });
 
-await check('Call screens read control=1 and render the compact layer', () => {
+await check('Call screens read control=1 and render the Gemini-style live screen', () => {
   const local = read('src/LocalCall.tsx');
   assert.match(local, /isControlModeLaunch\(\)/);
-  assert.match(local, /voice-control-sheet/);
+  assert.match(local, /voice-live-head/);
+  assert.match(local, /voice-live-scroll/);
+  assert.match(local, /voice-live-bar/);
+  assert.doesNotMatch(local, /voice-control-sheet/);
   assert.match(local, /isCancelPhrase\(heard\)/);
   const live = read('src/LiveCall.tsx');
   assert.match(live, /isControlModeLaunch\(\)/);
-  assert.match(live, /voice-control-sheet/);
+  assert.match(live, /voice-live-head/);
+  assert.match(live, /voice-live-bar/);
+  assert.doesNotMatch(live, /voice-control-sheet/);
 });
 
 /* ---------------- Phone control with local models ---------------- */
@@ -276,6 +299,157 @@ await check('Local model runs with a big enough window and fast settings', () =>
   assert.match(lm, /maxNumTokens = 8192/);
   assert.match(lm, /SpeculativeDecodingMode\.ADAPTIVE/);
   assert.match(lm, /enableThinking = false/);
+});
+
+/* ---------------- Lag fixes ---------------- */
+
+await check('Control mode keeps the app in the foreground, not transparent', () => {
+  const call = read('android/app/src/main/java/app/lydia/assistant/CallActivity.kt');
+  assert.doesNotMatch(call, /setBackgroundColor\("#00000000"\)/);
+  assert.doesNotMatch(call, /Color\.TRANSPARENT/);
+  assert.match(call, /setStartPath\("\/\?call=\$engine&control=1"\)/);
+  assert.match(call, /setBackgroundColor\("#000000"\)/);
+  const manifest = read('android/app/src/main/AndroidManifest.xml');
+  assert.doesNotMatch(manifest, /CallActivity" android:theme="@style\/AppTheme\.Transparent"/);
+  assert.match(manifest, /CallActivity" android:theme="@style\/AppTheme\.Call"/);
+  const styles = read('android/app/src/main/res/values/styles.xml');
+  assert.match(styles, /<style name="AppTheme\.Call" parent="AppTheme\.NoActionBar">\s*<item name="android:windowBackground">@android:color\/black<\/item>/);
+  assert.doesNotMatch(styles, /AppTheme\.Transparent/);
+  const css = read('src/ControlMode.tsx');
+  assert.match(css, /\.voice-screen\.voice-control\s*\{[^}]*background:\s*var\(--piano\)/);
+  assert.doesNotMatch(css, /voice-control\s*\{[^}]*background:\s*transparent/);
+});
+
+await check('Chat orbs stop animating (still + off-screen pause, fewer points)', () => {
+  const orb = read('src/Orb.tsx');
+  assert.match(orb, /still = false/);
+  assert.match(orb, /if \(still\)\s*\{[\s\S]{0,120}return;/);
+  assert.match(orb, /IntersectionObserver/);
+  assert.match(orb, /fibonacciSphere\(720\)/);
+  assert.match(orb, /fibonacciSphere\(140\)/);
+  assert.match(orb, /bucketIdx/);
+  const app = read('src/App.tsx');
+  assert.match(app, /<Orb state="idle" size=\{32\} still \/>/);
+});
+
+await check('Streamed tokens are coalesced and message rows are memoised', () => {
+  const app = read('src/App.tsx');
+  assert.match(app, /createFrameCoalescer/);
+  assert.match(app, /const MessageRow = memo\(function MessageRow/);
+  assert.match(app, /<MessageRow/);
+  assert.doesNotMatch(app, /behavior: 'smooth'/);
+});
+
+await check('Chat writes are debounced and flushed on hide', () => {
+  const app = read('src/App.tsx');
+  assert.match(app, /saveChatsDebounced\(chats\)/);
+  assert.doesNotMatch(app, /useEffect\(\(\) => saveChats\(chats\)/);
+  assert.match(app, /flushChatsSave/);
+  const st = read('src/storage.ts');
+  assert.match(st, /export function saveChatsDebounced/);
+  assert.match(st, /export function flushChatsSave/);
+});
+
+await check('Mic level updates in a live call are throttled', () => {
+  const live = read('src/LiveCall.tsx');
+  assert.match(live, /micLevelRef/);
+  assert.doesNotMatch(live, /const rms = Math\.sqrt\(sum \/ input\.length\);\s*setMicLevel\(Math\.min\(1, rms \* 4\)\);/);
+});
+
+await check('Glow overlay reuses paints/gradients and draws at 20 fps', () => {
+  const overlay = read('android/app/src/main/java/app/lydia/assistant/LydiaControlOverlay.kt');
+  assert.match(overlay, /private val sweepPaint/);
+  assert.match(overlay, /private val sweepMatrix/);
+  assert.match(overlay, /sweep\?\.setLocalMatrix\(sweepMatrix\)/);
+  assert.match(overlay, /handler\.postDelayed\(this, 50L\)/);
+  assert.match(overlay, /if \(!isShown\)/);
+  assert.match(overlay, /if \(w != cachedW \|\| h != cachedH \|\| sweep == null\)/);
+  const inDraw = overlay.slice(overlay.indexOf('override fun onDraw'));
+  assert.doesNotMatch(inDraw, /Paint\(Paint\.ANTI_ALIAS_FLAG\)/);
+  assert.equal((overlay.match(/SweepGradient\(/g) ?? []).length, 1);
+  assert.ok(overlay.indexOf('if (w != cachedW') < overlay.indexOf('SweepGradient('));
+});
+
+/* ---------------- Tool / phone-control separation ---------------- */
+
+await check('In-app phrasings route to phone control; simple open stays instant', () => {
+  for (const phrase of [
+    'search cars on facebook marketplace',
+    'look up cars on marketplace',
+    'find shoes on amazon',
+    'check messages in whatsapp',
+    'open marketplace and search for cars',
+  ]) {
+    assert.equal(isCompoundPhoneTask(phrase), true, phrase);
+  }
+  for (const phrase of [
+    'open facebook',
+    'open spotify and play',
+    'what is facebook',
+    'how do I search cars on marketplace',
+  ]) {
+    assert.equal(isCompoundPhoneTask(phrase), false, phrase);
+  }
+});
+
+await check('Phone loop planner gets a phone-only system prompt', () => {
+  const prompt = read('src/phone/prompt.ts');
+  assert.match(prompt, /export const PHONE_LOOP_SYSTEM/);
+  assert.match(prompt, /\[\[TOOL:phone …\]\] marker per step/);
+  const agent = read('src/agent.ts');
+  assert.match(agent, /PHONE_LOOP_SYSTEM/);
+  assert.match(agent, /isCompoundPhoneTask\(original\)/);
+  const app = read('src/App.tsx');
+  assert.match(app, /PHONE_LOOP_SYSTEM/);
+  assert.doesNotMatch(app, /askModel: async \(prompt\) => \{[\s\S]{0,160}buildSystemPrompt/);
+});
+
+await check('Phone markers run alone (no mixed basic tool calls in the same reply)', () => {
+  const app = read('src/App.tsx');
+  assert.match(app, /if \(phone\.calls\.length === 0\) \{[\s\S]{0,220}for \(const \[, name, value\] of special\)/);
+  const agent = read('src/agent.ts');
+  assert.match(agent, /if \(phone\.calls\.length === 0\) \{[\s\S]{0,220}for \(const \[name,value\] of special\)/);
+});
+
+/* ---------------- Runtime perf guards ---------------- */
+
+await check('Frame coalescer runs many stream updates once per frame', async () => {
+  const queue = [];
+  globalThis.requestAnimationFrame = (cb) => {
+    queue.push(cb);
+    return queue.length;
+  };
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    let runs = 0;
+    const c = mod.createFrameCoalescer(() => {
+      runs += 1;
+    });
+    c.schedule();
+    c.schedule();
+    c.schedule();
+    c.schedule();
+    assert.equal(runs, 0);
+    assert.equal(queue.length, 1);
+    queue.shift()(0);
+    assert.equal(runs, 1);
+    c.schedule();
+    assert.equal(queue.length, 1);
+  } finally {
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+  }
+});
+
+await check('Chat saves are debounced during streaming', async () => {
+  const before = lwrites;
+  mod.saveChatsDebounced([{ id: 'c1', title: 'one', messages: [], updatedAt: 1 }]);
+  mod.saveChatsDebounced([{ id: 'c1', title: 'two', messages: [], updatedAt: 2 }]);
+  mod.flushChatsSave();
+  assert.equal(lwrites, before + 1);
+  mod.saveChatsDebounced([{ id: 'c1', title: 'three', messages: [], updatedAt: 3 }]);
+  mod.flushChatsSave();
+  assert.equal(lwrites, before + 2);
 });
 
 if (!process.exitCode) {
