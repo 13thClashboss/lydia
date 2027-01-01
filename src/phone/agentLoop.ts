@@ -314,6 +314,87 @@ function withRawCoords(args: Record<string, string>, raw: string): Record<string
   return merged;
 }
 
+/**
+ * Smaller on-device models sometimes answer a phone step with a generic
+ * device tool marker ("[[TOOL:open_app …]]", "[[TOOL:tap index=3]]")
+ * instead of the phone marker. Translate the safe, equivalent ones so the
+ * phone loop keeps going instead of stopping with no action.
+ */
+export function fallbackPhoneAction(text: string): PhoneAction | null {
+  for (const call of scanToolMarkup(text)) {
+    const rawArgs = withRawCoords(call.args, call.raw);
+    const tool = call.name.replace(/[_\s-]/g, '').toLowerCase();
+    const index = parseInt(rawArgs.index ?? rawArgs.id ?? '', 10);
+    const hasIndex = Number.isFinite(index) && index >= 0;
+    // The generic screen tool packs the act into action= (screen action=click …).
+    const isScreenTool = tool === 'screen' || tool === 'automation';
+    const verb = (isScreenTool ? rawArgs.action || 'snapshot' : tool).replace(/[_\s-]/g, '').toLowerCase();
+    switch (verb) {
+      case 'openapp':
+      case 'open':
+      case 'launch':
+        if (!isScreenTool && rawArgs.name) return { action: 'openApp', name: rawArgs.name };
+        break;
+      case 'tap':
+      case 'click': {
+        if (hasIndex) return { action: 'click', index };
+        const x = parseInt(rawArgs.x ?? '', 10);
+        const y = parseInt(rawArgs.y ?? '', 10);
+        if (Number.isFinite(x) && Number.isFinite(y)) return { action: 'tapAt', x, y };
+        break;
+      }
+      case 'longclick':
+      case 'longpress':
+        if (hasIndex) return { action: 'longClick', index };
+        break;
+      case 'type':
+      case 'typetext':
+      case 'input': {
+        const value = rawArgs.text ?? rawArgs.value;
+        if (hasIndex && value !== undefined) return { action: 'type', index, text: value };
+        break;
+      }
+      case 'scroll':
+      case 'swipe': {
+        const raw = (rawArgs.direction ?? rawArgs.dir ?? 'down').toLowerCase();
+        const direction = (['up', 'down', 'left', 'right'].includes(raw) ? raw : 'down') as
+          | 'up'
+          | 'down'
+          | 'left'
+          | 'right';
+        return { action: 'scroll', direction, ...(hasIndex ? { index } : {}) };
+      }
+      case 'pressenter':
+      case 'enter':
+      case 'keyboardenter':
+        return hasIndex ? { action: 'pressEnter', index } : { action: 'pressEnter' };
+      case 'back':
+      case 'goback':
+        return { action: 'back' };
+      case 'home':
+      case 'gohome':
+        return { action: 'home' };
+      case 'recents':
+      case 'overview':
+        return { action: 'recents' };
+      case 'snapshot':
+      case 'readscreen':
+        return { action: 'snapshot' };
+      case 'wait': {
+        const ms = parseInt(rawArgs.ms ?? '1000', 10);
+        return { action: 'wait', ms: Number.isFinite(ms) ? Math.min(15_000, Math.max(0, ms)) : 1000 };
+      }
+      case 'done':
+        return { action: 'done', text: rawArgs.text ?? '' };
+      case 'fail':
+        return { action: 'fail', text: rawArgs.text ?? '' };
+      default:
+        break;
+    }
+  }
+  return null;
+}
+
 export function extractPhoneCalls(
   text: string,
   opts: { preserveOthers?: boolean } = {},
@@ -929,7 +1010,9 @@ export async function runPhoneAgentLoop(opts: PhoneAgentOptions): Promise<PhoneA
         const reply = await askPlanner(prompt, wantShot);
         const parsed = extractPhoneCalls(reply);
         clean = parsed.clean;
-        action = parsed.calls[0] ?? null;
+        // Local models may emit a generic device marker instead of the
+        // phone marker; translate it so the task does not stop early.
+        action = parsed.calls[0] ?? fallbackPhoneAction(reply);
       }
 
       steps += 1;
