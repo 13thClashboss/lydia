@@ -28,8 +28,8 @@ import org.json.JSONObject
  *
  * Safety, enforced HERE in native code, not just in JS, so a buggy or
  * over-eager model reply cannot bypass it:
- *  - Kill switch: if the user engaged it in-app, every snapshot/act/
- *    screenshot is refused (KILL_SWITCH) until they turn it back off.
+ *  - Kill switch: if the user engaged it, every snapshot/act/screenshot is
+ *    refused (KILL_SWITCH) until they turn it back on.
  *  - Password fields: their text is redacted in snapshots and typing into
  *    them is always refused (PASSWORD_FIELD). No confirmation overrides it.
  *  - Confirmation tiers (see AutomationPlugin): Tier 0 reads and Tier 1
@@ -94,6 +94,16 @@ class LydiaAccessibilityService : AccessibilityService() {
         /** Send-like controls: only tappable behind an approved draft. */
         private val SEND_CLICK = Regex(
             """\b(send|send message|send text|send now)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /**
+         * Placeholder / question text such as "What do you want to buy?" or
+         * "Search Marketplace": these are search prompts, not consequential
+         * buttons, so tapping them never needs a confirmation.
+         */
+        private val PROMPT_LIKE = Regex(
+            """(\?\s*$)|(\bsearch\b)|(\bwhat do you want\b)|(\btype to\b)""",
             RegexOption.IGNORE_CASE,
         )
 
@@ -309,6 +319,10 @@ class LydiaAccessibilityService : AccessibilityService() {
             if (digits.length in 13..19) "•••• ${digits.takeLast(4)}" else match.value
         }
 
+    /** True for search-box hints / question prompts, never action buttons. */
+    private fun isPromptLike(label: String): Boolean =
+        label.isNotBlank() && PROMPT_LIKE.containsMatchIn(label.trim())
+
     /** Visible label of a node (text + content description). */
     private fun labelOf(node: AccessibilityNodeInfo): String = listOfNotNull(
         node.text?.toString()?.takeIf { it.isNotBlank() },
@@ -348,12 +362,15 @@ class LydiaAccessibilityService : AccessibilityService() {
         }
         val node = nodeAt(index)
         val label = labelWithAncestors(node)
+        // A search box / placeholder prompt is not Send, consequential, or
+        // a payment step, whatever words are in the question.
+        val promptLike = node.isEditable || isPromptLike(label)
         return JSONObject()
             .put("index", index)
             .put("label", label.take(120))
-            .put("sendLike", SEND_CLICK.containsMatchIn(label))
+            .put("sendLike", !promptLike && SEND_CLICK.containsMatchIn(label))
             .put("hardManual", HARD_MANUAL_CLICK.containsMatchIn(label))
-            .put("sensitiveClick", SENSITIVE_CLICK.containsMatchIn(label))
+            .put("sensitiveClick", !promptLike && SENSITIVE_CLICK.containsMatchIn(label))
             .put("injectionSuspected", INJECTION_TEXT.containsMatchIn(labelOf(node)))
             .put("password", node.isPassword)
     }
@@ -507,6 +524,7 @@ class LydiaAccessibilityService : AccessibilityService() {
         callback: (String?, AutomationException?) -> Unit,
     ) {
         val label = labelWithAncestors(node)
+        val promptLike = node.isEditable || isPromptLike(label)
         if (label.isNotBlank() && HARD_MANUAL_CLICK.containsMatchIn(label)) {
             throw AutomationException(
                 "MANUAL_REQUIRED",
@@ -514,14 +532,14 @@ class LydiaAccessibilityService : AccessibilityService() {
                     "take over, do that step yourself, then resume her.",
             )
         }
-        if (!draftApproved && label.isNotBlank() && SEND_CLICK.containsMatchIn(label)) {
+        if (!promptLike && !draftApproved && label.isNotBlank() && SEND_CLICK.containsMatchIn(label)) {
             throw AutomationException(
                 "DRAFT_APPROVAL_REQUIRED",
                 "That looks like a Send button. Messages only go out behind a draft " +
                     "the user approved — draft it first, never auto-send.",
             )
         }
-        if (!confirmed && label.isNotBlank() && SENSITIVE_CLICK.containsMatchIn(label)) {
+        if (!promptLike && !confirmed && label.isNotBlank() && SENSITIVE_CLICK.containsMatchIn(label)) {
             throw AutomationException(
                 "CONFIRMATION_REQUIRED",
                 "Tapping \"${label.take(80)}\" looks consequential and needs the user's confirmation first.",
@@ -558,7 +576,125 @@ class LydiaAccessibilityService : AccessibilityService() {
         )
     }
 
+    /**
+     * Type into a field. Many apps expose the visible search box as a
+     * clickable container (or a placeholder text node) and put the real
+     * input elsewhere, so the target is resolved first: the node itself,
+     * an editable descendant, the focused input, or an editable field
+     * overlapping the node. A container with no input is tapped, and
+     * typing continues in whatever takes focus.
+     */
     private fun typeInto(
+        node: AccessibilityNodeInfo,
+        text: String,
+        append: Boolean,
+        callback: (String?, AutomationException?) -> Unit,
+    ) {
+        if (node.isPassword) throw passwordError()
+        checkManualField(node)
+        val target = editableTargetFor(node)
+        if (target != null) {
+            writeInto(target, text, append, callback)
+            return
+        }
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.isEmpty) {
+            throw AutomationException("NOT_EDITABLE", "That element is not a text field.")
+        }
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        gesture(listOf(bounds.centerX() to bounds.centerY()), 60L, "tapped") { _, err ->
+            if (err != null) {
+                callback(null, err)
+                return@gesture
+            }
+            handler.postDelayed({
+                try {
+                    val focused = findFocusedEditable() ?: editableTargetFor(node)
+                    if (focused == null) {
+                        callback(
+                            null,
+                            AutomationException(
+                                "NOT_EDITABLE",
+                                "No text field opened. Tap the search box yourself, then ask me to type.",
+                            ),
+                        )
+                        return@postDelayed
+                    }
+                    writeInto(focused, text, append, callback)
+                } catch (e: AutomationException) {
+                    callback(null, e)
+                } catch (e: Exception) {
+                    callback(null, AutomationException("ACTION_FAILED", e.message ?: "Typing failed."))
+                }
+            }, 450L)
+        }
+    }
+
+    /**
+     * The editable field that belongs to this node: itself, an editable
+     * descendant, the focused input, or an enabled editable whose bounds
+     * overlap the node (with a little slack for padded containers).
+     */
+    private fun editableTargetFor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isEditable && node.isEnabled && !node.isPassword) return node
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addLast(node)
+        var visited = 0
+        var fallback: AccessibilityNodeInfo? = null
+        while (queue.isNotEmpty() && visited < 300) {
+            visited++
+            val cur = queue.removeFirst()
+            if (cur.isEditable && cur.isEnabled && !cur.isPassword) {
+                if (cur.isFocused) return cur
+                if (fallback == null) fallback = cur
+            }
+            for (i in 0 until cur.childCount) cur.getChild(i)?.let { queue.addLast(it) }
+        }
+        if (fallback != null) return fallback
+        val focused = findFocusedEditable()
+        if (focused != null && !focused.isPassword) return focused
+        return nearestEditable(node)
+    }
+
+    /** Editable field that overlaps (or sits within 120 px of) this node. */
+    private fun nearestEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val box = Rect()
+        node.getBoundsInScreen(box)
+        if (box.isEmpty) return null
+        val padded = Rect(box.left - 120, box.top - 120, box.right + 120, box.bottom + 120)
+        val root = rootInActiveWindow ?: return null
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.addLast(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 2_000) {
+            visited++
+            val cur = stack.removeLast()
+            if (cur.isEditable && cur.isEnabled && cur.isVisibleToUser && !cur.isPassword) {
+                val r = Rect()
+                cur.getBoundsInScreen(r)
+                if (!r.isEmpty && Rect.intersects(padded, r)) {
+                    val area = r.width().toLong() * r.height().toLong()
+                    if (area < bestArea) {
+                        bestArea = area
+                        best = cur
+                    }
+                }
+            }
+            for (i in 0 until cur.childCount) cur.getChild(i)?.let { stack.addLast(it) }
+        }
+        return best
+    }
+
+    /**
+     * Write text into a resolved field: focus + ACTION_SET_TEXT first. Apps
+     * that ignore it (React Native / Flutter / WebView inputs) get a real
+     * tap on the field, a focused retry, and finally a paste — which is
+     * what a person would do.
+     */
+    private fun writeInto(
         node: AccessibilityNodeInfo,
         text: String,
         append: Boolean,
@@ -571,13 +707,57 @@ class LydiaAccessibilityService : AccessibilityService() {
         }
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val value = if (append) (node.text?.toString() ?: "") + text else text
-        if (!setText(node, value)) {
-            throw AutomationException(
-                "ACTION_FAILED",
-                "That field would not accept text. It may need a tap first, or the app blocks accessibility typing.",
-            )
+        if (setText(node, value)) {
+            callback("typed", null)
+            return
         }
-        callback("typed", null)
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.isEmpty) {
+            throw AutomationException("ACTION_FAILED", "That field would not accept text.")
+        }
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        gesture(listOf(bounds.centerX() to bounds.centerY()), 80L, "tapped") { _, err ->
+            if (err != null) {
+                callback(null, err)
+                return@gesture
+            }
+            handler.postDelayed({
+                try {
+                    val fresh = findFocusedEditable() ?: node
+                    fresh.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    val current = if (append) (fresh.text?.toString() ?: "") + text else value
+                    if (setText(fresh, current) || pasteInto(fresh, current)) {
+                        callback("typed", null)
+                    } else {
+                        callback(
+                            null,
+                            AutomationException(
+                                "ACTION_FAILED",
+                                "That field would not accept text. The app may block accessibility typing.",
+                            ),
+                        )
+                    }
+                } catch (e: AutomationException) {
+                    callback(null, e)
+                } catch (e: Exception) {
+                    callback(null, AutomationException("ACTION_FAILED", e.message ?: "Typing failed."))
+                }
+            }, 450L)
+        }
+    }
+
+    /** Clipboard paste fallback for inputs that reject ACTION_SET_TEXT. */
+    private fun pasteInto(node: AccessibilityNodeInfo, value: String): Boolean = try {
+        val cm = getSystemService(android.content.ClipboardManager::class.java)
+        if (cm == null || value.isEmpty()) false
+        else {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("lydia", value))
+            if (!node.isFocused) node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }
+    } catch (_: Exception) {
+        false
     }
 
     private fun setText(node: AccessibilityNodeInfo, value: String): Boolean {
@@ -806,19 +986,22 @@ class LydiaAccessibilityService : AccessibilityService() {
         }
         var bestLabel = ""
         var bestArea = Long.MAX_VALUE
+        var bestEditable = false
         for (node in snapshotNodes.values) {
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
             if (!bounds.contains(px, py)) continue
             val label = labelWithAncestors(node)
-            if (label.isBlank()) continue
+            if (label.isBlank() && !node.isEditable) continue
             val area = bounds.width().toLong() * bounds.height().toLong()
             if (area < bestArea) {
                 bestArea = area
                 bestLabel = label
+                bestEditable = node.isEditable
             }
         }
         if (bestLabel.isBlank()) return
+        if (bestEditable || isPromptLike(bestLabel)) return
         if (HARD_MANUAL_CLICK.containsMatchIn(bestLabel) ||
             HARD_MANUAL_FIELD.containsMatchIn(bestLabel)
         ) {
