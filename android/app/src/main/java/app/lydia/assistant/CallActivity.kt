@@ -33,8 +33,12 @@ class CallActivity : MainActivity() {
         current = this
         WakeWordService.endHandoff()
         val engine = if (intent.getStringExtra("engine") == "gemini") "gemini" else "local"
-        config = CapConfig.Builder(this).setStartPath("/?call=$engine").setBackgroundColor("#000000").create()
+        // Control mode: the call runs as a compact, transparent voice layer
+        // over whatever app is on screen, with the native edge glow.
+        config = CapConfig.Builder(this).setStartPath("/?call=$engine&control=1").setBackgroundColor("#00000000").create()
         super.onCreate(state)
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        bridge?.webView?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         if (Build.VERSION.SDK_INT >= 27) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -47,9 +51,17 @@ class CallActivity : MainActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Control mode edge glow wraps the screen for the whole session.
+        ControlOverlay.show(this)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             beginService()
         } else requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 871)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Keep the glow while the call continues (e.g. the user switches
+        // apps in Control mode); it is removed when the call ends.
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
@@ -98,6 +110,7 @@ class CallActivity : MainActivity() {
 
     override fun onDestroy() {
         if (current === this) {
+            ControlOverlay.hide()
             if (Build.VERSION.SDK_INT >= 31) originalMode?.let {
                 val audio = getSystemService(AudioManager::class.java)
                 audio.clearCommunicationDevice()
