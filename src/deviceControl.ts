@@ -88,6 +88,7 @@ export function onSharedText(cb: (text: string) => void): () => void {
 
 export type DeviceCommand =
   | { kind: 'openApp'; name: string }
+  | { kind: 'openAppAndPlay'; name: string }
   | { kind: 'media'; action: string; percent?: number }
   | { kind: 'flashlight'; mode: 'on' | 'off' | 'toggle' }
   | { kind: 'timer'; seconds: number; label?: string }
@@ -148,10 +149,33 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
     return { command: { kind: 'flashlight', mode }, needsConfirm: false };
   }
 
+  // Play in a specific app: "play music on Metrolist", "play songs in Spotify",
+  // "open Metrolist and play", "play Metrolist"
+  m = text.match(/^play\s+(?:some\s+|the\s+)?(?:music|songs?|tracks?|audio|something|anything)\s+(?:on|in|with|using)\s+(?:the\s+)?(.+?)(?:\s+app)?$/i) ||
+    text.match(/^(?:open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+app)?\s+and\s+(?:play|resume)(?:\s+(?:the\s+)?(?:music|songs?|playback))?$/i);
+  if (m) {
+    const name = m[1].trim();
+    if (name && name.split(/\s+/).length <= 4 && !/\b(how|why|what|when|where)\b/i.test(name)) {
+      return { command: { kind: 'openAppAndPlay', name }, needsConfirm: false };
+    }
+    return null;
+  }
+  m = text.match(/^play\s+(?:the\s+)?([A-Za-z0-9][\w&.'-]*(?:\s+[A-Za-z0-9][\w&.'-]*){0,2})$/i);
+  if (m) {
+    const name = m[1].trim();
+    const nl = name.toLowerCase();
+    // "play music/song" is transport (below); games/instruments are chat.
+    if (!/^(music|song|songs|track|tracks|audio|playback|something|anything|some)\b/.test(nl) &&
+        !/^(a|an|the)\s/.test(nl) &&
+        !/\b(game|chess|guitar|piano|football|basketball|soccer|tennis|video|movie|film|episode)\b/.test(nl)) {
+      return { command: { kind: 'openAppAndPlay', name }, needsConfirm: false };
+    }
+  }
+
   // Media transport
   if (/^(pause|stop)(?:\s+(?:the\s+)?(?:music|song|track|playback|audio))?$/.test(lower))
     return { command: { kind: 'media', action: lower.startsWith('stop') ? 'stop' : 'pause' }, needsConfirm: false };
-  if (/^(play|resume)(?:\s+(?:the\s+)?(?:music|song|track|playback|audio))?$/.test(lower))
+  if (/^(play|resume)(?:\s+(?:some\s+|the\s+)?(?:music|song|songs|track|tracks|playback|audio|something|anything))?$/.test(lower))
     return { command: { kind: 'media', action: 'play' }, needsConfirm: false };
   if (/^(next|skip)(?:\s+(?:song|track))?$/.test(lower) || /^skip\s+(?:this|it)$/.test(lower))
     return { command: { kind: 'media', action: 'next' }, needsConfirm: false };
@@ -301,6 +325,13 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
       const { label } = await Native.openApp({ name: command.name });
       return `Opening ${label}.`;
     }
+    case 'openAppAndPlay': {
+      const { label } = await Native.openApp({ name: command.name });
+      // Give the app a moment to start its media session, then press play.
+      await new Promise((r) => setTimeout(r, 1200));
+      await Native.media({ action: 'play' });
+      return `Opening ${label} and playing.`;
+    }
     case 'media': {
       const { volumePercent } = await Native.media({
         action: command.action,
@@ -352,6 +383,7 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
 /** Example commands shown in Settings. */
 export const DEVICE_COMMAND_EXAMPLES: string[] = [
   'Open Spotify',
+  'Play music on Metrolist',
   'Pause music / Next song',
   'Volume up / Volume to 40%',
   'Flashlight on',

@@ -52,6 +52,8 @@ function buildSystemPrompt(settings: Settings, memories: Memory[]): string {
       : '';
   return `${settings.character.personality}
 
+Device controls: this app can control the phone directly — open apps by name, play/pause/skip music (including "play music on <app>"), volume, flashlight, timers, alarms, settings panels, and call/text with confirmation. Clear commands like those are handled by the app itself before reaching you. Never claim you cannot control apps or music playback; if a command seems to have missed, tell the user to try phrasing it as a direct command like "play music on Metrolist" or "open Spotify".
+
 Memory: when the user asks you to remember something, or shares an important lasting fact about themselves, end your reply with a line like [[REMEMBER: the fact, in third person]]. Only save lasting facts, not small talk. Never mention this marker system.${memoryBlock}`;
 }
 
