@@ -66,14 +66,14 @@ export const LOCAL_TIERS: { tier: LocalTier; label: string; modelName: string; s
     label: 'Balanced',
     modelName: 'Gemma 4 E2B',
     size: '~2.3 GB',
-    blurb: 'Best all-rounder. Smarter chat, understands images and audio. Phones with 8 GB RAM or more.',
+    blurb: 'Best all-rounder and the fastest smart choice. Smarter chat, understands images and audio. Phones with 8 GB RAM or more.',
   },
   {
     tier: 'high',
     label: 'Powerful',
     modelName: 'Gemma 4 E4B',
     size: '~3.2 GB',
-    blurb: 'Smartest on-device brain. Flagship phones with 12 GB RAM or more.',
+    blurb: 'Smartest on-device brain, but the slowest. Choose Balanced if replies feel slow. Flagship phones with 12 GB RAM or more.',
   },
 ];
 

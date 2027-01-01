@@ -5,6 +5,8 @@ import { describeBrowseAction, extractBrowseCalls, formatSnapshotForModel, getDo
 import { deviceToolPrompt, executeDeviceCommand, extractToolCalls, hasDeviceControl, learnSkill, removeToolMarkup, scanToolMarkup, stripToolMarkers, type DeviceCommand } from './deviceControl';
 import { browseToolPrompt } from './browserAgent';
 import { speechQueue } from './voiceFlow';
+import { extractPhoneCalls, runPhoneAgentLoop } from './phone/agentLoop';
+import { hasPhoneControl } from './phone/native';
 
 export const toolsPrompt = () => hasDeviceControl() ? `${deviceToolPrompt()}
 ${browseToolPrompt()}
@@ -50,6 +52,7 @@ export async function runAgent(req: Request) {
   let privateData = false;
   let browserApproved = false;
   let declined = false;
+  let phoneLoopRan = false;
   const approve = (prompt: string) => {
     if (!document.hidden && window.confirm(prompt)) return true;
     declined = true;
@@ -119,7 +122,10 @@ export async function runAgent(req: Request) {
     // stripped so markup never reaches the visible answer.
     const browse = extractBrowseCalls(withoutExtra, { preserveOthers: true });
     const device = extractToolCalls(browse.clean);
-    const clean = stripToolMarkers(device.clean);
+    // Phone markers stay intact through the device parser so the phone loop
+    // runs here too (voice calls and control mode), not only in the chat UI.
+    const phone = hasPhoneControl() ? extractPhoneCalls(device.clean) : { clean: device.clean, calls: [] };
+    const clean = stripToolMarkers(phone.clean);
     const done = browse.calls.find(a => a.action === 'done');
     const finish = async (text: string) => {
       await queue?.finish(text);
@@ -128,12 +134,12 @@ export async function runAgent(req: Request) {
       return { ...result, text, saved };
     };
     if (done?.action === 'done') return finish(done.text || clean);
-    const count = special.length + browse.calls.length + device.calls.length;
+    const count = special.length + browse.calls.length + device.calls.length + phone.calls.length;
     if (!count || !hasDeviceControl()) return finish(clean || 'No supported action was returned.');
     await queue?.finish(clean);
     req.signal.throwIfAborted();
     const results: string[] = [];
-    if (count !== 1 || step > 0) learned = [];
+    if (count !== 1 || step > 0 || phone.calls.length > 0) learned = [];
     const invoke = async (key: string, fn: () => Promise<string>) => {
       req.signal.throwIfAborted();
       if (declined) return;
@@ -159,6 +165,37 @@ export async function runAgent(req: Request) {
         if (step === 0 && count === 1 && !c.needsConfirm && c.command.kind !== 'listApps') learned = [c.command];
         return output;
       });
+    }
+    if (phone.calls.length > 0) {
+      if (phoneLoopRan) {
+        results.push('Phone control already ran for this request; do not start it again. Summarize the outcome for the user.');
+      } else {
+        phoneLoopRan = true;
+        try {
+          const phoneResult = await runPhoneAgentLoop({
+            goal: original,
+            askModel: async (prompt) =>
+              (
+                await chatWithFallback(
+                  req.settings,
+                  req.system,
+                  [{ role: 'user', content: prompt }],
+                  () => {},
+                  () => {},
+                  req.signal,
+                  { preferCloud: true },
+                )
+              ).text,
+            confirm: async (prompt) => !document.hidden && window.confirm(prompt),
+            signal: req.signal,
+          });
+          results.push(
+            `Phone control result (${phoneResult.status}, ${phoneResult.steps} steps): ${phoneResult.text}`,
+          );
+        } catch (e) {
+          results.push(e instanceof Error ? e.message : 'Phone control failed.');
+        }
+      }
     }
     for (const action of browse.calls) await invoke(JSON.stringify(action) + step, async () => {
       if (!browserApproved && !approve("Allow Lydia to navigate and share page content with the configured models for this request?")) return "Cancelled.";

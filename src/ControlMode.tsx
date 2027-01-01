@@ -16,15 +16,21 @@ export function isControlModeLaunch(): boolean {
 const CONTROL_CSS = `
 @property --control-angle { syntax: '<angle>'; initial-value: 0deg; inherits: false; }
 .control-edge { position: fixed; inset: 0; z-index: 60; pointer-events: none; }
-.control-edge-glow, .control-edge-core {
-  position: absolute; inset: 0; border-radius: 30px;
-  background: conic-gradient(from var(--control-angle), #ff5f6d, #ffc371, #7cf5c4, #4cc9f0, #8e7cff, #ff5f6d);
+.control-edge-glow, .control-edge-halo, .control-edge-core, .control-edge-gloss {
+  position: absolute; inset: 0; border-radius: 34px;
+  background: conic-gradient(from var(--control-angle), #3d7bff, #47c4ff, #5b6cff, #8e5bff, #c56bff, #3d7bff);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor; mask-composite: exclude;
-  animation: control-angle 6s linear infinite;
+  animation: control-angle 9s linear infinite;
 }
-.control-edge-glow { padding: 30px; filter: blur(18px); opacity: .85; }
-.control-edge-core { padding: 7px; }
+.control-edge-glow { padding: 46px; filter: blur(26px); opacity: .55; }
+.control-edge-halo { padding: 20px; filter: blur(10px); opacity: .7; }
+.control-edge-core { padding: 4px; }
+.control-edge-gloss {
+  padding: 2px;
+  background: linear-gradient(160deg, rgba(255,255,255,.95), rgba(180,210,255,.35) 30%, rgba(255,255,255,0) 60%, rgba(200,170,255,.55));
+  animation: none;
+}
 @keyframes control-angle { to { --control-angle: 360deg; } }
 .voice-screen.voice-control { background: transparent !important; overflow: hidden; backdrop-filter: none !important; }
 .voice-control .voice-control-sheet {
@@ -43,7 +49,9 @@ export function ControlEdgeGlow() {
       {isNativeApp() ? null : (
         <div className="control-edge" aria-hidden="true">
           <div className="control-edge-glow" />
+          <div className="control-edge-halo" />
           <div className="control-edge-core" />
+          <div className="control-edge-gloss" />
         </div>
       )}
     </>

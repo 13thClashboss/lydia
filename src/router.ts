@@ -99,7 +99,7 @@ const REASONING_PATTERNS: RegExp[] = [
 
 /** Verbs that mean "do something inside an app", not just open it. */
 const IN_APP_VERB =
-  '(?:navigate|tap|click|press|search|find|look\\s+for|look\\s+at|check|type|enter|scroll|swipe|select|choose|go\\s+to|head\\s+to|switch\\s+to)';
+  '(?:navigate|tap|click|press|search|find|look\\s*up|look\\s+for|look\\s+at|lookup|browse|shop|check|type|enter|scroll|swipe|select|choose|go\\s+to|head\\s+to|switch\\s+to)';
 
 /**
  * A multi-step task inside another app: "open facebook navigate

@@ -20,6 +20,8 @@ await build({
       export * from './src/voiceFlow.ts';
       export * from './src/whisper.ts';
       export * from './src/ControlMode.tsx';
+      export * from './src/router.ts';
+      export * from './src/phone/agentLoop.ts';
     `,
     resolveDir: appDir,
     loader: 'tsx',
@@ -39,6 +41,8 @@ const {
   downsample16k,
   floatPcmToBase64,
   isCancelPhrase,
+  isCompoundPhoneTask,
+  fallbackPhoneAction,
 } = mod;
 
 let passed = 0;
@@ -212,6 +216,66 @@ await check('Call screens read control=1 and render the compact layer', () => {
   const live = read('src/LiveCall.tsx');
   assert.match(live, /isControlModeLaunch\(\)/);
   assert.match(live, /voice-control-sheet/);
+});
+
+/* ---------------- Phone control with local models ---------------- */
+
+await check('"Open facebook marketplace and lookup cars" routes to phone control', () => {
+  assert.equal(isCompoundPhoneTask('Open facebook marketplace and lookup cars'), true);
+  assert.equal(isCompoundPhoneTask('Open facebook and search cars'), true);
+  assert.equal(isCompoundPhoneTask('open facebook and lookup cars'), true);
+  assert.equal(isCompoundPhoneTask('how do I open facebook'), false);
+});
+
+await check('Generic tool markers from a local model map to phone actions', () => {
+  assert.deepEqual(fallbackPhoneAction('[[TOOL:open_app name=Facebook]]'), {
+    action: 'openApp',
+    name: 'Facebook',
+  });
+  assert.deepEqual(fallbackPhoneAction('[[TOOL:screen action=click index=4 snapshotId=2]]'), {
+    action: 'click',
+    index: 4,
+  });
+  assert.deepEqual(
+    fallbackPhoneAction('[[TOOL:screen action=type index=2 snapshotId=2 text=cars]]'),
+    { action: 'type', index: 2, text: 'cars' },
+  );
+  assert.deepEqual(fallbackPhoneAction('[[TOOL:screen action=scroll direction=down]]'), {
+    action: 'scroll',
+    direction: 'down',
+  });
+});
+
+await check('Voice calls run the phone loop for phone markers', () => {
+  const agent = read('src/agent.ts');
+  assert.match(agent, /extractPhoneCalls/);
+  assert.match(agent, /runPhoneAgentLoop/);
+  const loop = read('src/phone/agentLoop.ts');
+  assert.match(loop, /fallbackPhoneAction\(reply\)/);
+});
+
+/* ---------------- Overlay look ---------------- */
+
+await check('Control glow is blue/purple and hugs the whole screen', () => {
+  const overlay = read('android/app/src/main/java/app/lydia/assistant/LydiaControlOverlay.kt');
+  assert.match(overlay, /#3D7BFF/);
+  assert.match(overlay, /#8E5BFF/);
+  assert.doesNotMatch(overlay, /#FF5F6D/);
+  assert.match(overlay, /SweepGradient/);
+});
+
+await check('Phone task bar sits at the bottom, not over the content', () => {
+  const task = read('android/app/src/main/java/app/lydia/assistant/TaskOverlay.kt');
+  const show = task.slice(task.indexOf('fun showPill'), task.indexOf('fun updatePill'));
+  assert.match(show, /Gravity\.BOTTOM or Gravity\.CENTER_HORIZONTAL/);
+  assert.doesNotMatch(show, /Gravity\.TOP/);
+});
+
+await check('Local model runs with a big enough window and fast settings', () => {
+  const lm = read('android/app/src/main/java/app/lydia/assistant/LocalModelPlugin.kt');
+  assert.match(lm, /maxNumTokens = 8192/);
+  assert.match(lm, /SpeculativeDecodingMode\.ADAPTIVE/);
+  assert.match(lm, /enableThinking = false/);
 });
 
 if (!process.exitCode) {
