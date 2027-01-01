@@ -4,4 +4,5 @@
     <string name="title_activity_main">Lydia</string>
     <string name="package_name">app.lydia.assistant</string>
     <string name="custom_url_scheme">app.lydia.assistant</string>
+    <string name="accessibility_description">Lets Lydia read the current screen and tap, type, and scroll for you when you ask. Password fields are never read or typed into. Turn this off any time to revoke access.</string>
 </resources>

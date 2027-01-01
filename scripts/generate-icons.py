@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Generate Lydia orb PWA icons (PNG) into public/icons/."""
+"""Generate Lydia dotted Jarvis-orb PWA icons (PNG) into public/icons/.
+
+Matches the in-app Orb.tsx: a sphere of ~750 glowing dots (fibonacci
+sphere), no solid fill — depth drives dot size/alpha/color, back dots
+deep blue and faint, front dots bright cyan with white-hot cores, soft
+halo behind, on the app's dark blue/black background.
+"""
 import math
 import os
 from PIL import Image, ImageDraw, ImageFilter
@@ -9,42 +15,70 @@ os.makedirs(OUT, exist_ok=True)
 BG = (4, 7, 15)
 
 
+def fibonacci_sphere(n):
+    pts = []
+    golden = math.pi * (3 - math.sqrt(5))
+    for i in range(n):
+        y = 1 - (i / (n - 1)) * 2
+        r = math.sqrt(max(0.0, 1 - y * y))
+        theta = golden * i
+        pts.append((math.cos(theta) * r, y, math.sin(theta) * r))
+    return pts
+
+
 def draw_orb(size, pad_ratio=0.08):
-    img = Image.new("RGB", (size, size), BG)
-    glow = Image.new("RGB", (size, size), BG)
-    gd = ImageDraw.Draw(glow)
-    c = size / 2
-    r = size * (0.5 - pad_ratio)
+    # Render at 2x for smooth dots, downscale at the end.
+    ss = 2
+    S = size * ss
+    img = Image.new("RGB", (S, S), BG)
+    c = S / 2
+    R = S * (0.5 - pad_ratio)
+
+    # Soft halo behind the sphere.
+    halo = Image.new("RGB", (S, S), BG)
+    hd = ImageDraw.Draw(halo)
     for i in range(24, 0, -1):
-        rr = r * (1 + i * 0.035)
-        alpha = int(10 + (24 - i) * 4)
-        gd.ellipse([c - rr, c - rr, c + rr, c + rr], fill=(20, 60, 160))
-    glow = glow.filter(ImageFilter.GaussianBlur(size * 0.04))
-    img = Image.blend(img, glow, 0.85)
-    d = ImageDraw.Draw(img, "RGBA")
-    # orb body: radial-ish gradient rings
-    steps = 60
-    for i in range(steps, 0, -1):
-        t = i / steps
-        rr = r * t
-        red = int(30 + 90 * (1 - t))
-        green = int(90 + 110 * (1 - t))
-        blue = int(220 + 35 * (1 - t))
-        d.ellipse([c - rr, c - rr, c + rr, c + rr], fill=(red, green, blue, 255))
-    # swirl arcs
-    for k, (start, sweep, width_ratio, col) in enumerate([
-        (200, 150, 0.030, (170, 220, 255, 200)),
-        (20, 120, 0.022, (120, 190, 255, 170)),
-        (300, 90, 0.018, (220, 240, 255, 160)),
-    ]):
-        rr = r * (0.82 - k * 0.16)
-        w = max(2, int(size * width_ratio))
-        d.arc([c - rr, c - rr * 0.92, c + rr, c + rr * 0.92],
-              start=start, end=start + sweep, fill=col, width=w)
-    # highlight
-    hx, hy, hr = c - r * 0.34, c - r * 0.38, r * 0.20
-    d.ellipse([hx - hr, hy - hr, hx + hr, hy + hr], fill=(255, 255, 255, 90))
-    return img.filter(ImageFilter.GaussianBlur(size * 0.002))
+        rr = R * (1 + i * 0.03)
+        hd.ellipse([c - rr, c - rr, c + rr, c + rr], fill=(8, 22, 62))
+    halo = halo.filter(ImageFilter.GaussianBlur(S * 0.035))
+    img = Image.blend(img, halo, 0.65)
+
+    # Rotate like the in-app orb (tilt on X, turn on Y) and paint
+    # back-to-front so front dots sit on top.
+    rot_x, rot_y = 0.35, 0.6
+    cos_x, sin_x = math.cos(rot_x), math.sin(rot_x)
+    cos_y, sin_y = math.cos(rot_y), math.sin(rot_y)
+    projected = []
+    for (x, y, z) in fibonacci_sphere(750):
+        x1 = x * cos_y + z * sin_y
+        z1 = -x * sin_y + z * cos_y
+        y1 = y * cos_x - z1 * sin_x
+        z2 = y * sin_x + z1 * cos_x
+        projected.append((z2, x1, y1))
+    projected.sort(key=lambda p: p[0])  # back first
+
+    dots = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(dots)
+    for (z, x, y) in projected:
+        depth = (z + 1) / 2  # 0 back .. 1 front
+        px, py = c + x * R, c + y * R
+        dot_r = max(1.0, S * 0.006 * (0.45 + depth * 1.15))
+        # deep blue (back) -> cyan (front)
+        red = int(20 + depth * 60)
+        green = int(70 + depth * 150)
+        blue = int(190 + depth * 65)
+        alpha = int(50 + depth * 205)
+        d.ellipse([px - dot_r, py - dot_r, px + dot_r, py + dot_r],
+                  fill=(red, green, blue, alpha))
+        if depth > 0.82:  # white-hot core on the front dots
+            cr = dot_r * 0.45
+            d.ellipse([px - cr, py - cr, px + cr, py + cr],
+                      fill=(255, 255, 255, int(120 + (depth - 0.82) * 700)))
+    # Gentle glow pass over the dots, then the crisp dots on top.
+    glow = dots.filter(ImageFilter.GaussianBlur(S * 0.008))
+    img.paste(glow, (0, 0), glow)
+    img.paste(dots, (0, 0), dots)
+    return img.resize((size, size), Image.LANCZOS)
 
 
 for name, size, pad in [
