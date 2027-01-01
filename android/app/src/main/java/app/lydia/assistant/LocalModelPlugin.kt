@@ -16,6 +16,10 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode
+import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -80,7 +84,7 @@ class LocalModelPlugin : Plugin() {
                 fileName = "gemma-4-E2B-it.litertlm",
                 url = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
                 expectedBytes = 2_481_831_936L,
-                blurb = "Best all-rounder (~2.3 GB). Smarter chat, understands images and audio. For phones with 8 GB RAM or more.",
+                blurb = "Best all-rounder (~2.3 GB) and the fastest smart choice. Smarter chat, understands images and audio. For phones with 8 GB RAM or more.",
             ),
             Tier(
                 id = "high",
@@ -89,7 +93,7 @@ class LocalModelPlugin : Plugin() {
                 fileName = "gemma-4-E4B-it.litertlm",
                 url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
                 expectedBytes = 3_486_040_064L,
-                blurb = "Smartest on-device brain (~3.2 GB). For flagship phones with 12 GB RAM or more.",
+                blurb = "Smartest on-device brain (~3.2 GB), but the slowest. Choose Balanced if replies feel slow. For flagship phones with 12 GB RAM or more.",
             ),
         )
     }
@@ -323,26 +327,38 @@ class LocalModelPlugin : Plugin() {
                 var backendUsed = "cpu"
                 var lastError: Exception? = null
                 val attempts = if (wantGpu) listOf("gpu", "cpu") else listOf("cpu")
-                for (attempt in attempts) {
-                    try {
-                        val config = EngineConfig(
-                            modelPath = path,
-                            backend = if (attempt == "gpu") Backend.GPU() else Backend.CPU(),
-                            cacheDir = context.cacheDir.absolutePath,
-                        )
-                        val e = Engine(config)
+                outer@ for (attempt in attempts) {
+                    // Speculative decoding (MTP) speeds up supported Gemma 4
+                    // models; if a model or backend does not support it, start
+                    // the same backend without it instead of failing.
+                    for (useSpec in listOf(true, false)) {
                         try {
-                            e.initialize()
-                        } catch (initError: Exception) {
-                            try { e.close() } catch (_: Exception) {}
-                            throw initError
+                            val config = EngineConfig(
+                                modelPath = path,
+                                backend = if (attempt == "gpu") Backend.GPU() else Backend.CPU(),
+                                // Room for the full tool prompt plus history and
+                                // reply. Too small a window cuts the prompt and
+                                // makes small models skip rules or return empty.
+                                maxNumTokens = 8192,
+                                cacheDir = context.cacheDir.absolutePath,
+                                speculativeDecodingConfig = if (useSpec)
+                                    SpeculativeDecodingConfig(mode = SpeculativeDecodingMode.ADAPTIVE)
+                                else null,
+                            )
+                            val e = Engine(config)
+                            try {
+                                e.initialize()
+                            } catch (initError: Exception) {
+                                try { e.close() } catch (_: Exception) {}
+                                throw initError
+                            }
+                            engine = e
+                            backendUsed = attempt
+                            lastError = null
+                            break@outer
+                        } catch (e: Exception) {
+                            lastError = e
                         }
-                        engine = e
-                        backendUsed = attempt
-                        lastError = null
-                        break
-                    } catch (e: Exception) {
-                        lastError = e
                     }
                 }
                 if (engine == null) {
@@ -419,6 +435,12 @@ class LocalModelPlugin : Plugin() {
                 val config = ConversationConfig(
                     systemInstruction = if (system.isNotBlank()) Contents.of(system) else null,
                     initialMessages = history,
+                    // No long thinking pass and a bounded reply keep spoken
+                    // answers and tool markers fast; low temperature makes
+                    // small models follow the marker format more reliably.
+                    thinkingConfig = ThinkingConfig(enableThinking = false),
+                    maxOutputToken = 1024,
+                    samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.3, seed = 0),
                 )
                 val conversation: Conversation = e.createConversation(config)
                 val full = StringBuilder()
