@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Stub recognition service (Phase 2): a voice-interaction service must
+     name one. AssistantRecognitionService hands off to the app instead of
+     pretending to listen. Referenced from its manifest entry via
+     <meta-data android:name="android.speech"
+                android:resource="@xml/recognition_service" /> -->
+<recognition-service xmlns:android="http://schemas.android.com/apk/res/android" />

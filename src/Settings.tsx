@@ -90,6 +90,18 @@ import {
   getDefaultMusicApp,
   setDefaultMusicApp,
 } from './deviceControl';
+import {
+  isDefaultAssistant, requestAssistantRole, wakeWordStatus, startWakeWord, stopWakeWord,
+  speakerStatus, enrollSpeaker, verifySpeaker, deleteSpeakerEnrollment,
+  wakeWordWanted, setWakeWordWanted, WakeWordStatus, SpeakerStatus,
+} from './assistant';
+import {
+  getAutomationStatus, openAccessibilitySettings, openNotificationSettings, setKillSwitch,
+  listRoutines, saveRoutine, deleteRoutine, describeRoutine, Routine, AutomationStatus,
+  listGeofences, saveGeofence, deleteGeofence, requestLocationPermission, checkGeofences, Geofence,
+  listNotifications, PhoneNotification,
+} from './automation';
+import { parseDeviceCommand } from './deviceControl';
 
 const inputCls =
   'w-full rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5 text-[15px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-400/70';
@@ -236,6 +248,7 @@ export function SettingsScreen({
   onWipe,
   onImport,
   initialTab = 'providers',
+  onOpenCarMode,
 }: {
   settings: Settings;
   onChange: (s: Settings) => void;
@@ -245,6 +258,7 @@ export function SettingsScreen({
   onWipe: () => void;
   onImport: (data: any) => boolean;
   initialTab?: SettingsTab;
+  onOpenCarMode?: () => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const tabs: { id: Tab; label: string; icon: React.ReactNode }[] = [
@@ -291,7 +305,7 @@ export function SettingsScreen({
             {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
             {tab === 'local' && <LocalModelTab settings={settings} onChange={onChange} />}
             {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
-            {tab === 'device' && <DeviceControlTab />}
+            {tab === 'device' && <DeviceControlTab onOpenCarMode={onOpenCarMode} />}
             {tab === 'character' && <CharacterTab settings={settings} onChange={onChange} />}
             {tab === 'memory' && <MemoryTab memories={memories} onMemories={onMemories} />}
             {tab === 'data' && (
@@ -2805,7 +2819,161 @@ function LocalModelTab({
 
 /* ---------------- Device control (Jarvis tools) ---------------- */
 
-function DeviceControlTab() {
+
+function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
+  const toast = useToast();
+  const [isDefault, setIsDefault] = useState<boolean | null>(null);
+  const [wake, setWake] = useState<WakeWordStatus | null>(null);
+  const [speaker, setSpeaker] = useState<SpeakerStatus | null>(null);
+  const [auto, setAuto] = useState<AutomationStatus | null>(null);
+  const [routines, setRoutines] = useState<Routine[]>([]);
+  const [fences, setFences] = useState<Geofence[]>([]);
+  const [notifs, setNotifs] = useState<PhoneNotification[]>([]);
+  const [routineName, setRoutineName] = useState('');
+  const [routineCmds, setRoutineCmds] = useState('');
+  const [busy, setBusy] = useState('');
+
+  const refresh = useCallback(async () => {
+    const [d, w, sp, a, r, f] = await Promise.all([
+      isDefaultAssistant().catch(() => null), wakeWordStatus().catch(() => null),
+      speakerStatus().catch(() => null), getAutomationStatus().catch(() => null),
+      listRoutines().catch(() => []), listGeofences().catch(() => []),
+    ]);
+    if (d) setIsDefault(d.isDefault);
+    setWake(w); setSpeaker(sp); setAuto(a); setRoutines(r); setFences(f);
+  }, []);
+  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    const onVis = () => { if (!document.hidden) refresh(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [refresh]);
+
+  const act = async (label: string, fn: () => Promise<string>) => {
+    setBusy(label);
+    try { toast(await fn()); } catch (e: any) { toast(e?.message ?? `${label} failed.`); }
+    setBusy(''); refresh();
+  };
+
+  return (
+    <>
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Default assistant &amp; wake word</h3>
+        <p className={hintCls}>
+          Make Lydia your default assistant so hold-power / corner-swipe opens her, even
+          from the lock screen. Wake word listens on-device for "Hey Lydia" (small model
+          downloads once, ~18 MB) — a persistent notification shows while it listens.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button className={btnGhost} disabled={!!busy} onClick={() => act('Assistant role', async () => {
+            const r = await requestAssistantRole();
+            return r.granted ? 'Lydia is your default assistant.' : 'Pick Lydia in the system dialog / settings.';
+          })}>
+            {isDefault ? 'Lydia is default assistant' : 'Make Lydia default assistant'}
+          </button>
+          <button className={btnGhost} disabled={!!busy} onClick={() => act('Wake word', async () => {
+            if (wake?.running) { setWakeWordWanted(false); await stopWakeWord(); return 'Wake word off.'; }
+            setWakeWordWanted(true);
+            const st = await startWakeWord();
+            return st.lastError ? `Wake word: ${st.lastError}` : 'Listening for "Hey Lydia".';
+          })}>
+            Wake word {wake?.running ? 'on — tap to stop' : 'off — tap to start'}
+          </button>
+        </div>
+        {wake && <p className={hintCls}>Wake word: {wake.state}{wake.downloading ? ` · downloading ${wake.downloadPercent}%` : ''}{wake.lastError ? ` · ${wake.lastError}` : ''}</p>}
+        <h4 className="font-semibold text-sm">Your voiceprint (only your voice)</h4>
+        <p className={hintCls}>
+          Enroll so Lydia can tell your voice from other people/TV. Model downloads once
+          (~40 MB), everything stays on the phone. Convenience gate, not bank security.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button className={btnGhost} disabled={!!busy} onClick={() => act('Enroll', async () => {
+            toast('Speak naturally for 5 seconds…');
+            const r = await enrollSpeaker();
+            return r.enrolled ? 'Voiceprint saved.' : (r.error ?? 'Enrollment needs another try.');
+          })}>{speaker?.enrolled ? 'Re-enroll my voice' : 'Enroll my voice'}</button>
+          {speaker?.enrolled && <>
+            <button className={btnGhost} disabled={!!busy} onClick={() => act('Verify', async () => {
+              toast('Say something for 3 seconds…');
+              const r = await verifySpeaker();
+              return r.quiet ? 'Too quiet — try again closer.' : r.match ? `That\'s you (score ${r.score.toFixed(2)}).` : `Not a match (score ${r.score.toFixed(2)}).`;
+            })}>Test voiceprint</button>
+            <button className={btnGhost} disabled={!!busy} onClick={() => act('Delete', async () => {
+              await deleteSpeakerEnrollment(); return 'Voiceprint deleted.';
+            })}>Delete voiceprint</button>
+          </>}
+        </div>
+      </section>
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Screen control, notifications, routines</h3>
+        {auto?.disclosure && <p className={hintCls}>{auto.disclosure}</p>}
+        <div className="flex flex-wrap gap-2">
+          <button className={btnGhost} onClick={() => openAccessibilitySettings().catch((e:any)=>toast(e?.message??'Failed'))}>
+            Accessibility {auto?.accessibility.enabled ? 'on' : 'off — enable'}
+          </button>
+          <button className={btnGhost} onClick={() => openNotificationSettings().catch((e:any)=>toast(e?.message??'Failed'))}>
+            Notification access {auto?.notifications.granted ? 'on' : 'off — enable'}
+          </button>
+          <button className={btnGhost} onClick={() => act('Kill switch', async () => {
+            await setKillSwitch(!auto?.killSwitch);
+            return !auto?.killSwitch ? 'Kill switch ON — screen control paused.' : 'Kill switch off.';
+          })}>Kill switch {auto?.killSwitch ? 'ON' : 'off'}</button>
+          {onOpenCarMode && <button className={btnGhost} onClick={onOpenCarMode}>Open car mode</button>}
+          <button className={btnGhost} onClick={() => act('Notifications', async () => {
+            const n = await listNotifications({ limit: 10 }); setNotifs(n);
+            return n.length ? `${n.length} recent notifications below.` : 'No notifications captured yet.';
+          })}>Recent notifications</button>
+        </div>
+        {notifs.length > 0 && (
+          <ul className="space-y-1.5">{notifs.map((n) => (
+            <li key={n.key} className="rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200">
+              <span className="font-semibold">{n.appLabel}</span> — {n.title}{n.text ? `: ${n.text}` : ''}
+            </li>))}</ul>
+        )}
+        <h4 className="font-semibold text-sm">Routines</h4>
+        <p className={hintCls}>Name a routine, then one command per line (e.g. "flashlight on", "set a timer for 5 minutes"). Say the name in chat to run it.</p>
+        <input className={inputCls} placeholder="Routine name, e.g. goodnight" value={routineName} onChange={(e)=>setRoutineName(e.target.value)} />
+        <textarea className={inputCls} rows={3} placeholder={'flashlight off\nset an alarm for 7:30 am'} value={routineCmds} onChange={(e)=>setRoutineCmds(e.target.value)} />
+        <button className={btnGhost} disabled={!!busy} onClick={() => act('Routine', async () => {
+          const lines = routineCmds.split('\n').map((l)=>l.trim()).filter(Boolean);
+          const commands = lines.map((l) => parseDeviceCommand(l)?.command);
+          if (!routineName.trim() || commands.some((c)=>!c)) return 'Give it a name and only commands Lydia recognizes.';
+          await saveRoutine({ name: routineName.trim(), trigger: routineName.trim(), commands: commands as any, enabled: true });
+          setRoutineName(''); setRoutineCmds('');
+          return 'Routine saved — say its name in chat.';
+        })}>Save routine</button>
+        {routines.map((r) => (
+          <div key={r.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2">
+            <div className="flex-1 min-w-0 text-sm text-slate-200">{describeRoutine(r)}</div>
+            <button className="shrink-0 rounded-lg border border-red-500/40 text-red-300 px-3 py-1.5 text-sm"
+              onClick={() => act('Delete routine', async () => { await deleteRoutine(r.id); return 'Routine deleted.'; })}>Delete</button>
+          </div>
+        ))}
+        <h4 className="font-semibold text-sm">Location triggers</h4>
+        <p className={hintCls}>Run a routine when you arrive somewhere. Works while the app is alive; first fix never fires.</p>
+        <div className="flex flex-wrap gap-2">
+          <button className={btnGhost} disabled={!!busy || routines.length===0} onClick={() => act('Geofence', async () => {
+            if (!(await requestLocationPermission())) return 'Location permission needed.';
+            const here: any = await checkGeofences();
+            if (here?.latitude == null) return 'No location fix yet — try again outside.';
+            await saveGeofence({ name: 'Here', latitude: here.latitude, longitude: here.longitude, radiusMeters: 150, triggerOn: 'enter', routineId: routines[0].id, enabled: true });
+            return `Arrival trigger set here for routine "${routines[0].name}".`;
+          })}>Trigger first routine when I arrive here</button>
+        </div>
+        {fences.map((f) => (
+          <div key={f.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2">
+            <div className="flex-1 text-sm text-slate-200">{f.name} · {Math.round(f.radiusMeters)} m · {f.triggerOn}</div>
+            <button className="shrink-0 rounded-lg border border-red-500/40 text-red-300 px-3 py-1.5 text-sm"
+              onClick={() => act('Delete trigger', async () => { await deleteGeofence(f.id); return 'Trigger deleted.'; })}>Delete</button>
+          </div>
+        ))}
+      </section>
+    </>
+  );
+}
+
+function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
   const toast = useToast();
   const native = hasDeviceControl();
   const [caps, setCaps] = useState<DeviceCapabilities | null>(null);
@@ -2989,6 +3157,8 @@ function DeviceControlTab() {
           </ul>
         )}
       </section>
+
+      <AssistantAutomationSection onOpenCarMode={onOpenCarMode} />
 
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
         <h3 className="font-bold">Permissions</h3>

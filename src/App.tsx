@@ -30,6 +30,11 @@ import {
   learnSkill,
   recordSkillUse,
 } from './deviceControl';
+import { BrowserPanel } from './BrowserPanel';
+import { browseToolPrompt, extractBrowseCalls, stripBrowseMarkers, nativeBrowseExecutor, getDomSnapshot, formatSnapshotForModel, makeLog, AgentLogEntry, describeBrowseAction, waitForBrowserSettled } from './browserAgent';
+import { getPendingAssist, onAssistLaunch, resumeWakeWord, wakeWordWanted, startWakeWord } from './assistant';
+import { tryRunRoutinePhrase, onRoutineTriggered, handleRoutineTrigger } from './automation';
+import CarMode from './CarMode';
 import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
 import { ensureLocalReady, isNativeApp } from './localModel';
@@ -58,7 +63,7 @@ function buildSystemPrompt(settings: Settings, memories: Memory[]): string {
       : '';
   return `${settings.character.personality}
 
-${deviceToolPrompt()}
+${deviceToolPrompt()}\n\n${browseToolPrompt()}
 
 Memory: when the user asks you to remember something, or shares an important lasting fact about themselves, end your reply with a line like [[REMEMBER: the fact, in third person]]. Only save lasting facts, not small talk. Never mention this marker system.${memoryBlock}`;
 }
@@ -96,6 +101,11 @@ export default function App() {
   const [inCall, setInCall] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<{ command: DeviceCommand; prompt: string } | null>(null);
   const [callEngine, setCallEngine] = useState<'gemini' | 'local'>('local');
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [browserTarget, setBrowserTarget] = useState<{ url?: string; query?: string }>({});
+  const [browserLog, setBrowserLog] = useState<AgentLogEntry[]>([]);
+  const [carModeOpen, setCarModeOpen] = useState(false);
+  const pushBrowserLog = useCallback((e: AgentLogEntry) => setBrowserLog((prev) => [...prev.slice(-99), e]), []);
 
   const abortRef = useRef<AbortController | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -197,6 +207,25 @@ export default function App() {
     };
     getPendingSharedText().then(receive).catch(() => {});
     return onSharedText(receive);
+  }, []);
+
+  // Default-assistant / wake-word launch: open straight into local call.
+  useEffect(() => {
+    let lastAt = 0;
+    const launch = (d: { startLocalCall: boolean; atMs: number } | null) => {
+      if (!d?.startLocalCall || Math.abs(d.atMs - lastAt) < 2000) return;
+      lastAt = d.atMs;
+      setShowSettings(false);
+      setCallEngine('local');
+      setInCall(true);
+    };
+    getPendingAssist().then(launch).catch(() => {});
+    const off = onAssistLaunch(launch);
+    // Geofence-triggered routines run with results as a notice.
+    const offRoutine = onRoutineTriggered((e) => {
+      handleRoutineTrigger(e).then((lines) => { if (lines.length) setNotice(lines.join(' ')); }).catch(() => {});
+    });
+    return () => { off(); offRoutine(); };
   }, []);
 
   // Android app: warm up the on-device brain so the first reply is instant.
@@ -329,6 +358,15 @@ export default function App() {
         }
       };
       const runDeviceCommand = async (command: DeviceCommand) => {
+        if (command.kind === 'search' || command.kind === 'openBrowser') {
+          setBrowserTarget(command.kind === 'search' ? { query: command.query } : {});
+          setBrowserOpen(true);
+          setInput('');
+          appendExchange(command.kind === 'search'
+            ? `Searching for "${command.query}" in my browser — watch me, tap the page to take over.`
+            : 'Opening my browser — tap the page anytime to take over.', 'Browser');
+          return;
+        }
         stopSpeaking();
         setInput('');
         let reply: string;
@@ -359,6 +397,17 @@ export default function App() {
           return;
         }
         setPendingConfirm(null);
+      }
+      // Routines: exact trigger phrase runs its commands instantly.
+      if (hasDeviceControl()) {
+        const routineLines = await tryRunRoutinePhrase(text).catch(() => null);
+        if (routineLines) {
+          stopSpeaking(); setInput('');
+          appendExchange(routineLines.join(' '), 'Routine');
+          const s2 = settingsRef.current;
+          if (s2.replyStyle === 'always' || (viaVoice && s2.replyStyle !== 'never')) await speak(routineLines.join(' '));
+          return;
+        }
       }
       // Learned skill: a phrasing the model solved with tools before
       // now runs instantly, no model call.
@@ -500,23 +549,36 @@ export default function App() {
           return;
         }
         const preferCloud = smart && prefersCloud(route.intent) && localWouldAnswer;
-        const result = await chatWithFallback(
-          s,
-          buildSystemPrompt(s, memoriesRef.current),
-          history.map((m) => ({ role: m.role, content: m.content })),
-          (piece) => {
-            streamed += piece;
-            patchAssistant({ content: stripToolMarkers(extractMemories(streamed).clean) });
-          },
-          (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
-          controller.signal,
-          { preferCloud },
-        );
-        const mem = extractMemories(result.text);
-        const toolRes = hasDeviceControl() ? extractToolCalls(mem.clean) : { clean: mem.clean, calls: [] };
-        const saved = mem.saved;
-        let clean = toolRes.clean;
-        if (toolRes.calls.length > 0) {
+        // Agent loop: the model can call phone tools, see the results,
+        // and call more tools (up to 4 steps) before its final answer.
+        // It figures requests out itself (e.g. list_apps -> pick one ->
+        // open_app) instead of relying on hardcoded phrasings.
+        const loopHistory = history.map((m) => ({ role: m.role, content: m.content }));
+        let result: Awaited<ReturnType<typeof chatWithFallback>> | null = null;
+        let clean = '';
+        let saved: string[] = [];
+        const allToolResults: string[] = [];
+        for (let step = 0; step < 8; step++) {
+          streamed = '';
+          result = await chatWithFallback(
+            s,
+            buildSystemPrompt(s, memoriesRef.current),
+            loopHistory,
+            (piece) => {
+              streamed += piece;
+              patchAssistant({ content: stripBrowseMarkers(stripToolMarkers(extractMemories(streamed).clean)) });
+            },
+            (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
+            controller.signal,
+            { preferCloud },
+          );
+          const mem = extractMemories(result.text);
+          saved = [...saved, ...mem.saved];
+          const toolRes = hasDeviceControl() ? extractToolCalls(mem.clean) : { clean: mem.clean, calls: [] };
+          clean = toolRes.clean;
+          const browse = extractBrowseCalls(clean);
+          clean = browse.clean;
+          if (toolRes.calls.length === 0 && browse.calls.length === 0) break;
           const confirmCall = toolRes.calls.find((c) => c.needsConfirm);
           const runCalls = toolRes.calls.filter((c) => !c.needsConfirm);
           const results: string[] = [];
@@ -524,19 +586,48 @@ export default function App() {
             try { results.push(await executeDeviceCommand(c.command)); }
             catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
           }
-          if (runCalls.length > 0) {
-            // Skill-creator: this phrasing missed the instant parser
-            // and the model solved it with tools — remember it.
-            learnSkill(text, runCalls.map((c) => c.command));
+          for (const action of browse.calls) {
+            setBrowserOpen(true);
+            pushBrowserLog(makeLog('action', describeBrowseAction(action)));
+            try {
+              await nativeBrowseExecutor.execute(action);
+              await waitForBrowserSettled().catch(() => {});
+              const snap = await getDomSnapshot().catch(() => null);
+              results.push(snap ? `Browser snapshot:\n${formatSnapshotForModel(snap)}` : 'Browser action done; page not readable yet.');
+            } catch (e: any) { results.push(e?.message ?? 'Browser action failed.'); }
           }
+          allToolResults.push(...results);
           if (confirmCall) {
             setPendingConfirm({
               command: confirmCall.command,
               prompt: confirmCall.confirmPrompt ?? 'Do it?',
             });
-            results.push(confirmCall.confirmPrompt ?? 'Do it?');
+            allToolResults.push(confirmCall.confirmPrompt ?? 'Do it?');
+            clean = [clean, ...allToolResults].filter(Boolean).join('\n\n');
+            break;
           }
-          clean = [clean, ...results].filter(Boolean).join('\n\n');
+          // Only learn single-step, deterministic skills — a multi-step
+          // solve (list apps, pick random) must re-run the loop next time.
+          if (step === 0 && runCalls.length > 0 && !runCalls.some((c) => c.command.kind === 'listApps')) {
+            learnSkill(text, runCalls.map((c) => c.command));
+          }
+          if (step === 7) {
+            clean = [clean, ...allToolResults].filter(Boolean).join('\n\n');
+            break;
+          }
+          // Feed results back; model continues or answers finally.
+          loopHistory.push({ role: 'assistant', content: clean || '(used phone tools)' });
+          loopHistory.push({
+            role: 'user',
+            content: `Tool results:\n${results.join('\n')}\n\nContinue the original request. Call another tool if needed, otherwise give your final answer in one or two short sentences without tool markers. Do not repeat tool results verbatim unless the user asked for them.`,
+          });
+          patchAssistant({ content: [clean, ...results].filter(Boolean).join('\n\n') });
+        }
+        if (!result) throw new Error('No reply.');
+        if (allToolResults.length > 0 && !clean.includes(allToolResults[0])) {
+          // Final answer already summarizes; keep action confirmations visible
+          // only when the model gave no real answer.
+          if (!clean) clean = allToolResults.join('\n\n');
         }
         const toSave = [...saved];
         if (rememberMatch && toSave.length === 0) {
@@ -750,6 +841,7 @@ export default function App() {
       setActiveChatId(chat.id);
     }
     setNotice('Call ended — transcript saved to this chat.');
+    if (wakeWordWanted()) resumeWakeWord();
   };
 
   const deleteChat = (id: string) => {
@@ -969,6 +1061,16 @@ export default function App() {
         )}
       </div>
 
+      {browserOpen && (
+        <BrowserPanel
+          initialUrl={browserTarget.url}
+          initialQuery={browserTarget.query}
+          log={browserLog}
+          onLog={pushBrowserLog}
+          onClose={() => setBrowserOpen(false)}
+          className="mx-3 mb-2"
+        />
+      )}
       {pendingConfirm && (
         <div className="mx-4 mb-2 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-amber-100 text-sm px-4 py-3 fade-up flex items-center gap-3">
           <span className="flex-1">{pendingConfirm.prompt}</span>
@@ -1134,9 +1236,11 @@ export default function App() {
           onWipe={wipe}
           onImport={importBackup}
           initialTab={settingsTab}
+          onOpenCarMode={() => { setShowSettings(false); setCarModeOpen(true); }}
         />
       )}
 
+      {carModeOpen && <CarMode onExit={() => setCarModeOpen(false)} characterName={settings.character.name} />}
     </div>
   );
 }

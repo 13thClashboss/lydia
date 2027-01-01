@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lydia as default assistant (Phase 2). Referenced from the
+     AssistantService manifest entry via
+     <meta-data android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction" /> -->
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="app.lydia.assistant.AssistantSessionService"
+    android:recognitionService="app.lydia.assistant.AssistantRecognitionService"
+    android:supportsAssist="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="true" />
