@@ -23,6 +23,9 @@ export interface DeviceCapabilities {
 interface DeviceControlPlugin {
   listApps(): Promise<{ apps: InstalledApp[] }>;
   openApp(opts: { name: string }): Promise<{ label: string; packageName: string }>;
+  openRandomApp(): Promise<{ label: string; packageName: string }>;
+  resolveApp(opts: { name: string }): Promise<{ label: string; packageName: string }>;
+  openUrl(opts: { url: string }): Promise<{ url: string }>;
   media(opts: { action: string; percent?: number }): Promise<{ action: string; volumePercent: number }>;
   flashlight(opts: { mode: 'on' | 'off' | 'toggle' }): Promise<{ on: boolean }>;
   setTimer(opts: { seconds: number; label?: string }): Promise<{ seconds: number }>;
@@ -84,10 +87,27 @@ export function onSharedText(cb: (text: string) => void): () => void {
   };
 }
 
+/* ---------------- Default music app ---------------- */
+const DEFAULT_MUSIC_KEY = 'lydia-default-music-app';
+export function getDefaultMusicApp(): string {
+  try { return localStorage.getItem(DEFAULT_MUSIC_KEY) ?? ''; } catch { return ''; }
+}
+export function setDefaultMusicApp(name: string) {
+  try {
+    if (name.trim()) localStorage.setItem(DEFAULT_MUSIC_KEY, name.trim());
+    else localStorage.removeItem(DEFAULT_MUSIC_KEY);
+  } catch { /* storage unavailable */ }
+}
+
 /* ---------------- Command parsing ---------------- */
 
 export type DeviceCommand =
   | { kind: 'openApp'; name: string }
+  | { kind: 'openRandomApp' }
+  | { kind: 'playMusic' }
+  | { kind: 'setDefaultMusicApp'; name: string }
+  | { kind: 'search'; query: string }
+  | { kind: 'openBrowser' }
   | { kind: 'openAppAndPlay'; name: string }
   | { kind: 'media'; action: string; percent?: number }
   | { kind: 'flashlight'; mode: 'on' | 'off' | 'toggle' }
@@ -141,6 +161,31 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
   const lower = text.toLowerCase();
   if (!text || text.includes('?')) return null;
 
+  // Default music app statement: save it, don't open anything.
+  let m0 = text.match(/^(?:my\s+)?default music app is\s+(?:the\s+)?(.+?)(?:\s+app)?$/i) ||
+    text.match(/^set\s+(?:my\s+)?default music app\s+to\s+(?:the\s+)?(.+?)(?:\s+app)?$/i) ||
+    text.match(/^(.+?)\s+is my default music app$/i);
+  if (m0) {
+    const name = m0[1].trim().replace(/\s+not\s+.+$/i, '');
+    if (name && name.split(/\s+/).length <= 4)
+      return { command: { kind: 'setDefaultMusicApp', name }, needsConfirm: false };
+  }
+
+  // Random app: actually pick one.
+  if (/^(?:open|launch|start|pick|choose)\s+(?:a\s+|an\s+|any\s+)?random\s+app$/i.test(text) ||
+      /^surprise me(?:\s+with an app)?$/i.test(text))
+    return { command: { kind: 'openRandomApp' }, needsConfirm: false };
+
+  // Browser search (Phase 4 preview): opens default browser with results.
+  m0 = text.match(/^(?:open\s+(?:my\s+|the\s+)?browser\s+and\s+)?(?:search|google|look up|lookup)\s+(?:for\s+|up\s+)?(.+)$/i) ||
+    text.match(/^open\s+(?:my\s+|the\s+)?browser\s+and\s+search\s+(?:for\s+|up\s+)?(.+)$/i);
+  if (m0) {
+    const query = m0[1].trim().replace(/\s+then\s+(?:fulfil|fulfill).*$/i, '');
+    if (query) return { command: { kind: 'search', query }, needsConfirm: false };
+  }
+  if (/^(?:open|use)\s+(?:my\s+|the\s+|your\s+)?(?:built[- ]in\s+)?browser$/i.test(text))
+    return { command: { kind: 'openBrowser' }, needsConfirm: false };
+
   // Flashlight
   let m = lower.match(/^(?:turn\s+)?(?:the\s+)?(?:flashlight|torch)(?:\s+(on|off))?$/) ||
     lower.match(/^turn\s+(on|off)\s+(?:the\s+)?(?:flashlight|torch)$/);
@@ -176,7 +221,7 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
   if (/^(pause|stop)(?:\s+(?:the\s+)?(?:music|song|track|playback|audio))?$/.test(lower))
     return { command: { kind: 'media', action: lower.startsWith('stop') ? 'stop' : 'pause' }, needsConfirm: false };
   if (/^(play|resume)(?:\s+(?:some\s+|the\s+)?(?:music|song|songs|track|tracks|playback|audio|something|anything))?$/.test(lower))
-    return { command: { kind: 'media', action: 'play' }, needsConfirm: false };
+    return { command: { kind: 'playMusic' }, needsConfirm: false };
   if (/^(next|skip)(?:\s+(?:song|track))?$/.test(lower) || /^skip\s+(?:this|it)$/.test(lower))
     return { command: { kind: 'media', action: 'next' }, needsConfirm: false };
 
@@ -341,6 +386,35 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
       const { label } = await Native.openApp({ name: command.name });
       return `Opening ${label}.`;
     }
+    case 'openRandomApp': {
+      const { label } = await Native.openRandomApp();
+      return `Random pick: opening ${label}.`;
+    }
+    case 'setDefaultMusicApp': {
+      const { label } = await Native.resolveApp({ name: command.name });
+      setDefaultMusicApp(label);
+      return `Got it — ${label} is your default music app now.`;
+    }
+    case 'playMusic': {
+      const def = getDefaultMusicApp();
+      if (def) {
+        const { label } = await Native.openApp({ name: def });
+        await new Promise((r) => setTimeout(r, 1200));
+        await Native.media({ action: 'play' });
+        return `Opening ${label} and playing.`;
+      }
+      await Native.media({ action: 'play' });
+      return 'Playing.';
+    }
+    case 'search': {
+      const url = `https://www.google.com/search?q=${encodeURIComponent(command.query)}`;
+      await Native.openUrl({ url });
+      return `Searching for "${command.query}" in your browser.`;
+    }
+    case 'openBrowser': {
+      await Native.openUrl({ url: 'https://www.google.com' });
+      return 'Opening your browser.';
+    }
     case 'openAppAndPlay': {
       const { label } = await Native.openApp({ name: command.name });
       // Give the app a moment to start its media session, then press play.
@@ -402,6 +476,9 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
 /** Example commands shown in Settings. */
 export const DEVICE_COMMAND_EXAMPLES: string[] = [
   'Open Spotify',
+  'Open a random app',
+  'Play music (uses your default music app)',
+  'Search for Jarvis',
   'Play music on Metrolist',
   'Pause music / Next song / Restart this song',
   'Volume up / Volume to 40%',
@@ -424,9 +501,15 @@ export const DEVICE_COMMAND_EXAMPLES: string[] = [
  * and are never learned.
  */
 
-export const DEVICE_TOOL_PROMPT = `Phone tools: you can control the phone yourself by putting a tool marker anywhere in your reply. The app executes it and shows the user the result. Available tools:
+export function deviceToolPrompt(): string {
+  const def = getDefaultMusicApp();
+  return `Phone tools: you can control the phone yourself by putting a tool marker anywhere in your reply. The app executes it and shows the user the result. Available tools:
 [[TOOL:open_app name=Spotify]]
 [[TOOL:open_app_and_play name=Metrolist]]
+[[TOOL:open_random_app]]
+[[TOOL:play_music]] (opens the user's default music app and plays)
+[[TOOL:search query=jarvis]] (opens the default browser with search results — you CAN browse/search this way, never claim you can't)
+[[TOOL:open_browser]]
 [[TOOL:media action=play]] (actions: play, pause, stop, next, previous, restart, rewind, fastForward, mute, unmute, volumeUp, volumeDown)
 [[TOOL:volume percent=40]]
 [[TOOL:flashlight mode=on]] (on, off, toggle)
@@ -434,7 +517,9 @@ export const DEVICE_TOOL_PROMPT = `Phone tools: you can control the phone yourse
 [[TOOL:alarm hour=7 minute=30]]
 [[TOOL:settings panel=wifi]] (wifi, bluetooth, display, sound, battery, apps, accessibility, notifications, location, date, main)
 [[TOOL:call target=555-1234]] and [[TOOL:text target=555-1234 body=on my way]] (these ask the user to confirm first)
-Rules: when the user asks for a phone action, emit the matching tool marker instead of explaining or refusing — never claim you cannot control apps or music. Keep your visible reply to one short sentence; the app adds the result. Only emit tools the user actually asked for. Note: restart/replay sends the previous-track key (most players restart the song); exact in-song seeking is not available yet.`;
+Rules: when the user asks for a phone action, emit the matching tool marker instead of explaining or refusing — never claim you cannot control apps, music, or the browser. Never assume Spotify or any music app — use play_music or the user's stated default. Keep your visible reply to one short sentence; the app adds the result. Only emit tools the user actually asked for. Note: restart/replay sends the previous-track key (most players restart the song); exact in-song seeking is not available yet.${def ? ` The user's default music app is ${def} — use it for music requests, never Spotify unless they ask.` : ' No default music app is set yet; if they name one, remember it.'}`;
+}
+export const DEVICE_TOOL_PROMPT = deviceToolPrompt();
 
 const TOOL_MARKER = /\[\[TOOL:([a-z_]+)((?:\s+[a-zA-Z]+=[^\]]*?)?)\]\]/g;
 
@@ -450,6 +535,14 @@ function toolToCommand(name: string, a: Record<string, string>): ParsedCommand |
   switch (name) {
     case 'open_app':
       return a.name ? { command: { kind: 'openApp', name: a.name }, needsConfirm: false } : null;
+    case 'open_random_app':
+      return { command: { kind: 'openRandomApp' }, needsConfirm: false };
+    case 'play_music':
+      return { command: { kind: 'playMusic' }, needsConfirm: false };
+    case 'search':
+      return a.query ? { command: { kind: 'search', query: a.query }, needsConfirm: false } : null;
+    case 'open_browser':
+      return { command: { kind: 'openBrowser' }, needsConfirm: false };
     case 'open_app_and_play':
       return a.name ? { command: { kind: 'openAppAndPlay', name: a.name }, needsConfirm: false } : null;
     case 'media': {
@@ -583,6 +676,11 @@ export function deleteLearnedSkill(id: string) {
 export function describeCommand(c: DeviceCommand): string {
   switch (c.kind) {
     case 'openApp': return `Open ${c.name}`;
+    case 'openRandomApp': return 'Open a random app';
+    case 'playMusic': return 'Play music (default app)';
+    case 'setDefaultMusicApp': return `Default music app: ${c.name}`;
+    case 'search': return `Search: ${c.query}`;
+    case 'openBrowser': return 'Open browser';
     case 'openAppAndPlay': return `Open ${c.name} and play`;
     case 'media': return c.action === 'setVolume' ? `Volume to ${c.percent}%` : `Media: ${c.action}`;
     case 'flashlight': return `Flashlight ${c.mode}`;

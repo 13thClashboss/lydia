@@ -87,6 +87,8 @@ import {
   loadLearnedSkills,
   deleteLearnedSkill,
   describeCommand,
+  getDefaultMusicApp,
+  setDefaultMusicApp,
 } from './deviceControl';
 
 const inputCls =
@@ -2811,6 +2813,7 @@ function DeviceControlTab() {
   const [showApps, setShowApps] = useState(false);
   const [appFilter, setAppFilter] = useState('');
   const [skills, setSkills] = useState<LearnedSkill[]>(() => loadLearnedSkills());
+  const [defaultMusic, setDefaultMusic] = useState<string>(() => getDefaultMusicApp());
 
   const refresh = useCallback(async () => {
     setCaps(await getDeviceCapabilities());
@@ -2930,6 +2933,29 @@ function DeviceControlTab() {
             flashlight {caps.hasFlashlight ? (caps.flashlightOn ? 'on' : 'off') : 'not available'}
           </p>
         )}
+      </section>
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Default music app</h3>
+        <p className={hintCls}>
+          "Play music" opens this app and presses play. Lydia never assumes Spotify —
+          she uses what you pick here, or you can just tell her "my default music app is
+          Metrolist" in chat.
+        </p>
+        <select
+          className={inputCls}
+          value={defaultMusic}
+          onChange={(e) => {
+            setDefaultMusic(e.target.value);
+            setDefaultMusicApp(e.target.value);
+            toast(e.target.value ? `Default music app: ${e.target.value}` : 'Default music app cleared.');
+          }}
+        >
+          <option value="">None — just press play</option>
+          {apps.map((a) => (
+            <option key={a.packageName} value={a.label}>{a.label}</option>
+          ))}
+        </select>
       </section>
 
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">

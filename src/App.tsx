@@ -23,7 +23,7 @@ import {
   hasDeviceControl,
   onSharedText,
   parseDeviceCommand,
-  DEVICE_TOOL_PROMPT,
+  deviceToolPrompt,
   extractToolCalls,
   stripToolMarkers,
   matchLearnedSkill,
@@ -58,7 +58,7 @@ function buildSystemPrompt(settings: Settings, memories: Memory[]): string {
       : '';
   return `${settings.character.personality}
 
-${DEVICE_TOOL_PROMPT}
+${deviceToolPrompt()}
 
 Memory: when the user asks you to remember something, or shares an important lasting fact about themselves, end your reply with a line like [[REMEMBER: the fact, in third person]]. Only save lasting facts, not small talk. Never mention this marker system.${memoryBlock}`;
 }

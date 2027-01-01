@@ -111,6 +111,79 @@ class DeviceControlPlugin : Plugin() {
         }
     }
 
+    /** Closest label matches for a failed lookup, best first. */
+    private fun suggestions(query: String): List<String> {
+        val q = normalize(query)
+        if (q.isEmpty()) return emptyList()
+        fun lev(a: String, b: String): Int {
+            val dp = IntArray(b.length + 1) { it }
+            for (i in 1..a.length) {
+                var prev = dp[0]; dp[0] = i
+                for (j in 1..b.length) {
+                    val tmp = dp[j]
+                    dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + if (a[i - 1] == b[j - 1]) 0 else 1)
+                    prev = tmp
+                }
+            }
+            return dp[b.length]
+        }
+        return launcherApps()
+            .map { app ->
+                val label = normalize(app.label)
+                val score = when {
+                    label.contains(q) || q.contains(label) -> 0
+                    label.split(" ").any { it.startsWith(q) || q.startsWith(it) } -> 1
+                    else -> 2 + lev(q, label)
+                }
+                app.label to score
+            }
+            .sortedBy { it.second }
+            .take(3)
+            .map { it.first }
+    }
+
+    private fun noMatchMessage(name: String): String {
+        val close = suggestions(name)
+        return if (close.isEmpty()) "No app matching \"$name\" found on this phone."
+        else "No app matching \"$name\" found. Closest matches: ${close.joinToString(", ")}. Say one of those, or check Settings, Device control for the full list."
+    }
+
+    @PluginMethod
+    fun resolveApp(call: PluginCall) {
+        val name = call.getString("name").orEmpty()
+        val app = matchApp(name)
+        if (app == null) return call.reject(noMatchMessage(name))
+        call.resolve(JSObject().put("label", app.label).put("packageName", app.packageName))
+    }
+
+    @PluginMethod
+    fun openRandomApp(call: PluginCall) {
+        val apps = launcherApps() // already excludes Lydia itself
+        if (apps.isEmpty()) return call.reject("No launchable apps found.")
+        val app = apps.random()
+        val launch = context.packageManager.getLaunchIntentForPackage(app.packageName)
+            ?: return call.reject("${app.label} can't be opened directly.")
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(launch)
+        call.resolve(JSObject().put("label", app.label).put("packageName", app.packageName))
+    }
+
+    @PluginMethod
+    fun openUrl(call: PluginCall) {
+        val url = call.getString("url").orEmpty()
+        if (!url.startsWith("http://") && !url.startsWith("https://"))
+            return call.reject("Only web links can be opened.")
+        try {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            call.resolve(JSObject().put("url", url))
+        } catch (e: Exception) {
+            call.reject("No browser app found on this phone.")
+        }
+    }
+
     @PluginMethod
     fun openApp(call: PluginCall) {
         val name = call.getString("name").orEmpty()
@@ -121,7 +194,7 @@ class DeviceControlPlugin : Plugin() {
             matchApp(name)
         }
         if (app == null) {
-            call.reject("No app matching \"$name\" found on this phone.")
+            call.reject(noMatchMessage(name))
             return
         }
         val launch = context.packageManager.getLaunchIntentForPackage(app.packageName)
