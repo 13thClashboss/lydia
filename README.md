@@ -74,9 +74,33 @@ record or import 5–30s of a voice you have permission to use, with the
 exact transcript typed in; the audio stays on the phone) neural TTS
 models via sherpa-onnx. They run on
 the phone: free, unlimited, offline, no quota. Any can sit anywhere in the
-voice-out fallback chain. **Local call mode** (same settings tab) is a
-turn-based free call: device listening → chat brain (on-device model
-first) → local/device voice, tap the orb to interrupt.
+voice-out fallback chain. **Local call mode** keeps device recognition active during speech.
+Speak to interrupt, or tap the orb. Overlap and echo rejection depend on
+the installed recognizer and audio route.
+
+## Galaxy S25+ setup and verification
+
+1. Grant microphone and notification access. Pick Lydia under Settings →
+   Apps → Choose default apps → Digital assistant app. Set Advanced features →
+   Side button → Long press to Digital assistant. Check that a long press over
+   another app opens a listening panel and dismissal returns to that app.
+2. Under Device control enroll your voice and enable wake detection. Try
+   “Hey Lydia” and “Lydia” twice each, then try a different speaker. Adjust
+   sensitivity and repeat with the display locked. Android may require unlock
+   to proceed. Voice matching can make mistakes and does not replace a PIN.
+3. Interrupt a spoken answer mid-sentence. Switch apps, remove the launcher
+   from Recents and speak again. End from the call notification. Verify wake
+   detection resumes. Force stop, process death and vendor battery restrictions
+   can interrupt calls and wake detection.
+4. Check app opening, media, timers and browser control. Decline a call or
+   text confirmation and check that nothing was sent. Review screen and
+   notification access before enabling them. Configured fallback models can
+   receive tool results after approval.
+
+For offline regression tests start Vite on port 5180 and run the three
+Python scripts in scripts/ ending in smoke.py with Playwright and Chromium.
+These simulate providers and Android bridges. Run Android unit tests with
+Gradle using :app:testDebugUnitTest.
 
 ## Defaults (Dec 2026, all editable in Settings)
 
@@ -107,7 +131,7 @@ first) → local/device voice, tap the orb to interrupt.
 - `src/types.ts` — shared types, model/voice catalogs, provider presets, defaults
 - `src/localModel.ts` — bridge to the native on-device model plugin (Android)
 - `src/LiveCall.tsx` — Gemini Live voice-call mode
-- `src/LocalCall.tsx` — free turn-based local call mode
+- `src/LocalCall.tsx` — local calls with speech interruption
 - `src/localTts.ts` — bridge to the native Kokoro/Piper/Supertonic/ZipVoice voice plugin (Android)
 - `android/` — Capacitor Android app; `LocalModelPlugin.kt` is the LiteRT-LM
   native plugin (download/load/stream chat)
@@ -140,8 +164,8 @@ Choose Lydia in Android. If the power button still opens the power menu,
 select **Digital assistant** in the phone's long-press or side-button settings.
 Some phones only provide a corner swipe or a Home gesture.
 
-On an unlocked phone, invoke the assistant over another app. Type or tap the
-mic, then close with Back, the X, or a tap outside. Verify the original app
+On an unlocked phone, invoke the assistant over another app. Speak immediately or use the
+keyboard, then close with Back, the X, or a tap outside. Verify the original app
 returns and the conversation is in Lydia's chat history. Repeat after opening
 Lydia from the launcher. The launcher should still show the full app.
 The panel shares the existing chat provider and voice settings.

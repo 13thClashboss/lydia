@@ -1,4 +1,5 @@
 package app.lydia.assistant
+import kotlin.math.sqrt
 
 import android.Manifest
 import android.app.Activity
@@ -23,8 +24,6 @@ import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import com.getcapacitor.annotation.PermissionCallback
-import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
-import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -35,29 +34,7 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
-import kotlin.math.sqrt
 
-/**
- * Phase 2+3 bridge ("Assistant" plugin):
- *
- *  - Default-assistant role: isDefaultAssistant / requestAssistantRole
- *    (RoleManager ROLE_ASSISTANT, settings-screen fallback).
- *  - Assist launches: `assistLaunch` event + getPendingAssist() — fired
- *    when the system assist gesture or "Hey Lydia" opens the app, so JS
- *    can jump straight into a local call.
- *  - Wake word: startWakeWord (downloads the ~17.6 MB KWS model on first
- *    use) / stopWakeWord / pauseWakeWord / resumeWakeWord / wakeWordStatus.
- *  - Speaker enrollment/verification (Phase 3 voiceprint): enrollSpeaker
- *    records ~3 s natively, computes a sherpa-onnx speaker embedding
- *    (3D-Speaker ERes2Net, ~39.6 MB model downloaded on demand), stores
- *    embedding + WAV in app-private storage; verifySpeaker records again
- *    and cosine-compares. If the model can't download, the WAV is still
- *    stored and the result says so honestly (enrolled=false) — no crash,
- *    no fake voiceprint.
- *
- * Integrator: registerPlugin(AssistantPlugin.class) in MainActivity and
- * declare the services/permissions — see /tmp/phase23-notes.md.
- */
 @CapacitorPlugin(
     name = "Assistant",
     permissions = [
@@ -69,68 +46,51 @@ class AssistantPlugin : Plugin() {
     /** Serializes mic + model work: enrollment, verification, downloads. */
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
-    private var pendingAssist: JSObject? = null
-
     @Volatile private var speakerDownloading = false
     @Volatile private var speakerDownloadPercent = 0
 
-    override fun load() {
-        super.load()
-        if (activity is AssistantPanelActivity) return
-        activity?.intent?.let { captureAssist(it) }
-        AssistantLaunch.consumePending()?.let { recordPending(it) }
+    @PluginMethod
+    fun launchCall(call: PluginCall) {
+        if (getPermissionState("microphone") != com.getcapacitor.PermissionState.GRANTED)
+            requestPermissionForAlias("microphone", call, "callMicPermission")
+        else callMicPermission(call)
     }
 
-    override fun handleOnNewIntent(intent: Intent) {
-        super.handleOnNewIntent(intent)
-        if (activity is AssistantPanelActivity) return
-        captureAssist(intent)
-        AssistantLaunch.consumePending()?.let { recordPending(it) }
+    @PermissionCallback
+    fun callMicPermission(call: PluginCall) {
+        if (getPermissionState("microphone") != com.getcapacitor.PermissionState.GRANTED)
+            return call.reject("Allow microphone access to make a voice call.")
+        activity.runOnUiThread {
+            try {
+                activity.startActivity(CallActivity.intent(activity, call.getString("engine") ?: "local"))
+                call.resolve()
+            } catch (e: RuntimeException) { call.reject("Could not start the voice call.", e) }
+        }
+    }
+
+    @PluginMethod
+    fun speaker(call: PluginCall) {
+        val owner = activity as? CallActivity ?: return call.reject("Open a call first.")
+        if (owner.speaker(call.getBoolean("enabled") == true)) call.resolve()
+        else call.reject("Audio output unavailable.")
+    }
+
+    @PluginMethod
+    fun unlock(call: PluginCall) {
+        val manager = activity.getSystemService(android.app.KeyguardManager::class.java)
+        if (!manager.isDeviceLocked) return call.resolve()
+        activity.runOnUiThread {
+            manager.requestDismissKeyguard(activity, object : android.app.KeyguardManager.KeyguardDismissCallback() {
+                override fun onDismissSucceeded() = call.resolve()
+                override fun onDismissCancelled() = call.reject("Unlock to continue.")
+                override fun onDismissError() = call.reject("Unlock to continue.")
+            })
+        }
     }
 
     override fun handleOnDestroy() {
         ioExecutor.shutdownNow()
         super.handleOnDestroy()
-    }
-
-    // ------------------------------------------------------------------
-    // Assist launches
-    // ------------------------------------------------------------------
-
-    private fun captureAssist(intent: Intent) {
-        val isAssist = intent.getBooleanExtra(AssistantLaunch.EXTRA_ASSIST, false) ||
-            intent.action == Intent.ACTION_ASSIST ||
-            intent.action == Intent.ACTION_VOICE_COMMAND
-        if (!isAssist) return
-        recordPending(
-            AssistantLaunch.Pending(
-                source = intent.getStringExtra(AssistantLaunch.EXTRA_SOURCE)
-                    ?: AssistantLaunch.SOURCE_VOICE_INTERACTION,
-                keyword = intent.getStringExtra(AssistantLaunch.EXTRA_KEYWORD),
-                startLocalCall = intent.getBooleanExtra(
-                    AssistantLaunch.EXTRA_START_LOCAL_CALL, true
-                ),
-                atMs = System.currentTimeMillis(),
-            )
-        )
-    }
-
-    private fun recordPending(p: AssistantLaunch.Pending) {
-        val data = JSObject()
-            .put("source", p.source)
-            .put("keyword", p.keyword ?: "")
-            .put("startLocalCall", p.startLocalCall)
-            .put("atMs", p.atMs)
-        pendingAssist = data
-        notifyListeners("assistLaunch", data, true)
-    }
-
-    /** JS calls this on startup/foreground; returns {source:""} if none. */
-    @PluginMethod
-    fun getPendingAssist(call: PluginCall) {
-        val data = pendingAssist
-        pendingAssist = null
-        call.resolve(data ?: JSObject().put("source", ""))
     }
 
     // ------------------------------------------------------------------
@@ -247,6 +207,7 @@ class AssistantPlugin : Plugin() {
     // ------------------------------------------------------------------
 
     private fun wakeStatus(): JSObject = JSObject()
+        .put("sensitivity", WakeWordService.sensitivity(context))
         .put("running", WakeWordService.isRunning())
         .put("paused", WakeWordService.isPaused())
         .put("state", WakeWordService.state)
@@ -262,6 +223,13 @@ class AssistantPlugin : Plugin() {
             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
         )
+
+    @PluginMethod
+    fun setSensitivity(call: PluginCall) {
+        val value = call.getInt("value") ?: return call.reject("Missing sensitivity.")
+        context.getSharedPreferences("wake", 0).edit().putInt("sensitivity", value.coerceIn(0, 100)).apply()
+        call.resolve(wakeStatus())
+    }
 
     @PluginMethod
     fun wakeWordStatus(call: PluginCall) {
@@ -316,6 +284,10 @@ class AssistantPlugin : Plugin() {
     }
 
     private fun startWakeWordInternal(call: PluginCall) {
+        if (readEnrollment() == null || !speakerModelReady()) {
+            call.reject("Enroll your voice before turning on wake detection.")
+            return
+        }
         val downloadIfMissing = call.getBoolean("downloadIfMissing", true) ?: true
         requestNotificationPermission(activity)
         ioExecutor.execute {
@@ -512,7 +484,7 @@ class AssistantPlugin : Plugin() {
                     )
                     return@execute
                 }
-                val embedding = computeEmbedding(samples)
+                val embedding = WakeVoice.computeEmbedding(speakerModelFile(), samples)
                 val json = JSONObject()
                     .put("name", name)
                     .put("dim", embedding.size)
@@ -598,8 +570,8 @@ class AssistantPlugin : Plugin() {
                     )
                     return@execute
                 }
-                val probe = computeEmbedding(samples)
-                val score = cosine(enrolled, probe)
+                val probe = WakeVoice.computeEmbedding(speakerModelFile(), samples)
+                val score = WakeVoice.cosine(enrolled, probe)
                 call.resolve(
                     JSObject()
                         .put("match", score >= threshold)
@@ -616,6 +588,7 @@ class AssistantPlugin : Plugin() {
     @PluginMethod
     fun deleteSpeakerEnrollment(call: PluginCall) {
         ioExecutor.execute {
+            WakeWordService.stop(context)
             enrollmentFile().delete()
             enrollWavFile().delete()
             call.resolve(JSObject().put("enrolled", false))
@@ -673,50 +646,6 @@ class AssistantPlugin : Plugin() {
             try { recorder.stop() } catch (_: Exception) {}
             recorder.release()
         }
-    }
-
-    private fun computeEmbedding(samples: FloatArray): FloatArray {
-        val extractor = SpeakerEmbeddingExtractor(
-            assetManager = null,
-            config = SpeakerEmbeddingExtractorConfig(
-                model = speakerModelFile().absolutePath,
-                numThreads = 2,
-                debug = false,
-            ),
-        )
-        val stream = extractor.createStream()
-        try {
-            stream.acceptWaveform(samples, SAMPLE_RATE)
-            stream.inputFinished()
-            if (!extractor.isReady(stream)) {
-                throw IllegalStateException(
-                    "Recording was too short to compute a voiceprint."
-                )
-            }
-            val embedding = extractor.compute(stream)
-            if (embedding.isEmpty()) {
-                throw IllegalStateException("Voiceprint computation returned nothing.")
-            }
-            return embedding
-        } finally {
-            try { stream.release() } catch (_: Exception) {}
-            try { extractor.release() } catch (_: Exception) {}
-        }
-    }
-
-    private fun cosine(a: FloatArray, b: FloatArray): Double {
-        val n = minOf(a.size, b.size)
-        if (n == 0) return 0.0
-        var dot = 0.0
-        var normA = 0.0
-        var normB = 0.0
-        for (i in 0 until n) {
-            dot += a[i].toDouble() * b[i]
-            normA += a[i].toDouble() * a[i]
-            normB += b[i].toDouble() * b[i]
-        }
-        if (normA <= 0 || normB <= 0) return 0.0
-        return dot / (sqrt(normA) * sqrt(normB))
     }
 
     private fun rmsOf(samples: FloatArray): Double {
@@ -859,12 +788,11 @@ class AssistantPlugin : Plugin() {
         const val TAG = "LydiaAssistant"
         const val SAMPLE_RATE = 16000
         const val QUIET_RMS = 0.005
-        const val DEFAULT_THRESHOLD = 0.5
+        const val DEFAULT_THRESHOLD = WakeVoice.MATCH
 
         // 3D-Speaker ERes2Net base (512-dim embedding, 16 kHz). Note the
         // upstream release tag really is spelled "speaker-recongition".
-        const val SPEAKER_MODEL_NAME =
-            "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+        const val SPEAKER_MODEL_NAME = WakeVoice.MODEL
         const val SPEAKER_MODEL_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/" +
                 "speaker-recongition-models/" + SPEAKER_MODEL_NAME

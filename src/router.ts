@@ -10,7 +10,7 @@
  * picture" said out loud routes to image AND still gets a spoken reply.
  */
 
-export type Intent = 'chat' | 'coding' | 'reasoning' | 'image' | 'voice';
+export type Intent = 'chat' | 'coding' | 'reasoning' | 'image' | 'voice' | 'search';
 
 export interface RouteDecision {
   intent: Intent;
@@ -47,6 +47,8 @@ export function classifyIntent(text: string, viaVoice = false): RouteDecision {
   const t = text.trim();
   if (IMAGE_PATTERNS.some((re) => re.test(t)))
     return { intent: 'image', reason: 'asks for a picture' };
+  if (/\b(search (the )?(web|internet)|look up|latest news|current weather|find sources|browse (the )?web)\b/i.test(t))
+    return { intent: 'search', reason: 'needs current information' };
   if (CODING_PATTERNS.some((re) => re.test(t)))
     return { intent: 'coding', reason: 'looks like coding' };
   const words = t.split(/\s+/).filter(Boolean).length;
@@ -64,4 +66,4 @@ export function classifyIntent(text: string, viaVoice = false): RouteDecision {
 
 /** True when this intent should skip the small on-device model for a cloud brain. */
 export const prefersCloud = (intent: Intent): boolean =>
-  intent === 'coding' || intent === 'reasoning';
+  intent === 'coding' || intent === 'reasoning' || intent === 'search';

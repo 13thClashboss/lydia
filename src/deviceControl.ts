@@ -567,6 +567,10 @@ function parseToolArgs(raw: string): Record<string, string> {
 
 function toolToCommand(name: string, a: Record<string, string>): ParsedCommand | null {
   switch (name) {
+    case 'utility': {
+      const request = parseUtility(a.request ?? '');
+      return request ? { command: { kind:'utility', request }, needsConfirm:false } : null;
+    }
     case 'open_app':
       return a.name ? { command: { kind: 'openApp', name: a.name }, needsConfirm: false } : null;
     case 'open_random_app':

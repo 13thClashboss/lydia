@@ -36,8 +36,8 @@ import {
 import { isIos, useInstallPrompt } from './pwa';
 import {
   ArrowLeftIcon, ArrowUpRightIcon, BrainIcon, CheckIcon, CpuIcon, DatabaseIcon,
-  DownloadIcon, EyeIcon, GripIcon, KeyIcon, MessageIcon, MicIcon, PlayIcon,
-  PlugIcon, PlusIcon, SlidersIcon, SmartphoneIcon, SparklesIcon, StopIcon,
+  DownloadIcon, GripIcon, KeyIcon, MessageIcon, MicIcon, PlayIcon,
+  PlugIcon, PlusIcon, SlidersIcon, SmartphoneIcon, StopIcon,
   UserIcon, VolumeIcon, XIcon,
 } from './icons';
 import {
@@ -93,7 +93,7 @@ import {
 import {
   isDefaultAssistant, requestAssistantRole, wakeWordStatus, startWakeWord, stopWakeWord,
   speakerStatus, enrollSpeaker, verifySpeaker, deleteSpeakerEnrollment,
-  wakeWordWanted, setWakeWordWanted, WakeWordStatus, SpeakerStatus,
+  setSensitivity, WakeWordStatus, SpeakerStatus,
 } from './assistant';
 import {
   getAutomationStatus, openAccessibilitySettings, openNotificationSettings, setKillSwitch,
@@ -104,13 +104,13 @@ import {
 import { parseDeviceCommand } from './deviceControl';
 
 const inputCls =
-  'w-full rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5 text-[15px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-400/70';
-const labelCls = 'block text-sm font-semibold text-slate-200 mb-1';
-const hintCls = 'text-[13px] text-slate-400 leading-snug';
+  'w-full rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5 text-[15px] text-neutral-100 placeholder:text-neutral-500 outline-none focus:border-neutral-400/70';
+const labelCls = 'block text-sm font-semibold text-neutral-200 mb-1';
+const hintCls = 'text-[13px] text-neutral-400 leading-snug';
 const btnPrimary =
-  'rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-semibold px-4 py-2.5 disabled:opacity-50';
+  'rounded-xl bg-neutral-600 hover:bg-neutral-500 active:bg-neutral-700 text-white font-semibold px-4 py-2.5 disabled:opacity-50';
 const btnGhost =
-  'rounded-xl border border-blue-500/30 text-slate-200 hover:bg-blue-500/10 px-4 py-2.5 font-medium disabled:opacity-50';
+  'rounded-xl border border-neutral-500/30 text-neutral-200 hover:bg-neutral-500/10 px-4 py-2.5 font-medium disabled:opacity-50';
 
 /* ---------------- Toast ("Added Kilo Gateway") ---------------- */
 
@@ -132,7 +132,7 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
         <div
           key={toast.id}
           role="status"
-          className="fade-up fixed left-1/2 -translate-x-1/2 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[70] max-w-[92vw] rounded-full bg-emerald-600 text-white font-semibold text-sm px-5 py-3 shadow-lg shadow-emerald-950/50 text-center inline-flex items-center gap-2"
+          className="fade-up fixed left-1/2 -translate-x-1/2 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[70] max-w-[92vw] rounded-full bg-neutral-600 text-white font-semibold text-sm px-5 py-3 shadow-lg shadow-neutral-950/50 text-center inline-flex items-center gap-2"
         >
           <CheckIcon size={16} className="shrink-0" /> {toast.msg}
         </div>
@@ -145,7 +145,7 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
 function GetKeyLink({ url, label = 'Get API key' }: { url: string; label?: string }) {
   return (
     <a
-      className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-200 text-sm font-semibold px-3.5 py-1.5 hover:bg-sky-500/25"
+      className="inline-flex items-center gap-1 rounded-full bg-neutral-500/15 border border-neutral-400/40 text-neutral-200 text-sm font-semibold px-3.5 py-1.5 hover:bg-neutral-500/25"
       href={url}
       target="_blank"
       rel="noreferrer"
@@ -212,13 +212,13 @@ class TabErrorBoundary extends Component<
   render() {
     if (this.state.error) {
       return (
-        <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-4">
-          <h3 className="font-bold text-red-200">{this.props.label} hit a snag</h3>
+        <div className="rounded-2xl bg-neutral-500/10 border border-neutral-500/30 p-4">
+          <h3 className="font-bold text-neutral-200">{this.props.label} hit a snag</h3>
           <p className={hintCls + ' mt-1'}>
             This page failed to load, but your chats and other settings are fine. Try another
             tab, or close and reopen Settings. If it keeps happening, screenshot this message.
           </p>
-          <p className="mt-2 text-xs text-red-300/80 break-words">
+          <p className="mt-2 text-xs text-neutral-300/80 break-words">
             {String(this.state.error?.message ?? this.state.error)}
           </p>
           <button
@@ -272,11 +272,11 @@ export function SettingsScreen({
   ];
   return (
     <ToastProvider>
-    <div className="fixed inset-0 z-40 bg-night-950/95 backdrop-blur flex flex-col">
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-blue-500/20 pt-[max(0.75rem,env(safe-area-inset-top))]">
+    <div className="settings-sheet fixed inset-0 z-40 flex flex-col">
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-neutral-500/20 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <button
           onClick={onClose}
-          className="rounded-full border border-blue-500/30 w-9 h-9 grid place-items-center text-slate-200 hover:bg-blue-500/10 transition-colors"
+          className="rounded-full border border-neutral-500/30 w-9 h-9 grid place-items-center text-neutral-200 hover:bg-neutral-500/10 transition-colors"
           aria-label="Back to chat"
         >
           <ArrowLeftIcon size={18} />
@@ -299,8 +299,8 @@ export function SettingsScreen({
             className={
               'whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold border inline-flex items-center gap-1.5 transition-colors ' +
               (tab === t.id
-                ? 'bg-blue-600 border-blue-500 text-white'
-                : 'border-blue-500/30 text-slate-300')
+                ? 'bg-neutral-600 border-neutral-500 text-white'
+                : 'border-neutral-500/30 text-neutral-300')
             }
           >
             {t.icon} {t.label}
@@ -404,7 +404,7 @@ function ProvidersTab({
         to a backup if one hits its limit, so you never have to switch by hand.
         Keys are stored only on this device.
       </p>
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
         <h3 className="font-bold">Add a free provider (one tap)</h3>
         <p className={hintCls + ' mt-1'}>
           Adds it as a backup brain. Then paste its key below if it needs one
@@ -414,10 +414,10 @@ function ProvidersTab({
           {(() => {
             const added = settings.providers.some((p) => p.type === 'gemini');
             return (
-              <div className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2.5 min-w-0">
                 <span className="flex-1 min-w-[140px] font-medium text-[15px] break-words">
                   Gemini (free tier)
-                  {added && <span className="text-emerald-300 text-sm font-semibold inline-flex items-center gap-1"> · Added <CheckIcon size={14} /></span>}
+                  {added && <span className="text-neutral-300 text-sm font-semibold inline-flex items-center gap-1"> · Added <CheckIcon size={14} /></span>}
                 </span>
                 <GetKeyLink url={GEMINI_KEY_URL} />
                 <button
@@ -436,11 +436,11 @@ function ProvidersTab({
             return (
               <div
                 key={preset.name}
-                className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2.5 min-w-0"
+                className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2.5 min-w-0"
               >
                 <span className="flex-1 min-w-[140px] font-medium text-[15px] break-words">
                   {preset.name}
-                  {added && <span className="text-emerald-300 text-sm font-semibold inline-flex items-center gap-1"> · Added <CheckIcon size={14} /></span>}
+                  {added && <span className="text-neutral-300 text-sm font-semibold inline-flex items-center gap-1"> · Added <CheckIcon size={14} /></span>}
                 </span>
                 {preset.keyUrl && <GetKeyLink url={preset.keyUrl} />}
                 <button
@@ -507,20 +507,20 @@ function ProviderCard({
 
   const keyUrl = keyUrlForProvider(provider);
   return (
-    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3 min-w-0 overflow-hidden">
+    <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3 min-w-0 overflow-hidden">
       <div className="flex items-center gap-2 min-w-0">
-        <span className="shrink-0 text-xs font-bold uppercase tracking-wide rounded-full bg-blue-600/25 text-sky-200 px-2.5 py-1">
+        <span className="shrink-0 text-xs font-bold uppercase tracking-wide rounded-full bg-neutral-600/25 text-neutral-200 px-2.5 py-1">
           {provider.type === 'gemini' ? 'Gemini' : 'OpenAI-style'}
         </span>
         <input
-          className="flex-1 min-w-0 bg-transparent font-bold text-[16px] outline-none border-b border-transparent focus:border-sky-400/60 px-1 py-0.5"
+          className="flex-1 min-w-0 bg-transparent font-bold text-[16px] outline-none border-b border-transparent focus:border-neutral-400/60 px-1 py-0.5"
           value={provider.name}
           onChange={(e) => onUpdate({ name: e.target.value })}
           aria-label="Provider name"
         />
         {canRemove && (
           <button
-            className="shrink-0 text-red-300 text-sm font-medium px-2 py-1 rounded-lg border border-red-500/30"
+            className="shrink-0 text-neutral-300 text-sm font-medium px-2 py-1 rounded-lg border border-neutral-500/30"
             onClick={() => {
               if (confirm(`Remove ${provider.name}? Its key will be deleted from this device.`)) onRemove();
             }}
@@ -580,7 +580,7 @@ function ProviderCard({
           {testState === 'testing' ? 'Testing…' : 'Test connection'}
         </button>
         {testMsg && (
-          <span className={'text-sm break-words min-w-0 ' + (testState === 'ok' ? 'text-emerald-300' : testState === 'error' ? 'text-red-300' : 'text-slate-300')}>
+          <span className={'text-sm break-words min-w-0 ' + (testState === 'ok' ? 'text-neutral-300' : testState === 'error' ? 'text-neutral-300' : 'text-neutral-300')}>
             {testMsg}
           </span>
         )}
@@ -654,7 +654,7 @@ function LaneChain({
   };
 
   return (
-    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 min-w-0">
+    <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 min-w-0">
       <h3 className="font-bold">{title}</h3>
       <p className={hintCls + ' mt-1'}>{explain}</p>
       <p className={hintCls + ' mt-1 flex items-center gap-1.5'}>Hold the <GripIcon size={14} className="inline shrink-0" /> handle and drag to reorder — top is tried first.</p>
@@ -678,8 +678,8 @@ function LaneChain({
               className={
                 'rounded-xl bg-night-900 border p-2.5 min-w-0 ' +
                 (isDragged
-                  ? 'border-sky-400/70 shadow-lg shadow-black/50 relative z-10'
-                  : 'border-blue-500/15')
+                  ? 'border-neutral-400/70 shadow-lg shadow-black/50 relative z-10'
+                  : 'border-neutral-500/15')
               }
               style={{
                 transform: isDragged
@@ -693,7 +693,7 @@ function LaneChain({
             >
               <div className="flex items-center gap-2 min-w-0">
                 <button
-                  className="shrink-0 cursor-grab active:cursor-grabbing text-slate-500 hover:text-slate-300 px-1 py-2 select-none transition-colors"
+                  className="shrink-0 cursor-grab active:cursor-grabbing text-neutral-500 hover:text-neutral-300 px-1 py-2 select-none transition-colors"
                   style={{ touchAction: 'none' }}
                   onPointerDown={onHandleDown(i)}
                   onPointerMove={onHandleMove}
@@ -704,12 +704,12 @@ function LaneChain({
                 >
                   <GripIcon size={18} />
                 </button>
-                <span className="shrink-0 text-xs font-bold text-sky-300">
+                <span className="shrink-0 text-xs font-bold text-neutral-300">
                   {i === 0 ? '1st try' : `Backup ${i}`}
                 </span>
                 <span className="flex-1" />
                 <button
-                  className="shrink-0 p-1.5 rounded-lg border border-red-500/30 text-red-300 hover:bg-red-500/10 transition-colors"
+                  className="shrink-0 p-1.5 rounded-lg border border-neutral-500/30 text-neutral-300 hover:bg-neutral-500/10 transition-colors"
                   onClick={() => {
                     setLanes(lanes.filter((_, j) => j !== i));
                     toast('Backup removed');
@@ -730,7 +730,7 @@ function LaneChain({
           );
         })}
         {lanes.length === 0 && (
-          <p className="text-sm text-amber-200 bg-amber-500/10 rounded-xl px-3 py-2">
+          <p className="text-sm text-neutral-200 bg-neutral-500/10 rounded-xl px-3 py-2">
             Nothing set here yet — add one below so this feature works.
           </p>
         )}
@@ -856,12 +856,12 @@ function LaneEditor({
   };
 
   const selectCls =
-    'w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70';
+    'w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70';
 
   return (
     <div className="mt-2 space-y-2 min-w-0">
       <div>
-        <label className="block text-xs font-semibold text-slate-400 mb-1">Provider</label>
+        <label className="block text-xs font-semibold text-neutral-400 mb-1">Provider</label>
         <select
           className={selectCls}
           value={lane.providerId}
@@ -895,7 +895,7 @@ function LaneEditor({
       </div>
       {lane.providerId === DEVICE_TTS_ID ? (
         <div>
-          <label className="block text-xs font-semibold text-slate-400 mb-1">
+          <label className="block text-xs font-semibold text-neutral-400 mb-1">
             Device voice — Google's built-in phone voices are free, no key, no quota
           </label>
           <select
@@ -928,7 +928,7 @@ function LaneEditor({
         </div>
       ) : lane.providerId === LOCAL_TTS_KOKORO_ID ? (
         <div>
-          <label className="block text-xs font-semibold text-slate-400 mb-1">
+          <label className="block text-xs font-semibold text-neutral-400 mb-1">
             Kokoro voice — runs on your phone, free and unlimited (download it under “Local voices” in the dropdown at the top)
           </label>
           <select
@@ -946,7 +946,7 @@ function LaneEditor({
         </div>
       ) : lane.providerId === LOCAL_TTS_SUPERTONIC_ID ? (
         <div>
-          <label className="block text-xs font-semibold text-slate-400 mb-1">
+          <label className="block text-xs font-semibold text-neutral-400 mb-1">
             Supertonic voice — clean and fast, runs on your phone, free and unlimited (download it under “Local voices” in the dropdown at the top)
           </label>
           <select
@@ -964,7 +964,7 @@ function LaneEditor({
         </div>
       ) : lane.providerId === LOCAL_TTS_ZIPVOICE_ID ? (
         <div>
-          <label className="block text-xs font-semibold text-slate-400 mb-1">
+          <label className="block text-xs font-semibold text-neutral-400 mb-1">
             Cloned voice — record/import/manage clones under “Local voices” in the dropdown at the top
           </label>
           {clones.length > 0 ? (
@@ -999,11 +999,11 @@ function LaneEditor({
         </p>
       ) : (
       <div>
-        <label className="block text-xs font-semibold text-slate-400 mb-1">
+        <label className="block text-xs font-semibold text-neutral-400 mb-1">
           Model{' '}
-          {fetchState === 'loading' && <span className="text-slate-500">(loading list…)</span>}
+          {fetchState === 'loading' && <span className="text-neutral-500">(loading list…)</span>}
           {fetchState === 'error' && models.length > 0 && (
-            <span className="text-slate-500">(showing known models)</span>
+            <span className="text-neutral-500">(showing known models)</span>
           )}
         </label>
         <select
@@ -1028,7 +1028,7 @@ function LaneEditor({
         </select>
         {showCustom && (
           <input
-            className="mt-2 w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+            className="mt-2 w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
             value={lane.model}
             onChange={(e) => onLane({ ...lane, model: e.target.value })}
             placeholder="Exact model name from the provider"
@@ -1116,12 +1116,12 @@ function GeminiVoicePicker({
   };
   return (
     <div className="mt-2">
-      <label className="block text-xs font-semibold text-slate-400 mb-1">
+      <label className="block text-xs font-semibold text-neutral-400 mb-1">
         Gemini voice — Kore is closest to Lydia. Previews save on this device, so replays are free.
       </label>
       <div className="flex flex-wrap gap-2">
         <select
-          className="flex-1 min-w-[180px] rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+          className="flex-1 min-w-[180px] rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
           value={settings.voiceName}
           onChange={(e) => onChange({ ...settings, voiceName: e.target.value })}
           aria-label="Gemini voice"
@@ -1148,7 +1148,7 @@ function GeminiVoicePicker({
         </button>
       </div>
       {msg && (
-        <p className={'mt-2 text-sm ' + (state === 'error' ? 'text-red-300' : 'text-slate-300')}>
+        <p className={'mt-2 text-sm ' + (state === 'error' ? 'text-neutral-300' : 'text-neutral-300')}>
           {msg}
         </p>
       )}
@@ -1414,7 +1414,7 @@ function CloneManager({
   };
 
   return (
-    <div className="mt-3 rounded-xl bg-night-850 border border-blue-500/15 p-3">
+    <div className="mt-3 rounded-xl bg-night-850 border border-neutral-500/15 p-3">
       <p className="font-semibold text-sm">Your cloned voices</p>
       <p className={hintCls + ' mt-1'}>
         Record or import 5–30 seconds of a voice and ZipVoice learns to speak in it. Only clone
@@ -1430,15 +1430,15 @@ function CloneManager({
             return (
               <div
                 key={clone.id}
-                className="flex items-center gap-2 flex-wrap rounded-lg bg-night-900/60 border border-blue-500/15 px-3 py-2"
+                className="flex items-center gap-2 flex-wrap rounded-lg bg-night-900/60 border border-neutral-500/15 px-3 py-2"
               >
                 <span className="font-semibold text-sm min-w-0">
                   {clone.name}
-                  <span className="ml-2 text-xs font-normal text-slate-400">
+                  <span className="ml-2 text-xs font-normal text-neutral-400">
                     {Math.round(clone.durationSec)}s recording
                   </span>
                   {picked && (
-                    <span className="ml-2 text-xs font-bold text-emerald-300">PICKED</span>
+                    <span className="ml-2 text-xs font-bold text-neutral-300">PICKED</span>
                   )}
                 </span>
                 <span className="flex gap-2 ml-auto flex-wrap">
@@ -1483,9 +1483,9 @@ function CloneManager({
       )}
 
       <div className="mt-3 space-y-2">
-        <p className="text-sm font-semibold text-slate-200">Add a new clone</p>
+        <p className="text-sm font-semibold text-neutral-200">Add a new clone</p>
         <label className="block">
-          <span className="text-xs font-semibold text-slate-400">Name</span>
+          <span className="text-xs font-semibold text-neutral-400">Name</span>
           <input
             className={inputCls + ' mt-1'}
             value={name}
@@ -1496,7 +1496,7 @@ function CloneManager({
           />
         </label>
         <label className="block">
-          <span className="text-xs font-semibold text-slate-400">
+          <span className="text-xs font-semibold text-neutral-400">
             {inputMode === 'import'
               ? 'Type exactly what was said in the recording (word for word)'
               : 'Read this out loud while recording (edit it if you say something else)'}
@@ -1556,11 +1556,11 @@ function CloneManager({
             </button>
           )}
           {recording && (
-            <span className="text-sm text-red-300 font-semibold">● Recording… read the text above</span>
+            <span className="text-sm text-neutral-300 font-semibold">● Recording… read the text above</span>
           )}
           {take && !recording && (
             <>
-              <span className="text-sm text-emerald-300 font-semibold">
+              <span className="text-sm text-neutral-300 font-semibold">
                 {take.source === 'imported'
                   ? `${take.fileName ?? 'Audio file'} — ${take.durationSec.toFixed(1)}s` +
                     (take.trimmed
@@ -1598,7 +1598,7 @@ function CloneManager({
         <p className={hintCls}>
           10–20 seconds, one clear voice, quiet room. Transcript must match exactly — ZipVoice needs it word for word.
         </p>
-        {error && <p className="text-sm text-red-300">{error}</p>}
+        {error && <p className="text-sm text-neutral-300">{error}</p>}
       </div>
     </div>
   );
@@ -1760,9 +1760,9 @@ function LocalVoicesSection({
 
   if (!hasLocalVoices()) {
     return (
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
         <h3 className="font-bold flex items-center gap-2">
-          <VolumeIcon size={18} className="text-sky-300" /> Local voices (free, unlimited)
+          <VolumeIcon size={18} className="text-neutral-300" /> Local voices (free, unlimited)
         </h3>
         <p className={hintCls + ' mt-1'}>
           In the Android app you can download Piper (~64 MB, fast), Supertonic (~129 MB,
@@ -1775,9 +1775,9 @@ function LocalVoicesSection({
   }
 
   return (
-    <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+    <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
       <h3 className="font-bold flex items-center gap-2">
-        <VolumeIcon size={18} className="text-sky-300" /> Local voices (free, unlimited)
+        <VolumeIcon size={18} className="text-neutral-300" /> Local voices (free, unlimited)
       </h3>
       <p className={hintCls + ' mt-1'}>
         Neural voices that run right on your phone — download once, then they speak free and
@@ -1790,32 +1790,32 @@ function LocalVoicesSection({
           const downloaded = info?.downloaded ?? false;
           const isDownloading = downloading === spec.engine;
           return (
-            <div key={spec.engine} className="rounded-xl bg-night-900/60 border border-blue-500/15 p-3">
+            <div key={spec.engine} className="rounded-xl bg-night-900/60 border border-neutral-500/15 p-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <p className="font-semibold">
                   {spec.label}
                   {spec.recommended && (
-                    <span className="ml-2 text-xs font-bold text-emerald-300">START HERE</span>
+                    <span className="ml-2 text-xs font-bold text-neutral-300">START HERE</span>
                   )}
                   {info?.outdated && (
-                    <span className="ml-2 text-xs font-bold text-amber-300">
+                    <span className="ml-2 text-xs font-bold text-neutral-300">
                       UPDATE — old scratchy version, re-download for full quality
                     </span>
                   )}
                   {downloaded && (
-                    <span className="ml-2 inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
+                    <span className="ml-2 inline-flex items-center gap-1 text-xs font-semibold text-neutral-300">
                       <CheckIcon size={13} /> Downloaded
                     </span>
                   )}
                 </p>
-                <span className="text-sm text-slate-400">{spec.size}</span>
+                <span className="text-sm text-neutral-400">{spec.size}</span>
               </div>
               <p className={hintCls + ' mt-1'}>{spec.blurb}</p>
               {spec.engine === 'kokoro' && (
                 <div className="mt-2">
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">Kokoro voice</label>
+                  <label className="block text-xs font-semibold text-neutral-400 mb-1">Kokoro voice</label>
                   <select
-                    className="w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+                    className="w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
                     value={settings.kokoroVoice ?? 1}
                     onChange={(e) => onChange({ ...settings, kokoroVoice: parseInt(e.target.value, 10) })}
                     aria-label="Kokoro voice"
@@ -1830,9 +1830,9 @@ function LocalVoicesSection({
               )}
               {spec.engine === 'supertonic' && (
                 <div className="mt-2">
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">Supertonic voice</label>
+                  <label className="block text-xs font-semibold text-neutral-400 mb-1">Supertonic voice</label>
                   <select
-                    className="w-full min-w-0 rounded-lg bg-night-800 border border-blue-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-sky-400/70"
+                    className="w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
                     value={settings.supertonicVoice ?? 0}
                     onChange={(e) => onChange({ ...settings, supertonicVoice: parseInt(e.target.value, 10) })}
                     aria-label="Supertonic voice"
@@ -1849,7 +1849,7 @@ function LocalVoicesSection({
                 <div className="mt-2">
                   <div className="h-2.5 rounded-full bg-night-800 overflow-hidden">
                     <div
-                      className="h-full bg-sky-500 transition-all"
+                      className="h-full bg-neutral-500 transition-all"
                       style={{ width: `${progress.percent}%` }}
                     />
                   </div>
@@ -1936,7 +1936,7 @@ function LocalVoicesSection({
         />
       )}
       <label className="block mt-3">
-        <span className="text-sm font-semibold text-slate-200">
+        <span className="text-sm font-semibold text-neutral-200">
           Local voice speed — {(Number(settings.localVoiceSpeed) || 1).toFixed(2)}×
         </span>
         <input
@@ -1944,13 +1944,13 @@ function LocalVoicesSection({
           min={0.6}
           max={1.6}
           step={0.05}
-          className="w-full accent-blue-600"
+          className="w-full accent-neutral-600"
           value={settings.localVoiceSpeed ?? 1}
           onChange={(e) => onChange({ ...settings, localVoiceSpeed: parseFloat(e.target.value) })}
           aria-label="Local voice speed"
         />
       </label>
-      {error && <p className="mt-2 text-sm text-red-300">{error}</p>}
+      {error && <p className="mt-2 text-sm text-neutral-300">{error}</p>}
     </section>
   );
 }
@@ -2010,12 +2010,12 @@ function RolesTab({
   return (
     <div className="space-y-4">
       <div>
-        <label className="block text-sm font-semibold text-slate-200 mb-1" htmlFor="roles-section">
+        <label className="block text-sm font-semibold text-neutral-200 mb-1" htmlFor="roles-section">
           What do you want to set up?
         </label>
         <select
           id="roles-section"
-          className="w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-3 font-semibold outline-none focus:border-sky-400/70"
+          className="w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-3 font-semibold outline-none focus:border-neutral-400/70"
           value={section}
           onChange={(e) => setSection(e.target.value as typeof section)}
           aria-label="Models and voice section"
@@ -2035,7 +2035,7 @@ function RolesTab({
       </div>
       {section === 'chat' && (
       <LaneChain
-        title={<span className="inline-flex items-center gap-2"><MessageIcon size={18} className="text-sky-300" /> Chat brain</span>}
+        title={<span className="inline-flex items-center gap-2"><MessageIcon size={18} className="text-neutral-300" /> Chat brain</span>}
         explain="The model that writes replies. Kilo (free, no key) is the default; your on-device model or another free provider can carry this too. Gemini is optional — add it under Providers if you want it."
         role="chat"
         settings={settings}
@@ -2044,7 +2044,7 @@ function RolesTab({
       )}
       {section === 'voice-out' && (
       <LaneChain
-        title={<span className="inline-flex items-center gap-2"><VolumeIcon size={18} className="text-sky-300" /> Voice out (speaking)</span>}
+        title={<span className="inline-flex items-center gap-2"><VolumeIcon size={18} className="text-neutral-300" /> Voice out (speaking)</span>}
         explain="Turns Lydia's replies into speech. The free device voice is the default, and a downloaded Piper/Kokoro/Supertonic local voice joins this chain automatically. Gemini voice is optional (its free tier runs out fast)."
         role="tts"
         settings={settings}
@@ -2070,7 +2070,7 @@ function RolesTab({
       )}
       {section === 'voice-in' && (
       <LaneChain
-        title={<span className="inline-flex items-center gap-2"><MicIcon size={18} className="text-sky-300" /> Voice in (listening)</span>}
+        title={<span className="inline-flex items-center gap-2"><MicIcon size={18} className="text-neutral-300" /> Voice in (listening)</span>}
         explain="Turns your speech into text when you tap the microphone. Groq Whisper is free and accurate; device listening is free with no key at all."
         role="stt"
         settings={settings}
@@ -2109,8 +2109,8 @@ function RolesTab({
       )}
 
       {section === 'device-voice' && hasDeviceTts() && (
-        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
-          <h3 className="font-bold flex items-center gap-2"><SmartphoneIcon size={18} className="text-sky-300" /> Device voice (free, offline)</h3>
+        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+          <h3 className="font-bold flex items-center gap-2"><SmartphoneIcon size={18} className="text-neutral-300" /> Device voice (free, offline)</h3>
           <p className={hintCls + ' mt-1'}>
             These are Google's own voices from your phone's Google Speech Services — the nice
             ones, built in and free. They run on the phone — no key, no quota, no limit,
@@ -2119,11 +2119,11 @@ function RolesTab({
           </p>
           <div className="mt-3 space-y-3">
             <div>
-              <label className="block text-sm font-semibold text-slate-200 mb-1">
+              <label className="block text-sm font-semibold text-neutral-200 mb-1">
                 Google voice
               </label>
               <select
-                className="w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
+                className="w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5"
                 value={settings.deviceVoiceName}
                 onChange={(e) => onChange({ ...settings, deviceVoiceName: e.target.value })}
                 aria-label="Google device voice"
@@ -2148,7 +2148,7 @@ function RolesTab({
               </select>
             </div>
             <label className="block">
-              <span className="text-sm font-semibold text-slate-200">
+              <span className="text-sm font-semibold text-neutral-200">
                 Speed — {(Number(settings.deviceVoiceRate) || 1).toFixed(2)}×
               </span>
               <input
@@ -2156,7 +2156,7 @@ function RolesTab({
                 min={0.6}
                 max={1.6}
                 step={0.05}
-                className="w-full accent-blue-600"
+                className="w-full accent-neutral-600"
                 value={settings.deviceVoiceRate}
                 onChange={(e) =>
                   onChange({ ...settings, deviceVoiceRate: parseFloat(e.target.value) })
@@ -2165,7 +2165,7 @@ function RolesTab({
               />
             </label>
             <label className="block">
-              <span className="text-sm font-semibold text-slate-200">
+              <span className="text-sm font-semibold text-neutral-200">
                 Pitch — {(Number(settings.deviceVoicePitch) || 1).toFixed(2)}×
               </span>
               <input
@@ -2173,7 +2173,7 @@ function RolesTab({
                 min={0.6}
                 max={1.6}
                 step={0.05}
-                className="w-full accent-blue-600"
+                className="w-full accent-neutral-600"
                 value={settings.deviceVoicePitch}
                 onChange={(e) =>
                   onChange({ ...settings, deviceVoicePitch: parseFloat(e.target.value) })
@@ -2199,7 +2199,7 @@ function RolesTab({
       )}
 
       {section === 'device-voice' && !hasDeviceTts() && (
-        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
           <h3 className="font-bold">Device voice</h3>
           <p className={hintCls + ' mt-1'}>
             This browser doesn't offer a built-in voice. In the Android app, Google's
@@ -2214,16 +2214,15 @@ function RolesTab({
 
       {section === 'routing' && (
       <>
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
         <h3 className="font-bold">Live call mode</h3>
         <p className={hintCls + ' mt-1'}>
-          <strong>Local call</strong> is free and unlimited: your phone listens, your chat
-          brain answers, and your local/device voice speaks — turn-based, no daily limit.{' '}
-          <strong>Gemini Live</strong> is smoother with instant interruption, but the free
-          tier only allows about 20 sessions a day.
+          <strong>Local call</strong> listens while Lydia speaks. Talk to interrupt or tap the orb.
+          Your chat and voice providers may have usage limits.{' '}
+          <strong>Gemini Live</strong> streams audio to Google and needs a Gemini key.
         </p>
         <select
-          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
+          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5"
           value={settings.callMode ?? 'local'}
           onChange={(e) => onChange({ ...settings, callMode: e.target.value as Settings['callMode'] })}
           aria-label="Live call mode"
@@ -2234,7 +2233,7 @@ function RolesTab({
         </select>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
         <div className="flex items-center justify-between gap-3">
           <h3 className="font-bold">Smart routing</h3>
           <button
@@ -2243,7 +2242,7 @@ function RolesTab({
             aria-label="Smart routing"
             className={
               'relative w-12 h-7 shrink-0 rounded-full transition-colors ' +
-              (settings.smartRouting !== false ? 'bg-blue-600' : 'bg-slate-600')
+              (settings.smartRouting !== false ? 'bg-neutral-600' : 'bg-neutral-600')
             }
             onClick={() =>
               onChange({ ...settings, smartRouting: !(settings.smartRouting !== false) })
@@ -2265,7 +2264,7 @@ function RolesTab({
         </p>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
         <h3 className="font-bold">Reply style</h3>
         <p className={hintCls + ' mt-1'}>
           Match how I sent it: type a message, get a text reply; talk to Lydia, she talks back
@@ -2273,7 +2272,7 @@ function RolesTab({
           keeps replies text-only.
         </p>
         <select
-          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5"
+          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5"
           value={settings.replyStyle ?? 'match'}
           onChange={(e) =>
             onChange({ ...settings, replyStyle: e.target.value as Settings['replyStyle'] })
@@ -2304,7 +2303,7 @@ function CharacterTab({
   return (
     <div className="space-y-4">
       <p className={hintCls}>Who Lydia is. Changes apply to your next message.</p>
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-4">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-4">
         <div>
           <label className={labelCls}>Name</label>
           <input className={inputCls} value={c.name} onChange={(e) => set({ name: e.target.value })} />
@@ -2371,13 +2370,13 @@ function MemoryTab({
         </button>
       </div>
       {memories.length === 0 && (
-        <p className="text-slate-400 text-sm rounded-2xl border border-blue-500/20 bg-night-850 p-4">
+        <p className="text-neutral-400 text-sm rounded-2xl border border-neutral-500/20 bg-night-850 p-4">
           No memories yet. Try telling Lydia in chat: “Remember that I like my coffee black.”
         </p>
       )}
       <ul className="space-y-2">
         {memories.map((m) => (
-          <li key={m.id} className="rounded-2xl bg-night-850 border border-blue-500/20 p-3.5">
+          <li key={m.id} className="rounded-2xl bg-night-850 border border-neutral-500/20 p-3.5">
             {editing === m.id ? (
               <div className="space-y-2">
                 <textarea
@@ -2405,7 +2404,7 @@ function MemoryTab({
               <div className="flex items-start gap-3">
                 <p className="flex-1 text-[15px] leading-relaxed">{m.text}</p>
                 <button
-                  className="text-sky-300 text-sm font-medium"
+                  className="text-neutral-300 text-sm font-medium"
                   onClick={() => {
                     setEditing(m.id);
                     setEditText(m.text);
@@ -2414,14 +2413,14 @@ function MemoryTab({
                   Edit
                 </button>
                 <button
-                  className="text-red-300 text-sm font-medium"
+                  className="text-neutral-300 text-sm font-medium"
                   onClick={() => onMemories(memories.filter((x) => x.id !== m.id))}
                 >
                   Delete
                 </button>
               </div>
             )}
-            <p className="text-xs text-slate-500 mt-1.5">
+            <p className="text-xs text-neutral-500 mt-1.5">
               Saved {new Date(m.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
             </p>
           </li>
@@ -2429,7 +2428,7 @@ function MemoryTab({
       </ul>
       {memories.length > 0 && (
         <button
-          className="w-full rounded-xl border border-red-500/40 text-red-200 py-2.5 font-medium"
+          className="w-full rounded-xl border border-neutral-500/40 text-neutral-200 py-2.5 font-medium"
           onClick={() => {
             if (confirm('Delete ALL memories? Lydia will forget everything saved here.')) onMemories([]);
           }}
@@ -2482,8 +2481,8 @@ function DataTab({
 
   return (
     <div className="space-y-4">
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
-        <h3 className="font-bold flex items-center gap-2"><DownloadIcon size={18} className="text-sky-300" /> Install app</h3>
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+        <h3 className="font-bold flex items-center gap-2"><DownloadIcon size={18} className="text-neutral-300" /> Install app</h3>
         {installed ? (
           <p className={hintCls}>You're using the installed app. Nice.</p>
         ) : canInstall ? (
@@ -2506,7 +2505,7 @@ function DataTab({
           </p>
         )}
       </section>
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Where your stuff lives</h3>
         <p className={hintCls}>
           Everything — chats, memories, settings, and API keys — is stored only on this device,
@@ -2518,7 +2517,7 @@ function DataTab({
           Clearing your browser data would erase it, so grab a backup now and then.
         </p>
       </section>
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Backup</h3>
         <div className="flex flex-wrap gap-3">
           <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={exportData}>
@@ -2539,15 +2538,15 @@ function DataTab({
             }}
           />
         </div>
-        {msg && <p className="text-sm text-slate-300">{msg}</p>}
+        {msg && <p className="text-sm text-neutral-300">{msg}</p>}
       </section>
-      <section className="rounded-2xl bg-night-850 border border-red-500/25 p-4 space-y-3">
-        <h3 className="font-bold text-red-200">Start over</h3>
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/25 p-4 space-y-3">
+        <h3 className="font-bold text-neutral-200">Start over</h3>
         <p className={hintCls}>
           Deletes every chat, memory, setting, and API key from this device. There's no undo.
         </p>
         <button
-          className="rounded-xl border border-red-500/50 text-red-200 px-4 py-2.5 font-semibold"
+          className="rounded-xl border border-neutral-500/50 text-neutral-200 px-4 py-2.5 font-semibold"
           onClick={() => {
             if (confirm('Really delete everything and start over?')) onWipe();
           }}
@@ -2622,8 +2621,8 @@ function LocalModelTab({
   if (!native) {
     return (
       <div className="space-y-4">
-        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
-          <h3 className="font-bold flex items-center gap-2"><BrainIcon size={18} className="text-sky-300" /> A brain that lives on your phone</h3>
+        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+          <h3 className="font-bold flex items-center gap-2"><BrainIcon size={18} className="text-neutral-300" /> A brain that lives on your phone</h3>
           <p className={hintCls}>
             The Android app can download an AI model that runs entirely on your phone —
             free forever, private, and it works with no internet and no API key. Chat and
@@ -2636,11 +2635,11 @@ function LocalModelTab({
           </p>
           <ul className="space-y-2">
             {LOCAL_TIERS.map((t) => (
-              <li key={t.tier} className="rounded-xl bg-night-900 border border-blue-500/15 p-3">
+              <li key={t.tier} className="rounded-xl bg-night-900 border border-neutral-500/15 p-3">
                 <span className="font-semibold">
                   {t.label} — {t.modelName}
                 </span>{' '}
-                <span className="text-slate-400 text-sm">({t.size} download)</span>
+                <span className="text-neutral-400 text-sm">({t.size} download)</span>
                 <p className={hintCls + ' mt-0.5'}>{t.blurb}</p>
               </li>
             ))}
@@ -2720,7 +2719,7 @@ function LocalModelTab({
           } size.`}
       </p>
 
-      <label className="flex items-center justify-between gap-3 cursor-pointer rounded-2xl bg-night-850 border border-blue-500/20 p-4">
+      <label className="flex items-center justify-between gap-3 cursor-pointer rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
         <span>
           <span className="font-semibold block">Use on-device model first</span>
           <span className={hintCls}>
@@ -2730,37 +2729,37 @@ function LocalModelTab({
         </span>
         <input
           type="checkbox"
-          className="w-6 h-6 accent-blue-600 shrink-0"
+          className="w-6 h-6 accent-neutral-600 shrink-0"
           checked={settings.localFirst}
           onChange={(e) => onChange({ ...settings, localFirst: e.target.checked })}
         />
       </label>
 
-      {msg && <p className="text-sm text-emerald-300 bg-emerald-500/10 rounded-xl px-3 py-2">{msg}</p>}
-      {error && <p className="text-sm text-red-300 bg-red-500/10 rounded-xl px-3 py-2">{error}</p>}
+      {msg && <p className="text-sm text-neutral-300 bg-neutral-500/10 rounded-xl px-3 py-2">{msg}</p>}
+      {error && <p className="text-sm text-neutral-300 bg-neutral-500/10 rounded-xl px-3 py-2">{error}</p>}
 
       {LOCAL_TIERS.map((t) => {
         const info = models.find((m) => m.tier === t.tier);
         const recommended = device?.recommendedTier === t.tier;
         const downloading = progress?.tier === t.tier;
         return (
-          <section key={t.tier} className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-2.5">
+          <section key={t.tier} className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-2.5">
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="font-bold">
                 {t.label} — {t.modelName}
               </h3>
               {recommended && (
-                <span className="text-xs font-bold rounded-full bg-emerald-500/20 text-emerald-200 px-2.5 py-1">
+                <span className="text-xs font-bold rounded-full bg-neutral-500/20 text-neutral-200 px-2.5 py-1">
                   Best for this phone
                 </span>
               )}
               {info?.loaded && (
-                <span className="text-xs font-bold rounded-full bg-blue-600/30 text-sky-200 px-2.5 py-1">
+                <span className="text-xs font-bold rounded-full bg-neutral-600/30 text-neutral-200 px-2.5 py-1">
                   Loaded · {info.backend === 'gpu' ? 'GPU' : 'CPU'}
                 </span>
               )}
               {settings.localTier === t.tier && info?.downloaded && (
-                <span className="text-xs font-bold rounded-full bg-slate-500/25 text-slate-200 px-2.5 py-1">
+                <span className="text-xs font-bold rounded-full bg-neutral-500/25 text-neutral-200 px-2.5 py-1">
                   Selected
                 </span>
               )}
@@ -2772,7 +2771,7 @@ function LocalModelTab({
               <div>
                 <div className="h-2.5 rounded-full bg-night-900 overflow-hidden">
                   <div
-                    className="h-full bg-blue-500 transition-all"
+                    className="h-full bg-neutral-500 transition-all"
                     style={{ width: `${progress?.percent ?? 0}%` }}
                   />
                 </div>
@@ -2805,7 +2804,7 @@ function LocalModelTab({
               )}
               {info?.downloaded && (
                 <button
-                  className="rounded-xl border border-red-500/40 text-red-200 px-4 py-2.5 font-medium disabled:opacity-50"
+                  className="rounded-xl border border-neutral-500/40 text-neutral-200 px-4 py-2.5 font-medium disabled:opacity-50"
                   disabled={busyTier !== null}
                   onClick={() => remove(t.tier, t.modelName)}
                 >
@@ -2865,11 +2864,10 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
 
   return (
     <>
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Default assistant &amp; wake word</h3>
         <p className={hintCls}>
-          Set Lydia as your default assistant to open a compact panel. In Android gesture settings, assign a long press of the power button to the digital assistant if supported. Wake word listens on-device for "Hey Lydia" (small model
-          downloads once, ~18 MB) — a persistent notification shows while it listens.
+          Set Lydia as your default assistant to open a compact panel. In Android gesture settings, assign a long press of the power button to the digital assistant if supported. Enroll your voice first. Both “Lydia” and “Hey Lydia” are checked on your phone. Detection resumes automatically after each call.
         </p>
         <div className="flex flex-wrap gap-2">
           <button className={btnGhost} disabled={!!busy} onClick={() => act('Assistant role', async () => {
@@ -2879,14 +2877,22 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
             {isDefault ? 'Lydia is default assistant' : 'Make Lydia default assistant'}
           </button>
           <button className={btnGhost} disabled={!!busy} onClick={() => act('Wake word', async () => {
-            if (wake?.running) { setWakeWordWanted(false); await stopWakeWord(); return 'Wake word off.'; }
-            setWakeWordWanted(true);
+            if (wake?.running) { await stopWakeWord(); return 'Wake word off.'; }
+            if (!speaker?.enrolled) return "Enroll your voice below first.";
             const st = await startWakeWord();
-            return st.lastError ? `Wake word: ${st.lastError}` : 'Listening for "Hey Lydia".';
+            return st.lastError ? `Wake word: ${st.lastError}` : 'Listening for “Lydia” or “Hey Lydia”.';
           })}>
             Wake word {wake?.running ? 'on — tap to stop' : 'off — tap to start'}
           </button>
         </div>
+        {wake && <label className="block text-sm">Wake sensitivity · {wake.sensitivity}%
+          <input className="w-full mt-2" type="range" min={0} max={100}
+            value={wake.sensitivity} onChange={e => setWake({ ...wake, sensitivity: +e.target.value })}
+            onPointerUp={e => setSensitivity(+e.currentTarget.value).catch(() => refresh())}
+            onKeyUp={e => setSensitivity(+e.currentTarget.value).catch(() => refresh())}
+            onBlur={e => setSensitivity(+e.target.value).catch(() => refresh())}/>
+          <small className="block text-neutral-400">Higher detects quieter speech. Voice matching stays on.</small>
+        </label>}
         {wake && <p className={hintCls}>Wake word: {wake.state}{wake.downloading ? ` · downloading ${wake.downloadPercent}%` : ''}{wake.lastError ? ` · ${wake.lastError}` : ''}</p>}
         <h4 className="font-semibold text-sm">Your voiceprint (only your voice)</h4>
         <p className={hintCls}>
@@ -2912,7 +2918,7 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
         </div>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Screen control, notifications, routines</h3>
         <p className={hintCls}>
           On Galaxy phones, go to Settings → Advanced features → Side button → Long press → Digital assistant.
@@ -2939,7 +2945,7 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
         </div>
         {notifs.length > 0 && (
           <ul className="space-y-1.5">{notifs.map((n) => (
-            <li key={n.key} className="rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200">
+            <li key={n.key} className="rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200">
               <span className="font-semibold">{n.appLabel}</span> — {n.title}{n.text ? `: ${n.text}` : ''}
             </li>))}</ul>
         )}
@@ -2956,9 +2962,9 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
           return 'Routine saved — say its name in chat.';
         })}>Save routine</button>
         {routines.map((r) => (
-          <div key={r.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2">
-            <div className="flex-1 min-w-0 text-sm text-slate-200">{describeRoutine(r)}</div>
-            <button className="shrink-0 rounded-lg border border-red-500/40 text-red-300 px-3 py-1.5 text-sm"
+          <div key={r.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2">
+            <div className="flex-1 min-w-0 text-sm text-neutral-200">{describeRoutine(r)}</div>
+            <button className="shrink-0 rounded-lg border border-neutral-500/40 text-neutral-300 px-3 py-1.5 text-sm"
               onClick={() => act('Delete routine', async () => { await deleteRoutine(r.id); return 'Routine deleted.'; })}>Delete</button>
           </div>
         ))}
@@ -2974,9 +2980,9 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
           })}>Trigger first routine when I arrive here</button>
         </div>
         {fences.map((f) => (
-          <div key={f.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2">
-            <div className="flex-1 text-sm text-slate-200">{f.name} · {Math.round(f.radiusMeters)} m · {f.triggerOn}</div>
-            <button className="shrink-0 rounded-lg border border-red-500/40 text-red-300 px-3 py-1.5 text-sm"
+          <div key={f.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2">
+            <div className="flex-1 text-sm text-neutral-200">{f.name} · {Math.round(f.radiusMeters)} m · {f.triggerOn}</div>
+            <button className="shrink-0 rounded-lg border border-neutral-500/40 text-neutral-300 px-3 py-1.5 text-sm"
               onClick={() => act('Delete trigger', async () => { await deleteGeofence(f.id); return 'Trigger deleted.'; })}>Delete</button>
           </div>
         ))}
@@ -3017,9 +3023,9 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
   if (!native) {
     return (
       <div className="space-y-4">
-        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
           <h3 className="font-bold flex items-center gap-2">
-            <SmartphoneIcon size={18} className="text-sky-300" /> Control your phone by asking
+            <SmartphoneIcon size={18} className="text-neutral-300" /> Control your phone by asking
           </h3>
           <p className={hintCls}>
             In the Android app, Lydia can open apps, control music and volume, toggle the
@@ -3033,7 +3039,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
           </p>
           <ul className="space-y-1.5">
             {DEVICE_COMMAND_EXAMPLES.map((ex) => (
-              <li key={ex} className="rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200">
+              <li key={ex} className="rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200">
                 "{ex}"
               </li>
             ))}
@@ -3049,9 +3055,9 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
 
   return (
     <div className="space-y-4">
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold flex items-center gap-2">
-          <SmartphoneIcon size={18} className="text-sky-300" /> Control your phone by asking
+          <SmartphoneIcon size={18} className="text-neutral-300" /> Control your phone by asking
         </h3>
         <p className={hintCls}>
           Say or type these in chat or a local call — they run instantly on the phone, no
@@ -3060,7 +3066,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         </p>
         <ul className="space-y-1.5">
           {DEVICE_COMMAND_EXAMPLES.map((ex) => (
-            <li key={ex} className="rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200">
+            <li key={ex} className="rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200">
               "{ex}"
             </li>
           ))}
@@ -3073,7 +3079,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         </p>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Try it now</h3>
         <div className="flex flex-wrap gap-2">
           <button
@@ -3115,7 +3121,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         )}
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Default music app</h3>
         <p className={hintCls}>
           "Play music" opens this app and presses play. Lydia never assumes Spotify —
@@ -3138,7 +3144,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         </select>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Learned skills</h3>
         <p className={hintCls}>
           When you ask for a phone action in a way Lydia doesn't recognize instantly, the
@@ -3151,15 +3157,15 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         ) : (
           <ul className="space-y-2">
             {skills.map((sk) => (
-              <li key={sk.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2">
+              <li key={sk.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2">
                 <div className="flex-1 min-w-0">
-                  <div className="text-sm text-slate-200 break-words">"{sk.phrase}"</div>
+                  <div className="text-sm text-neutral-200 break-words">"{sk.phrase}"</div>
                   <div className={hintCls}>
                     {sk.commands.map(describeCommand).join(' + ')} · used {sk.uses}×
                   </div>
                 </div>
                 <button
-                  className="shrink-0 rounded-lg border border-red-500/40 text-red-300 hover:bg-red-500/10 px-3 py-1.5 text-sm font-medium"
+                  className="shrink-0 rounded-lg border border-neutral-500/40 text-neutral-300 hover:bg-neutral-500/10 px-3 py-1.5 text-sm font-medium"
                   onClick={() => { deleteLearnedSkill(sk.id); setSkills(loadLearnedSkills()); toast('Skill deleted.'); }}
                 >
                   Delete
@@ -3172,7 +3178,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
 
       <AssistantAutomationSection onOpenCarMode={onOpenCarMode} />
 
-      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
         <h3 className="font-bold">Permissions</h3>
         <p className={hintCls}>
           Device control needs no scary permissions. Timers and alarms go through your
@@ -3195,7 +3201,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
               {filteredApps.map((a) => (
                 <li key={a.packageName}>
                   <button
-                    className="w-full text-left rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200 hover:bg-blue-500/10"
+                    className="w-full text-left rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200 hover:bg-neutral-500/10"
                     onClick={() =>
                       run(`Open ${a.label}`, () =>
                         executeDeviceCommand({ kind: 'openApp', name: a.label }),

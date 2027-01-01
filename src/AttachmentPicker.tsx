@@ -54,7 +54,7 @@ export function AttachmentPicker({ screen, disabled, attach, notice }: {
 
   return <>
     <button aria-label="Add context" disabled={disabled || working}
-      className="grid place-items-center w-10 h-11 shrink-0 rounded-full text-sky-200 disabled:opacity-40"
+      className="grid place-items-center w-10 h-11 shrink-0 rounded-full text-neutral-200 disabled:opacity-40"
       onClick={() => dialog.current?.showModal()}><PlusIcon size={21} /></button>
     <input hidden ref={input} type="file" accept="image/jpeg,image/png,image/webp,application/pdf,.md,.csv,.txt"
       onChange={async e => {
@@ -73,7 +73,7 @@ export function AttachmentPicker({ screen, disabled, attach, notice }: {
         <h2 className="font-semibold text-lg">{snapshot ? 'Current screen' : 'Add context'}</h2>
         <button disabled={working} aria-label="Close options" onClick={() => dialog.current?.close()}><XIcon size={18}/></button>
       </header>
-      {error && <p role="alert" className="text-amber-200">{error}</p>}
+      {error && <p role="alert" className="text-neutral-200">{error}</p>}
       {!snapshot ? <>
         <button disabled={working} onClick={() => { dialog.current?.close(); input.current?.click(); }}>Photo or document</button>
         <p>JPG, PNG, WebP or PDF up to 8 MB. Text, Markdown or CSV up to 128 KB.</p>

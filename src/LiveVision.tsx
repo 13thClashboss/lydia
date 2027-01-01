@@ -75,7 +75,7 @@ export function LiveVision({ socket, children }: { socket: WebSocket; children: 
   return <div className="flex flex-col items-center gap-2 text-sm">
     {!source && children}
     <video className={source ? 'rounded-2xl h-36 max-w-full' : 'hidden'} ref={preview} playsInline muted />
-    {source ? <button className="rounded-full bg-red-900 px-4 py-3" onClick={stop}>
+    {source ? <button className="rounded-full bg-neutral-900 px-4 py-3" onClick={stop}>
       Stop sharing {source} with Gemini
     </button> : <div className="flex flex-wrap justify-center gap-2">
       <button className="rounded-full bg-night-700 px-3 py-3" onClick={() => start('camera')}>Share camera with Gemini</button>

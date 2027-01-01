@@ -29,7 +29,8 @@ function fibonacciSphere(n: number): Pt[] {
   return pts;
 }
 
-const POINTS = fibonacciSphere(750);
+const POINTS = fibonacciSphere(960);
+const SMALL = fibonacciSphere(210);
 
 export default function Orb({
   state,
@@ -47,6 +48,7 @@ export default function Orb({
   levelRef.current = level;
 
   useEffect(() => {
+    const points = size < 70 ? SMALL : POINTS;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -65,6 +67,7 @@ export default function Orb({
 
     const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
+      if (document.hidden || now - last < 32) return;
       if (document.hidden) {
         last = now;
         return;
@@ -99,15 +102,15 @@ export default function Orb({
       const w = canvas.width;
       const cx = w / 2;
       const cy = w / 2;
-      const baseR = w * 0.34;
+      const baseR = w * 0.383;
       ctx.clearRect(0, 0, w, w);
 
       // Soft halo behind the dots.
-      const glowA = 0.16 + amp * 0.9;
+      const glowA = 0.075 + amp * 0.32;
       const glow = ctx.createRadialGradient(cx, cy, baseR * 0.2, cx, cy, w * 0.5);
-      glow.addColorStop(0, `rgba(56, 150, 246, ${glowA})`);
-      glow.addColorStop(0.6, `rgba(37, 99, 235, ${glowA * 0.4})`);
-      glow.addColorStop(1, 'rgba(37, 99, 235, 0)');
+      glow.addColorStop(0, `rgba(255, 255, 255, ${glowA})`);
+      glow.addColorStop(0.6, `rgba(175, 175, 175, ${glowA * 0.4})`);
+      glow.addColorStop(1, 'rgba(175, 175, 175, 0)');
       ctx.fillStyle = glow;
       ctx.fillRect(0, 0, w, w);
 
@@ -117,9 +120,9 @@ export default function Orb({
       const sinX = Math.sin(rotX);
 
       // Project all points, then draw back-to-front.
-      const proj = new Array<{ sx: number; sy: number; z: number; seed: number }>(POINTS.length);
-      for (let i = 0; i < POINTS.length; i++) {
-        const p = POINTS[i];
+      const proj = new Array<{ sx: number; sy: number; z: number; seed: number }>(points.length);
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i];
         // Radial displacement: listening ripples / speaking bounce travel
         // over the surface; idle/thinking just breathe.
         let disp = amp;
@@ -145,25 +148,21 @@ export default function Orb({
       }
       proj.sort((a, b) => b.z - a.z);
 
-      const dotBase = Math.max(1, w * 0.0085);
+      const dotBase = w * (size < 70 ? 0.014 : 0.0062);
       for (const q of proj) {
         const depth = (1 - q.z) / 2; // 1 = front, 0 = back
         const twinkle = 0.85 + 0.15 * Math.sin(t * 2 + q.seed * 6.28);
-        const alpha = (0.12 + depth * 0.88) * twinkle;
-        const radius = dotBase * (0.55 + depth * 1.15) * (1 + amp * 1.2);
-        // Back dots deep blue, front dots bright cyan-white.
-        const rC = Math.round(37 + depth * 160);
-        const gC = Math.round(99 + depth * 140);
-        const bC = 246;
+        const alpha = (0.07 + depth ** 2) * twinkle;
+        const radius = dotBase * (0.38 + depth * 1.15) * (1 + amp * 1.2);
         ctx.beginPath();
         ctx.arc(q.sx, q.sy, radius, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(${rC}, ${gC}, ${bC}, ${alpha})`;
+        ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
         ctx.fill();
         // Bright core on front dots for glow feel.
         if (depth > 0.78) {
           ctx.beginPath();
           ctx.arc(q.sx, q.sy, radius * 0.45, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(224, 242, 254, ${(depth - 0.78) * 2.6 * twinkle})`;
+          ctx.fillStyle = `rgba(255, 255, 255, ${(depth - 0.78) * 2.6 * twinkle})`;
           ctx.fill();
         }
       }

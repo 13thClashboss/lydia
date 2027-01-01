@@ -4,7 +4,7 @@ const config: CapacitorConfig = {
   appId: 'app.lydia.assistant',
   appName: 'Lydia',
   webDir: 'dist',
-  backgroundColor: '#05070f',
+  backgroundColor: '#000000',
 };
 
 export default config;

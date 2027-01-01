@@ -9,7 +9,7 @@ export type IconProps = {
 };
 
 function base(paths: React.ReactNode) {
-  return function Icon({ size = 20, className, strokeWidth = 1.8 }: IconProps) {
+  return function Icon({ size = 20, className, strokeWidth = 1.55 }: IconProps) {
     return (
       <svg
         width={size}
@@ -177,15 +177,10 @@ export const ArrowUpRightIcon = base(
   </>,
 );
 
-export const SparklesIcon = base(
-  <>
-    <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
-    <path d="M20 3v4" />
-    <path d="M22 5h-4" />
-    <path d="M4 17v2" />
-    <path d="M5 18H3" />
-  </>,
-);
+export const EditIcon = base(<><path d="M13 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6"/><path d="m9 15 1-4 9-9 3 3-9 9z"/></>);
+export const BulbIcon = base(<><path d="M9 17c0-4-4-4-4-9a7 7 0 1 1 14 0c0 5-4 5-4 9zM10 20h4m-3 3h2"/></>);
+export const CompassIcon = base(<><circle cx="12" cy="12" r="10"/><path d="m17 7-3 7-7 3 3-7z"/></>);
+export const LinesIcon = base(<path d="M4 6h16M4 12h12M4 18h8"/>);
 
 export const BrainIcon = base(
   <>

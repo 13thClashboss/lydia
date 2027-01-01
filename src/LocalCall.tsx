@@ -1,10 +1,14 @@
+import { runAgent } from './agent';
+import { unlockPhone } from './assistant';
+import { isEcho } from './voiceFlow';
+import { tryRunRoutinePhrase } from './automation';
 import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb';
 import { OrbState, Settings } from './types';
 import { CallTurn } from './LiveCall';
-import { chatWithFallback, synthesizeSpeech } from './api';
+import { synthesizeSpeech } from './api';
 import { classifyIntent, prefersCloud } from './router';
-import { executeDeviceCommand, extractToolCalls, hasDeviceControl, learnSkill, matchLearnedSkill, parseDeviceCommand, recordSkillUse, stripToolMarkers } from './deviceControl';
+import { executeDeviceCommand, hasDeviceControl, matchLearnedSkill, parseDeviceCommand, recordSkillUse } from './deviceControl';
 import {
   hasDeviceRecognition,
   speakDevice,
@@ -13,32 +17,27 @@ import {
   DeviceRecognition,
 } from './deviceVoice';
 import { speakLocal, stopLocalSpeech } from './localTts';
-import { isNativeApp, localDownloaded, refreshLocalState } from './localModel';
-import { MicIcon, MicOffIcon, PhoneOffIcon, StopIcon } from './icons';
+import { isNativeApp } from './localModel';
+import { CallControls } from './CallControls';
 
 type CallStatus = 'listening' | 'thinking' | 'speaking' | 'error';
 
-/**
- * Local call (free, unlimited): turn-based voice loop with no Gemini quota.
- * Device speech recognition hears you, the chat brain answers (on-device
- * model first when downloaded, else your free cloud lanes), and she speaks
- * back through your voice-out chain — Kokoro/Piper/Supertonic local voice if you have
- * one in the chain, else the device voice. Tap the orb (or Stop) while she
- * talks to interrupt and take your turn.
- */
 export default function LocalCall({
   settings,
   systemInstruction,
   onClose,
+  remember,
 }: {
   settings: Settings;
   systemInstruction: string;
+  remember: (facts: string[]) => void;
   onClose: (turns: CallTurn[]) => void;
 }) {
   const [status, setStatus] = useState<CallStatus>('listening');
   const [muted, setMuted] = useState(false);
   const [error, setError] = useState('');
   const [turns, setTurns] = useState<CallTurn[]>([]);
+  const [draft, setDraft] = useState('');
   const [partialAssistant, setPartialAssistant] = useState('');
 
   const turnsRef = useRef<CallTurn[]>([]);
@@ -54,7 +53,7 @@ export default function LocalCall({
 
   useEffect(() => {
     transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight });
-  }, [turns, partialAssistant]);
+  }, [turns, partialAssistant, draft]);
 
   const addTurn = (turn: CallTurn) => {
     turnsRef.current = [...turnsRef.current, turn];
@@ -67,6 +66,8 @@ export default function LocalCall({
     stopDeviceSpeech();
     audioRef.current?.pause();
     abortRef.current?.abort();
+    abortRef.current = null;
+    echo.current.until = Math.min(echo.current.until, Date.now() + 1000);
   };
 
   const speakReply = async (text: string, generation: number) => {
@@ -87,164 +88,134 @@ export default function LocalCall({
       const audio = new Audio(url);
       audioRef.current = audio;
       const played = await new Promise<boolean>((resolve) => {
-        audio.onended = () => resolve(true);
+        audio.onpause = audio.onended = () => resolve(true);
         audio.onerror = () => resolve(false);
         audio.play().catch(() => resolve(false));
       });
       URL.revokeObjectURL(url);
       if (played) return;
     }
-    await speakDevice(clean, {
+    if (generation !== generationRef.current) return;
+    const played = await speakDevice(clean, {
       voiceName: (result?.kind === 'device' && result.voiceName) || s.deviceVoiceName || undefined,
       rate: s.deviceVoiceRate,
       pitch: s.deviceVoicePitch,
     });
+    if (!played && generation === generationRef.current) setError('Audio unavailable. Check your voice settings.');
   };
+
+  const echo = useRef({ text: '', until: 0 });
 
   const runTurn = async (userText: string) => {
-    const generation = ++generationRef.current;
-    addTurn({ role: 'user', text: userText });
-    setStatus('thinking');
-    setPartialAssistant('');
-    const s = settingsRef.current;
-    // Jarvis device commands run locally in calls too — no model, instant.
-    // Call/text commands are not run from a call (they need on-screen
-    // confirmation), so those fall through to the brain.
-    const learned = hasDeviceControl() ? matchLearnedSkill(userText) : null;
-    if (learned) {
-      recordSkillUse(learned.id);
-      const results: string[] = [];
-      for (const cmd of learned.commands) {
-        try { results.push(await executeDeviceCommand(cmd)); }
-        catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
-      }
-      if (endedRef.current || generationRef.current !== generation) return;
-      const reply = results.join(' ');
-      addTurn({ role: 'assistant', text: reply });
-      setStatus('speaking');
-      await speakReply(reply, generation);
-      return;
-    }
-    const deviceCmd = hasDeviceControl() ? parseDeviceCommand(userText) : null;
-    if (deviceCmd && !deviceCmd.needsConfirm) {
-      let reply: string;
-      try {
-        reply = await executeDeviceCommand(deviceCmd.command);
-      } catch (e: any) {
-        reply = e?.message ?? 'That device command failed.';
-      }
-      if (endedRef.current || generationRef.current !== generation) return;
-      addTurn({ role: 'assistant', text: reply });
-      setStatus('speaking');
-      await speakReply(reply, generation);
-      return;
-    }
-    // On-device brain first when it's downloaded — that's the free path.
-    let localFirst = s.localFirst;
-    if (isNativeApp()) {
-      await refreshLocalState().catch(() => {});
-      if (localDownloaded(s.localTier)) localFirst = true;
-    }
+    stopAllSpeech();
+    const generation = generationRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
-    let streamed = '';
+    const active = () => generationRef.current === generation && !endedRef.current;
+    const speak = async (sentence: string) => {
+      if (!active()) return;
+      echo.current = { text: sentence, until: Infinity };
+      setStatus('speaking');
+      try { await speakReply(sentence, generation); }
+      finally { if (active()) echo.current.until = Date.now() + 1500; }
+    };
+    setStatus('thinking');
+    setPartialAssistant('');
+    addTurn({ role: 'user', text: userText });
+    const s = settingsRef.current;
     try {
-      const result = await chatWithFallback(
-        { ...s, localFirst },
-        systemInstruction,
-        turnsRef.current.map((t) => ({ role: t.role, content: t.text })),
-        (chunk) => {
-          streamed += chunk;
-          if (generationRef.current === generation) setPartialAssistant(stripToolMarkers(streamed));
-        },
-        () => {},
-        controller.signal,
-        // Smart routing in calls too: coding/hard asks go cloud-first,
-        // everyday chat stays on-device; either side falls back to the other.
-        {
-          preferCloud:
-            s.smartRouting !== false &&
-            localFirst &&
-            prefersCloud(classifyIntent(userText, true).intent),
-        },
-      );
-      if (endedRef.current || generationRef.current !== generation) return;
-      let reply = result.text.replace(/\[\[REMEMBER:[^\]]*\]\]/g, '').trim();
-      if (hasDeviceControl()) {
-        const toolRes = extractToolCalls(reply);
-        // Call/text tools need on-screen confirmation — not run in calls.
-        const runCalls = toolRes.calls.filter((c) => !c.needsConfirm);
-        const results: string[] = [];
-        for (const c of runCalls) {
-          try { results.push(await executeDeviceCommand(c.command)); }
-          catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
+      await unlockPhone();
+      if (!active()) return;
+      const routine = isNativeApp() ? await tryRunRoutinePhrase(userText, async prompt => active() && window.confirm(prompt)) : null;
+      if (!active()) return;
+      const learned = hasDeviceControl() ? matchLearnedSkill(userText) : null;
+      const direct = hasDeviceControl() ? parseDeviceCommand(userText) : null;
+      let reply = routine?.join(' ');
+      if (!reply && learned) {
+        const results = [];
+        for (const cmd of learned.commands) {
+          if (!active()) return;
+          results.push(await executeDeviceCommand(cmd));
         }
-        if (runCalls.length > 0) learnSkill(userText, runCalls.map((c) => c.command));
-        reply = [toolRes.clean, ...results].filter(Boolean).join(' ');
+        recordSkillUse(learned.id);
+        reply = results.join(' ');
+      } else if (!reply && direct) {
+        reply = direct.needsConfirm && (document.hidden || !window.confirm(direct.confirmPrompt || 'Proceed?'))
+          ? 'Cancelled.' : await executeDeviceCommand(direct.command);
       }
-      setPartialAssistant('');
-      addTurn({ role: 'assistant', text: reply });
-      setStatus('speaking');
-      await speakReply(reply, generation);
-    } catch (e: any) {
-      if (endedRef.current || generationRef.current !== generation) return;
-      setPartialAssistant('');
-      const msg = e?.message ?? 'Something went wrong getting a reply.';
-      addTurn({ role: 'assistant', text: `Sorry — ${msg}` });
-      setStatus('speaking');
-      await speakReply('Sorry, something went wrong getting a reply.', generation).catch(() => {});
+      if (!active()) return;
+      if (reply) {
+        setPartialAssistant(reply);
+        await speak(reply);
+      } else {
+        const result = await runAgent({
+          settings: s, system: systemInstruction,
+          turns: turnsRef.current.map(t => ({ role: t.role, content: t.text })),
+          signal: controller.signal,
+          preferCloud: s.smartRouting !== false && prefersCloud(classifyIntent(userText, true).intent),
+          show: text => { if (active()) setPartialAssistant(text); }, speak,
+        });
+        if (active() && result.saved.length) remember(result.saved);
+        reply = result.text;
+      }
+      if (active()) addTurn({role: 'assistant', text: reply});
+    } catch (err) {
+      if (active()) addTurn({role: 'assistant', text: err instanceof Error ? err.message : 'Call interrupted.'});
+    } finally {
+      if (active()) {
+        setPartialAssistant('');
+        setStatus('listening');
+        abortRef.current = null;
+      }
     }
-  };
-
-  const listenOnce = async (): Promise<string | null> => {
-    const rec = startDeviceRecognition((message) => {
-      endedRef.current = true;
-      setError(message);
-      setStatus('error');
-    });
-    if (!rec) return null;
-    recognitionRef.current = rec;
-    const text = await rec.result;
-    recognitionRef.current = null;
-    return text;
   };
 
   useEffect(() => {
     endedRef.current = false;
     let cancelled = false;
+    const accept = (text: string) => !cancelled && !endedRef.current && !mutedRef.current &&
+      !(Date.now() < echo.current.until && isEcho(text, echo.current.text));
+    let retries = 0;
+    const fail = (message: string) => {
+      if (/recognition failed \((?:1|2|3|4|5|8|10|11)\)/i.test(message) && retries++ < 3) return;
+      if (cancelled || mutedRef.current || endedRef.current) return;
+      cancelled = true;
+      stopAllSpeech();
+      setStatus('error');
+      setError(message);
+    };
     const loop = async () => {
-      if (!hasDeviceRecognition()) {
-        setError(
-          "This device doesn't offer built-in speech recognition to the app, so the local call can't hear you. Gemini Live still works, or try voice messages in chat.",
-        );
-        setStatus('error');
-        return;
-      }
+      if (!hasDeviceRecognition()) return fail('Speech recognition is unavailable on this device.');
       while (!cancelled && !endedRef.current) {
-        if (mutedRef.current) {
-          await new Promise((r) => setTimeout(r, 400));
-          continue;
+        if (!mutedRef.current) {
+          const rec = startDeviceRecognition(fail, text => {
+            if (!text.trim() || !accept(text)) return;
+            if (abortRef.current) {
+              stopAllSpeech();
+              setPartialAssistant('');
+              setStatus('listening');
+            }
+            setDraft(text);
+          });
+          if (!rec) return fail('Could not start speech recognition.');
+          recognitionRef.current = rec;
+          const heard = await rec.result;
+          recognitionRef.current = null;
+          setDraft('');
+          if (heard) retries = 0;
+          if (heard && accept(heard)) void runTurn(heard);
         }
-        setStatus('listening');
-        const heard = await listenOnce();
-        if (cancelled || endedRef.current) return;
-        if (mutedRef.current || !heard) {
-          // Nothing heard (silence/timeout) — just listen again.
-          await new Promise((r) => setTimeout(r, 300));
-          continue;
-        }
-        await runTurn(heard);
+        await new Promise(resolve => setTimeout(resolve, 150 + 300 * retries));
       }
     };
-    loop();
+    const timer = setTimeout(loop, 0);
     return () => {
+      clearTimeout(timer);
       cancelled = true;
       endedRef.current = true;
       stopAllSpeech();
       recognitionRef.current?.stop();
     };
-    // Run once per call overlay mount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const interrupt = () => {
@@ -265,6 +236,7 @@ export default function LocalCall({
   };
 
   const finish = () => {
+    if (endedRef.current) return;
     endedRef.current = true;
     stopAllSpeech();
     recognitionRef.current?.stop();
@@ -281,28 +253,28 @@ export default function LocalCall({
       : muted
         ? 'Muted — tap the mic to unmute'
         : status === 'speaking'
-          ? `${characterName} is speaking — tap the orb to interrupt`
+          ? 'Speaking…'
           : status === 'thinking'
             ? `${characterName} is thinking…`
-            : 'Listening — go ahead and talk';
+            : 'Listening…';
 
   return (
-    <div className="fixed inset-0 z-50 bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
-      <p className="text-sm text-slate-400">Local call · free &amp; unlimited</p>
+    <div className="voice-screen fixed inset-0 z-50 bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
+      <p className="text-sm text-neutral-400">Voice call</p>
       <h2 className="text-2xl font-bold mt-1">{characterName}</h2>
       <button
-        className="mt-4 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
+        className="mt-4 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-neutral-400/70"
         onClick={interrupt}
         aria-label={status === 'speaking' ? 'Interrupt and talk' : `${characterName} orb`}
       >
-        <Orb state={orbState} level={0} size={180} />
+        <Orb state={orbState} level={0} size={320} />
       </button>
-      <p className="mt-2 text-slate-300 text-center" aria-live="polite">
+      <p className="mt-2 text-neutral-300 text-center" aria-live="polite">
         {statusText}
       </p>
 
       {error && (
-        <p className="mt-4 max-w-md rounded-2xl bg-red-500/15 border border-red-400/30 text-red-100 text-sm px-4 py-3 leading-relaxed">
+        <p className="mt-4 max-w-md rounded-2xl bg-neutral-500/15 border border-neutral-400/30 text-neutral-100 text-sm px-4 py-3 leading-relaxed">
           {error}
         </p>
       )}
@@ -318,8 +290,8 @@ export default function LocalCall({
               className={
                 'max-w-[85%] rounded-2xl px-3.5 py-2 text-[14.5px] leading-relaxed ' +
                 (t.role === 'user'
-                  ? 'bg-blue-600 text-white rounded-br-md'
-                  : 'bg-night-850 border border-blue-500/20 rounded-bl-md')
+                  ? 'bg-neutral-600 text-white rounded-br-md'
+                  : 'bg-night-850 border border-neutral-500/20 rounded-bl-md')
               }
             >
               {t.text}
@@ -328,48 +300,20 @@ export default function LocalCall({
         ))}
         {partialAssistant && (
           <div className="flex justify-start">
-            <p className="max-w-[85%] rounded-2xl rounded-bl-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-night-850/70 border border-blue-500/20">
+            <p className="max-w-[85%] rounded-2xl rounded-bl-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-night-850/70 border border-neutral-500/20">
               {partialAssistant}
             </p>
           </div>
         )}
-        {turns.length === 0 && !partialAssistant && status !== 'error' && (
-          <p className="text-center text-slate-500 text-sm pt-2">
-            Say hi — this call runs on your phone and free lanes, so it never uses Gemini
-            quota. The transcript is saved to your chat when you hang up.
+        {draft && <p className="text-right text-neutral-300">{draft}</p>}
+        {turns.length === 0 && !draft && !partialAssistant && status !== 'error' && (
+          <p className="text-center text-neutral-500 text-sm pt-2">
+            You can interrupt me while I speak.
           </p>
         )}
       </div>
 
-      <div className="mt-5 flex items-center gap-5">
-        <button
-          className={
-            'w-14 h-14 grid place-items-center rounded-full border transition-colors ' +
-            (muted ? 'bg-amber-500/20 border-amber-400/50 text-amber-200' : 'border-blue-500/35 text-slate-200 hover:bg-blue-500/10')
-          }
-          onClick={toggleMute}
-          aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-        >
-          {muted ? <MicOffIcon size={24} /> : <MicIcon size={24} />}
-        </button>
-        {(status === 'speaking' || status === 'thinking') && (
-          <button
-            className="w-14 h-14 grid place-items-center rounded-full border border-blue-500/35 text-slate-200 hover:bg-blue-500/10 transition-colors"
-            onClick={interrupt}
-            aria-label="Stop speaking and listen"
-          >
-            <StopIcon size={22} />
-          </button>
-        )}
-        <button
-          className="w-16 h-16 grid place-items-center rounded-full bg-red-500 hover:bg-red-400 active:bg-red-600 text-white shadow-lg shadow-red-500/30 transition-colors"
-          onClick={finish}
-          aria-label="End call"
-        >
-          <PhoneOffIcon size={27} />
-        </button>
-      </div>
-      <p className="mt-3 text-xs text-slate-500">Turn-based and free — no daily limit.</p>
+      <CallControls muted={muted} toggle={toggleMute} finish={finish} interrupt={status === 'speaking' || status === 'thinking' ? interrupt : undefined}/>
     </div>
   );
 }

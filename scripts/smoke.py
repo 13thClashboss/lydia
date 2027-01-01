@@ -23,7 +23,7 @@ with sync_playwright() as driver:
     home = 'http://127.0.0.1:5180/'
     app = context.new_page()
     app.goto(home)
-    expect(app.get_by_role('heading', name='Lydia')).to_be_visible()
+    expect(app.get_by_role('heading', name='Lydia', exact=True)).to_be_visible()
     assert app.evaluate('''async () => {
         const { classifyIntent } = await import('/src/router.ts');
         const { parseDeviceCommand } = await import('/src/deviceControl.ts');
@@ -67,7 +67,25 @@ with sync_playwright() as driver:
     expect(app.get_by_text('Hello from speech', exact=True)).to_be_visible()
     panel.screenshot(path='/tmp/lydia-panel.png')
     app.reload()
+    app.evaluate('''() => {
+        window.speech = null;
+        window.SpeechSynthesisUtterance = class {constructor(text){ this.text=text }};
+        window.speechSynthesis.getVoices = () => [{name:'Test',lang:'en-US'}];
+        window.speechSynthesis.speak = utter => {window.playing=utter; utter.onstart?.()};
+        window.speechSynthesis.cancel = () => {
+            const utter=window.playing; window.playing=null; utter?.onend?.();
+        };
+    }''')
     app.get_by_label('Live voice call with Lydia').click()
+    app.wait_for_function('!!window.speech')
+    app.evaluate("window.initial=speech; speech.onresult({results:[[{transcript:'Hello Lydia'}]]})")
+    app.wait_for_function("window.playing?.text==='Sample reply' && speech!==initial")
+    app.evaluate("speech.onresult({results:[Object.assign([{transcript:'Sample reply'}],{isFinal:false})]})")
+    assert app.evaluate('!!playing')
+    app.evaluate("speech.onresult({results:[Object.assign([{transcript:'Please stop now'}],{isFinal:false})]})")
+    app.wait_for_function('!playing')
+    expect(app.get_by_text('Please stop now',exact=True)).to_be_visible()
+    app.screenshot(path='/tmp/lydia-call.png')
     app.get_by_label('Mute microphone', exact=True).click()
     app.get_by_label('Unmute microphone', exact=True).click()
     app.get_by_label('End call', exact=True).click()

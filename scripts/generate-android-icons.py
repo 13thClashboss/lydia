@@ -12,7 +12,7 @@ from PIL import Image
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 SRC = os.path.join(ROOT, "public", "icons", "icon-512.png")
 RES = os.path.join(ROOT, "android", "app", "src", "main", "res")
-BG = (4, 7, 15)
+BG = (0, 0, 0)
 
 src = Image.open(SRC).convert("RGB")
 

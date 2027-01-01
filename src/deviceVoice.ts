@@ -1,3 +1,4 @@
+import { cleanDictation } from './voiceFlow';
 /**
  * Free on-device voice: system text-to-speech, system speech recognition,
  * and a cache for Gemini voice previews so re-testing a voice costs no quota.
@@ -160,6 +161,7 @@ function recognitionCtor(): RecognitionCtor | null {
 
 const dictation = registerPlugin<{
   listen(): Promise<{ text: string }>;
+  addListener(event: 'partial', cb: (data: { text: string }) => void): Promise<{ remove(): Promise<void> }>;
   stop(): Promise<void>;
 }>('Dictation');
 
@@ -172,21 +174,26 @@ export interface DeviceRecognition {
 }
 
 /** Listen once with the device's built-in speech recognition (free, no key). */
-export function startDeviceRecognition(onError?: (message: string) => void): DeviceRecognition | null {
+export function startDeviceRecognition(onError?: (message: string) => void, partial?: (text: string) => void): DeviceRecognition | null {
   if (isNative()) {
+    let stopped = false;
+    const listener = partial ? dictation.addListener('partial', e => { if (!stopped) partial(e.text); }).catch(() => null) : null;
     return {
-      result: dictation.listen().then(({ text }) => text.trim() || null).catch((e) => {
+      result: dictation.listen().then(({ text }) => cleanDictation(text ?? '') || null).catch((e) => {
         onError?.(e.message || 'Speech recognition unavailable.');
         return null;
+      }).finally(() => {
+        stopped = true;
+        void listener?.then(handle => handle?.remove()).catch(() => {});
       }),
-      stop: () => { void dictation.stop().catch(() => {}); },
+      stop: () => { stopped = true; void dictation.stop().catch(() => {}); },
     };
   }
   const Ctor = recognitionCtor();
   if (!Ctor) return null;
   const rec = new Ctor();
   rec.lang = 'en-US';
-  rec.interimResults = false;
+  rec.interimResults = !!partial;
   rec.continuous = false;
   rec.maxAlternatives = 1;
   let settled = false;
@@ -199,7 +206,8 @@ export function startDeviceRecognition(onError?: (message: string) => void): Dev
     };
     rec.onresult = (e: any) => {
       const text = e?.results?.[0]?.[0]?.transcript;
-      done(typeof text === 'string' && text.trim() ? text.trim() : null);
+      if (e?.results?.[0]?.isFinal === false) { partial?.(text ?? ''); return; }
+      done(typeof text === 'string' && text.trim() ? cleanDictation(text) : null);
     };
     rec.onerror = () => done(null);
     rec.onend = () => done(null);

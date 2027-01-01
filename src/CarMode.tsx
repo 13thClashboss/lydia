@@ -205,20 +205,20 @@ export default function CarMode({ onExit, onCommand, characterName = 'Lydia' }: 
   }, [onExit]);
 
   const quickButton =
-    'min-h-24 rounded-3xl bg-night-800 border border-night-700 text-2xl font-semibold text-slate-100 active:bg-night-700 disabled:opacity-40 px-4 py-5';
+    'min-h-24 rounded-3xl bg-night-800 border border-night-700 text-2xl font-semibold text-neutral-100 active:bg-night-700 disabled:opacity-40 px-4 py-5';
 
   return (
     <div className="fixed inset-0 z-50 bg-night-950 flex flex-col px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-[max(1.25rem,env(safe-area-inset-top))]">
       <div className="flex items-center justify-between">
         <div>
-          <p className="text-lg text-slate-400">Car Mode</p>
-          <h2 className="text-3xl font-bold text-slate-50">{characterName}</h2>
+          <p className="text-lg text-neutral-400">Car Mode</p>
+          <h2 className="text-3xl font-bold text-neutral-50">{characterName}</h2>
         </div>
         <button
           type="button"
           onClick={exit}
           aria-label="Exit Car Mode"
-          className="min-h-20 min-w-20 rounded-3xl bg-night-800 border border-night-700 text-slate-100 flex items-center justify-center active:bg-night-700"
+          className="min-h-20 min-w-20 rounded-3xl bg-night-800 border border-night-700 text-neutral-100 flex items-center justify-center active:bg-night-700"
         >
           <XIcon size={36} />
         </button>
@@ -226,9 +226,9 @@ export default function CarMode({ onExit, onCommand, characterName = 'Lydia' }: 
 
       <div className="flex-1 flex flex-col items-center justify-center gap-5 py-6" aria-live="polite">
         {transcript && phase !== 'confirm' && (
-          <p className="text-2xl text-accent-300 text-center">“{transcript}”</p>
+          <p className="text-2xl text-neutral-300 text-center">“{transcript}”</p>
         )}
-        <p className="text-3xl font-semibold text-slate-50 text-center leading-snug">
+        <p className="text-3xl font-semibold text-neutral-50 text-center leading-snug">
           {phase === 'confirm' ? confirmPrompt : reply}
         </p>
 
@@ -237,14 +237,14 @@ export default function CarMode({ onExit, onCommand, characterName = 'Lydia' }: 
             <button
               type="button"
               onClick={() => answerConfirm(true)}
-              className="min-h-32 rounded-3xl bg-accent-500 text-4xl font-bold text-white active:bg-accent-400"
+              className="min-h-32 rounded-3xl bg-neutral-500 text-4xl font-bold text-white active:bg-neutral-400"
             >
               Yes
             </button>
             <button
               type="button"
               onClick={() => answerConfirm(false)}
-              className="min-h-32 rounded-3xl bg-night-800 border border-night-700 text-4xl font-bold text-slate-100 active:bg-night-700"
+              className="min-h-32 rounded-3xl bg-night-800 border border-night-700 text-4xl font-bold text-neutral-100 active:bg-night-700"
             >
               No
             </button>
@@ -257,8 +257,8 @@ export default function CarMode({ onExit, onCommand, characterName = 'Lydia' }: 
             aria-label={phase === 'listening' ? 'Stop listening' : 'Tap and talk'}
             className={`mt-4 h-56 w-56 rounded-full flex flex-col items-center justify-center gap-2 text-2xl font-bold text-white disabled:opacity-50 ${
               phase === 'listening'
-                ? 'bg-red-500 animate-pulse'
-                : 'bg-accent-500 active:bg-accent-400'
+                ? 'bg-neutral-500 animate-pulse'
+                : 'bg-neutral-500 active:bg-neutral-400'
             }`}
           >
             <MicIcon size={72} />

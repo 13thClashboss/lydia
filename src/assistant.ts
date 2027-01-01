@@ -1,15 +1,7 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
-/** Phase 2+3 bridge: default-assistant role, "Hey Lydia" wake word, voiceprint. */
-
-export interface AssistLaunch {
-  source: 'voice_interaction' | 'wake_word' | 'recognition' | '';
-  keyword: string;
-  startLocalCall: boolean;
-  atMs: number;
-}
 export interface WakeWordStatus {
-  running: boolean; paused: boolean;
+  sensitivity: number; running: boolean; paused: boolean;
   state: 'stopped' | 'listening' | 'paused' | 'error';
   modelDownloaded: boolean; modelSizeBytes: number;
   downloading: boolean; downloadPercent: number;
@@ -23,7 +15,10 @@ export interface SpeakerStatus {
 }
 
 interface AssistantPlugin {
-  getPendingAssist(): Promise<AssistLaunch>;
+  setSensitivity(opts: { value: number }): Promise<WakeWordStatus>;
+  launchCall(opts: { engine: 'local' | 'gemini' }): Promise<void>;
+  speaker(opts: { enabled: boolean }): Promise<void>;
+  unlock(): Promise<void>;
   isDefaultAssistant(): Promise<{ isDefault: boolean; roleAvailable: boolean; currentAssistant: string }>;
   requestAssistantRole(): Promise<{ granted: boolean; method: 'already' | 'role' | 'settings' }>;
   openAssistantSettings(): Promise<{ granted: boolean; method: 'settings' }>;
@@ -40,7 +35,6 @@ interface AssistantPlugin {
   verifySpeaker(opts?: { seconds?: number; threshold?: number }):
     Promise<{ match: boolean; score: number; threshold: number; quiet: boolean }>;
   deleteSpeakerEnrollment(): Promise<{ enrolled: boolean }>;
-  addListener(event: 'assistLaunch', cb: (d: AssistLaunch) => void): Promise<{ remove(): Promise<void> }>;
   addListener(event: 'wakeWordDownloadProgress', cb: (d: { percent: number }) => void): Promise<{ remove(): Promise<void> }>;
   addListener(event: 'speakerModelProgress', cb: (d: { percent: number }) => void): Promise<{ remove(): Promise<void> }>;
 }
@@ -48,27 +42,10 @@ interface AssistantPlugin {
 const Native = registerPlugin<AssistantPlugin>('Assistant');
 export const hasAssistant = (): boolean => Capacitor.isNativePlatform();
 
-const WAKE_KEY = 'lydia-wake-word-on';
-export const wakeWordWanted = (): boolean => {
-  try { return localStorage.getItem(WAKE_KEY) === '1'; } catch { return false; }
-};
-export const setWakeWordWanted = (on: boolean) => {
-  try { localStorage.setItem(WAKE_KEY, on ? '1' : '0'); } catch { /* ignore */ }
-};
-
-export async function getPendingAssist(): Promise<AssistLaunch | null> {
-  if (!hasAssistant()) return null;
-  try {
-    const r = await Native.getPendingAssist();
-    return r?.source ? r : null;
-  } catch { return null; }
-}
-export function onAssistLaunch(cb: (d: AssistLaunch) => void): () => void {
-  if (!hasAssistant()) return () => {};
-  let handle: { remove: () => Promise<void> } | null = null;
-  Native.addListener('assistLaunch', cb).then((h) => { handle = h; }).catch(() => {});
-  return () => { handle?.remove().catch(() => {}); };
-}
+export const setSensitivity = (value: number) => Native.setSensitivity({ value });
+export const launchCall = (engine: 'local' | 'gemini') => Native.launchCall({ engine });
+export const routeSpeaker = (enabled: boolean) => Native.speaker({ enabled });
+export const unlockPhone = () => hasAssistant() ? Native.unlock() : Promise.resolve();
 export const isDefaultAssistant = () =>
   hasAssistant() ? Native.isDefaultAssistant() : Promise.resolve({ isDefault: false, roleAvailable: false, currentAssistant: '' });
 export const requestAssistantRole = () => Native.requestAssistantRole();

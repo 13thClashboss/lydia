@@ -2,7 +2,7 @@ import { LiveVision } from './LiveVision';
 import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb';
 import { OrbState } from './types';
-import { MicIcon, MicOffIcon, PhoneOffIcon } from './icons';
+import { CallControls } from './CallControls';
 
 export interface CallTurn {
   role: 'user' | 'assistant';
@@ -53,12 +53,14 @@ function base64ToBytes(b64: string): Uint8Array {
  */
 export default function LiveCall({
   apiKey,
+  onPhoneTask,
   voiceName,
   characterName,
   systemInstruction,
   onClose,
 }: {
   apiKey: string;
+  onPhoneTask?: (text: string, signal: AbortSignal) => Promise<string>;
   voiceName: string;
   characterName: string;
   systemInstruction: string;
@@ -141,7 +143,10 @@ export default function LiveCall({
     };
   };
 
+  const tasks = useRef(new Map<string, AbortController>());
   const teardown = () => {
+    tasks.current.forEach(c => c.abort());
+    tasks.current.clear();
     readyRef.current = false;
     processorRef.current?.disconnect();
     processorRef.current = null;
@@ -170,6 +175,7 @@ export default function LiveCall({
   };
 
   const finish = () => {
+    if (endedRef.current) return;
     endedRef.current = true;
     commitTurn('user');
     commitTurn('assistant');
@@ -231,6 +237,10 @@ export default function LiveCall({
                 },
               },
               systemInstruction: { parts: [{ text: systemInstruction }] },
+              tools: onPhoneTask ? [{functionDeclarations: [{
+                name: 'phone_task', description: 'Perform one explicitly requested Android task with Lydia.',
+                parameters: {type:'OBJECT', properties:{request:{type:'STRING',description:'Exact user request'}},required:['request']},
+              }]}] : undefined,
               inputAudioTranscription: {},
               outputAudioTranscription: {},
             },
@@ -256,6 +266,22 @@ export default function LiveCall({
           return;
         }
 
+        if (cancelled || endedRef.current || ws !== wsRef.current) return;
+        for (const id of msg.toolCallCancellation?.ids ?? []) tasks.current.get(id)?.abort();
+        if (onPhoneTask && msg.toolCall?.functionCalls) {
+          for (const {id,name,args} of msg.toolCall.functionCalls) {
+            if (name !== 'phone_task' || !id || tasks.current.has(id) || typeof args?.request !== 'string') continue;
+            const task = new AbortController();
+            tasks.current.set(id, task);
+            void onPhoneTask(args.request, task.signal)
+              .catch(() => 'Could not complete the requested task.')
+              .then(result => {
+                if (!task.signal.aborted && ws.readyState === WebSocket.OPEN)
+                  ws.send(JSON.stringify({toolResponse:{functionResponses:[{id,name,response:{result}}]}}));
+              }).finally(() => tasks.current.delete(id));
+          }
+          return;
+        }
         const content = msg.serverContent;
         if (!content) return;
 
@@ -373,20 +399,20 @@ export default function LiveCall({
             : 'Listening — go ahead and talk';
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
-      <p className="text-sm text-slate-400">Live call</p>
+    <div className="voice-screen fixed inset-0 z-50 overflow-y-auto bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
+      <p className="text-sm text-neutral-400">Live call</p>
       <h2 className="text-2xl font-bold mt-1">{characterName}</h2>
       {readyRef.current && wsRef.current ? (
         <LiveVision socket={wsRef.current}>
-          <Orb state={orbState} level={muted ? 0 : micLevel} size={128} />
+          <Orb state={orbState} level={muted ? 0 : micLevel} size={320} />
         </LiveVision>
-      ) : <Orb state={orbState} level={0} size={128} />}
-      <p className="mt-2 text-slate-300 text-center" aria-live="polite">
+      ) : <Orb state={orbState} level={0} size={320} />}
+      <p className="mt-2 text-neutral-300 text-center" aria-live="polite">
         {statusText}
       </p>
 
       {error && (
-        <p className="mt-4 max-w-md rounded-2xl bg-red-500/15 border border-red-400/30 text-red-100 text-sm px-4 py-3 leading-relaxed">
+        <p className="mt-4 max-w-md rounded-2xl bg-neutral-500/15 border border-neutral-400/30 text-neutral-100 text-sm px-4 py-3 leading-relaxed">
           {error}
         </p>
       )}
@@ -402,8 +428,8 @@ export default function LiveCall({
               className={
                 'max-w-[85%] rounded-2xl px-3.5 py-2 text-[14.5px] leading-relaxed ' +
                 (t.role === 'user'
-                  ? 'bg-blue-600 text-white rounded-br-md'
-                  : 'bg-night-850 border border-blue-500/20 rounded-bl-md')
+                  ? 'bg-neutral-600 text-white rounded-br-md'
+                  : 'bg-night-850 border border-neutral-500/20 rounded-bl-md')
               }
             >
               {t.text}
@@ -412,46 +438,28 @@ export default function LiveCall({
         ))}
         {partialUser && (
           <div className="flex justify-end">
-            <p className="max-w-[85%] rounded-2xl rounded-br-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-blue-600/60 text-white">
+            <p className="max-w-[85%] rounded-2xl rounded-br-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-neutral-600/60 text-white">
               {partialUser}
             </p>
           </div>
         )}
         {partialAssistant && (
           <div className="flex justify-start">
-            <p className="max-w-[85%] rounded-2xl rounded-bl-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-night-850/70 border border-blue-500/20">
+            <p className="max-w-[85%] rounded-2xl rounded-bl-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-night-850/70 border border-neutral-500/20">
               {partialAssistant}
             </p>
           </div>
         )}
         {turns.length === 0 && !partialUser && !partialAssistant && status !== 'error' && (
-          <p className="text-center text-slate-500 text-sm pt-2">
+          <p className="text-center text-neutral-500 text-sm pt-2">
             Say hi — what you both say will show up here, and the transcript is saved
             to your chat when you hang up.
           </p>
         )}
       </div>
 
-      <div className="mt-5 flex items-center gap-5">
-        <button
-          className={
-            'w-14 h-14 grid place-items-center rounded-full border transition-colors ' +
-            (muted ? 'bg-amber-500/20 border-amber-400/50 text-amber-200' : 'border-blue-500/35 text-slate-200 hover:bg-blue-500/10')
-          }
-          onClick={toggleMute}
-          aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-        >
-          {muted ? <MicOffIcon size={24} /> : <MicIcon size={24} />}
-        </button>
-        <button
-          className="w-16 h-16 grid place-items-center rounded-full bg-red-500 hover:bg-red-400 active:bg-red-600 text-white shadow-lg shadow-red-500/30 transition-colors"
-          onClick={finish}
-          aria-label="End call"
-        >
-          <PhoneOffIcon size={27} />
-        </button>
-      </div>
-      <p className="mt-3 text-xs text-slate-500">Muting the mic leaves video sharing on.</p>
+      <CallControls muted={muted} toggle={toggleMute} finish={finish} />
+      <p className="mt-3 text-xs text-neutral-500">Muting the mic leaves video sharing on.</p>
     </div>
   );
 }

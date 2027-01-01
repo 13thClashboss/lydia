@@ -7,10 +7,17 @@ import com.getcapacitor.CapConfig;
 
 public class AssistantPanelActivity extends MainActivity {
     @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        if (this instanceof VoicePanelActivity && bridge != null)
+            bridge.getWebView().evaluateJavascript("window.dispatchEvent(new Event('lydia-listen'))", null);
+    }
+
+    @Override
     protected void onCreate(Bundle state) {
         // Keep the same localhost origin as the launcher so settings are shared.
         config = new CapConfig.Builder(this)
-            .setStartPath("/?panel=1")
+            .setStartPath(this instanceof VoicePanelActivity ? "/?panel=1&listen=1" : "/?panel=1")
             .setBackgroundColor("#00000000")
             .create();
         super.onCreate(state);

@@ -2,6 +2,7 @@ package app.lydia.assistant
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -17,6 +18,7 @@ import com.getcapacitor.annotation.PermissionCallback
 class DictationPlugin : Plugin() {
     private var recognizer: SpeechRecognizer? = null
     private var pending: PluginCall? = null
+    private var offlineFailed = false
 
     @PluginMethod
     fun listen(call: PluginCall) {
@@ -35,8 +37,24 @@ class DictationPlugin : Plugin() {
             }
             complete(null)
             pending = call
+            WakeWordService.dictating = true
+            val offline = !offlineFailed && android.os.Build.VERSION.SDK_INT >= 31 &&
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
             try {
-                val engine = SpeechRecognizer.createSpeechRecognizer(context)
+                val engine = if (offline && android.os.Build.VERSION.SDK_INT >= 31)
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                else {
+                    val configured = android.provider.Settings.Secure.getString(
+                        context.contentResolver, "voice_recognition_service")
+                    if (configured?.substringBefore('/') == context.packageName) {
+                        val service = context.packageManager.queryIntentServices(
+                            Intent("android.speech.RecognitionService"), PackageManager.MATCH_SYSTEM_ONLY
+                        ).map { it.serviceInfo }.firstOrNull { it.packageName != context.packageName }
+                            ?: throw IllegalStateException("No system recognizer available.")
+                        SpeechRecognizer.createSpeechRecognizer(context,
+                            android.content.ComponentName(service.packageName, service.name))
+                    } else SpeechRecognizer.createSpeechRecognizer(context)
+                }
                 recognizer = engine
                 engine.setRecognitionListener(object : RecognitionListener {
                     override fun onResults(results: Bundle) {
@@ -47,6 +65,12 @@ class DictationPlugin : Plugin() {
                         if (pending !== call) return
                         val silence = error == SpeechRecognizer.ERROR_NO_MATCH ||
                             error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                        if (!silence && offline) {
+                            offlineFailed = true
+                            pending = null
+                            activity.window.decorView.post { if (pending == null && !activity.isFinishing) begin(call) else call.resolve() }
+                            return
+                        }
                         complete(null, if (silence) null else "Speech recognition failed ($error).")
                     }
                     override fun onReadyForSpeech(params: Bundle?) {}
@@ -54,13 +78,26 @@ class DictationPlugin : Plugin() {
                     override fun onRmsChanged(rmsdB: Float) {}
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
-                    override fun onPartialResults(results: Bundle?) {}
+                    override fun onPartialResults(results: Bundle?) {
+                        if (pending !== call) return
+                        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                        notifyListeners("partial", JSObject().put("text", text))
+                    }
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
                 engine.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
+                    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    .apply {
+                        if (android.os.Build.VERSION.SDK_INT >= 33)
+                            putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_LATENCY)
+                    })
             } catch (e: RuntimeException) {
-                complete(null, "Could not start speech recognition.")
+                if (offline) {
+                    offlineFailed = true
+                    pending = null
+                    begin(call)
+                } else complete(null, "Could not start speech recognition.")
             }
         }
     }
@@ -68,6 +105,7 @@ class DictationPlugin : Plugin() {
     private fun complete(text: String?, error: String? = null) {
         val call = pending
         pending = null
+        if (recognizer != null || call != null) WakeWordService.dictating = false
         recognizer?.destroy()
         recognizer = null
         if (error != null) call?.reject(error)
@@ -83,7 +121,7 @@ class DictationPlugin : Plugin() {
     }
 
     override fun handleOnStop() {
-        complete(null)
+        if (activity !is CallActivity) complete(null)
         super.handleOnStop()
     }
 

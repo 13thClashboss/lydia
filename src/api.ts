@@ -7,7 +7,7 @@ import {
   previewCacheKey,
   putCachedPreview,
 } from './deviceVoice';
-import { chatLocal, isNativeApp, tierLabel } from './localModel';
+import { chatLocal, isNativeApp, tierLabel, localDownloaded, refreshLocalState } from './localModel';
 import { LocalVoiceEngine, hasLocalVoices, localVoiceDownloaded, refreshLocalVoiceState } from './localTts';
 
 export interface ChatTurn {
@@ -71,7 +71,7 @@ const cleanBase = (p: Provider) => (p.baseUrl ?? '').trim().replace(/\/+$/, '');
 
 /** True when at least one chat lane points at a provider that could answer. */
 export function hasUsableChatProvider(settings: Settings): boolean {
-  if (settings.localFirst && isNativeApp()) return true;
+  if (isNativeApp() && (settings.localFirst || localDownloaded(settings.localTier))) return true;
   return settings.roles.chat.some((lane) => {
     const p = settings.providers.find((x) => x.id === lane.providerId);
     if (!p) return false;
@@ -223,7 +223,12 @@ export async function chatWithFallback(
   const lanes = settings.roles.chat.filter((l) =>
     settings.providers.some((p) => p.id === l.providerId),
   );
-  const localAvailable = settings.localFirst && isNativeApp();
+  if (isNativeApp() && settings.smartRouting && !localDownloaded(settings.localTier)) {
+    await refreshLocalState().catch(() => {});
+  }
+  signal.throwIfAborted();
+  const localAvailable = isNativeApp() && (settings.localFirst ||
+    (settings.smartRouting && localDownloaded(settings.localTier)));
   if (lanes.length === 0 && !localAvailable) {
     throw new Error('No chat provider is set up yet. Open Settings → Providers and add one.');
   }

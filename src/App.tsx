@@ -1,3 +1,4 @@
+import { runAgent, toolsPrompt } from './agent';
 import { AttachmentPicker } from './AttachmentPicker';
 import type { Attachment } from './attachments';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -11,7 +12,6 @@ import { SettingsScreen, SettingsTab } from './Settings';
 import {
   askGeminiAbout,
   hasGeminiKey,
-  chatWithFallback,
   generateImage,
   hasUsableChatProvider,
   onVoiceNotice,
@@ -27,21 +27,17 @@ import {
   hasDeviceControl,
   onSharedText,
   parseDeviceCommand,
-  deviceToolPrompt,
-  extractToolCalls,
-  stripToolMarkers,
   matchLearnedSkill,
-  learnSkill,
   recordSkillUse,
 } from './deviceControl';
 import { BrowserPanel } from './BrowserPanel';
-import { browseToolPrompt, extractBrowseCalls, stripBrowseMarkers, nativeBrowseExecutor, getDomSnapshot, formatSnapshotForModel, makeLog, AgentLogEntry, describeBrowseAction, waitForBrowserSettled } from './browserAgent';
-import { getPendingAssist, onAssistLaunch, resumeWakeWord, wakeWordWanted, startWakeWord } from './assistant';
+import { makeLog, AgentLogEntry, describeBrowseAction } from './browserAgent';
+import { launchCall } from './assistant';
 import { tryRunRoutinePhrase, onRoutineTriggered, handleRoutineTrigger } from './automation';
 import CarMode from './CarMode';
 import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
-import { ensureLocalReady, isNativeApp } from './localModel';
+import { ensureLocalReady, isNativeApp, localDownloaded, refreshLocalState } from './localModel';
 import { hasLocalVoices, refreshLocalVoiceState, speakLocalDetailed, stopLocalSpeech } from './localTts';
 import {
   loadChats,
@@ -54,11 +50,9 @@ import {
   wipeAll,
 } from './storage';
 import { Chat, DEVICE_TTS_ID, LOCAL_TTS_ZIPVOICE_ID, Memory, Message, OrbState, Settings, uid } from './types';
-import { ArrowUpRightIcon, BrainIcon, DownloadIcon, MenuIcon, MicIcon, PhoneIcon, PlusIcon, SendIcon, SettingsIcon, StopIcon, TrashIcon, VolumeIcon, XIcon } from './icons';
+import { BulbIcon, CompassIcon, EditIcon, LinesIcon, ChevronDownIcon, ChevronRightIcon, DatabaseIcon, SlidersIcon, SmartphoneIcon, UserIcon, MessageIcon, BrainIcon, DownloadIcon, MicIcon, PhoneIcon, SendIcon, SettingsIcon, StopIcon, TrashIcon, VolumeIcon, XIcon } from './icons';
 
-const MEMORY_MARKER = /\[\[REMEMBER:\s*([^\]]+)\]\]/g;
-
-function buildSystemPrompt(settings: Settings, memories: Memory[]): string {
+function buildSystemPrompt(settings: Settings, memories: Memory[], live = false): string {
   const memoryBlock =
     memories.length > 0
       ? `\n\nThings you remember about the user (use naturally, don't recite):\n${memories
@@ -67,24 +61,14 @@ function buildSystemPrompt(settings: Settings, memories: Memory[]): string {
       : '';
   return `${settings.character.personality}
 
-${deviceToolPrompt()}\n\n${browseToolPrompt()}
+${live ? (isNativeApp() ? 'Use the phone_task function for Android actions the user explicitly requests. Wait for its result before claiming success.' : '') : toolsPrompt()}
 
 Memory: when the user asks you to remember something, or shares an important lasting fact about themselves, end your reply with a line like [[REMEMBER: the fact, in third person]]. Only save lasting facts, not small talk. Never mention this marker system.${memoryBlock}`;
 }
 
-function extractMemories(text: string): { clean: string; saved: string[] } {
-  const saved: string[] = [];
-  const clean = text
-    .replace(MEMORY_MARKER, (_m, fact) => {
-      const f = String(fact).trim();
-      if (f) saved.push(f);
-      return '';
-    })
-    .trim();
-  return { clean, saved };
-}
-
-const panel = new URLSearchParams(location.search).get('panel') === '1';
+const query = new URLSearchParams(location.search);
+const panel = query.get('panel') === '1';
+const callTask = isNativeApp() && query.has('call');
 document.documentElement.classList.toggle('assistant-panel', panel);
 
 export default function App() {
@@ -106,9 +90,9 @@ export default function App() {
   }, []);
   const [showChats, setShowChats] = useState(false);
   const [recording, setRecording] = useState(false);
-  const [inCall, setInCall] = useState(false);
+  const [inCall, setInCall] = useState(callTask);
   const [pendingConfirm, setPendingConfirm] = useState<{ command: DeviceCommand; prompt: string } | null>(null);
-  const [callEngine, setCallEngine] = useState<'gemini' | 'local'>('local');
+  const [callEngine, setCallEngine] = useState<'gemini' | 'local'>(query.get('call') === 'gemini' ? 'gemini' : 'local');
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browserTarget, setBrowserTarget] = useState<{ url?: string; query?: string }>({});
   const [browserLog, setBrowserLog] = useState<AgentLogEntry[]>([]);
@@ -251,24 +235,13 @@ export default function App() {
     return onSharedText(receive);
   }, []);
 
-  // Default-assistant / wake-word launch: open straight into local call.
   useEffect(() => {
-    if (panel) return;
-    let lastAt = 0;
-    const launch = (d: { startLocalCall: boolean; atMs: number } | null) => {
-      if (!d?.startLocalCall || Math.abs(d.atMs - lastAt) < 2000) return;
-      lastAt = d.atMs;
-      setShowSettings(false);
-      setCallEngine('local');
-      setInCall(true);
-    };
-    getPendingAssist().then(launch).catch(() => {});
-    const off = onAssistLaunch(launch);
+    if (panel || callTask) return;
     // Geofence-triggered routines run with results as a notice.
     const offRoutine = onRoutineTriggered((e) => {
       handleRoutineTrigger(e).then((lines) => { if (lines.length) setNotice(lines.join(' ')); }).catch(() => {});
     });
-    return () => { off(); offRoutine(); };
+    return offRoutine;
   }, []);
 
   // Android app: warm up the on-device brain so the first reply is instant.
@@ -310,19 +283,22 @@ export default function App() {
     setShowChats(false);
   }, []);
 
+  const speechEpoch = useRef(0);
   const speak = useCallback(async (text: string) => {
     const clean = text.replace(/[*_#>`~]/g, '').trim();
     if (!clean) return;
+    const epoch = ++speechEpoch.current;
     setOrbState('speaking');
     try {
       const result = await synthesizeSpeech(settingsRef.current, clean);
+      if (epoch !== speechEpoch.current) return;
       if (result?.kind === 'local') {
         // Kokoro/Piper/Supertonic on the phone — free, unlimited, sentence-streamed.
         const local = await speakLocalDetailed(result.engine, clean, {
           voice: result.voice,
           speed: settingsRef.current.localVoiceSpeed,
         });
-        if (local.ok) return;
+        if (local.ok || epoch !== speechEpoch.current) return;
         // Local voice failed/timed out — say why, then fall through to
         // the device voice below so the reply is never silent.
         if (local.error) setNotice(local.error);
@@ -339,7 +315,7 @@ export default function App() {
               resolve(ok);
             }
           };
-          audio.onended = () => done(true);
+          audio.onended = audio.onpause = () => done(true);
           // Playback can be blocked when it starts long after the tap that
           // sent the message (e.g. local model generating) — that used to
           // fail silently. Now it falls through to the device voice.
@@ -363,11 +339,13 @@ export default function App() {
         );
       }
     } finally {
-      setOrbState('idle');
+      if (speechEpoch.current === epoch) setOrbState('idle');
     }
   }, []);
 
   const stopSpeaking = useCallback(() => {
+    speechEpoch.current++;
+    abortRef.current?.abort();
     audioRef.current?.pause();
     stopDeviceSpeech();
     stopLocalSpeech();
@@ -438,8 +416,8 @@ export default function App() {
           return;
         }
         const controller = new AbortController();
-        abortRef.current = controller;
         stopSpeaking();
+        abortRef.current = controller;
         setBusy(true);
         setOrbState('thinking');
         let answer = '';
@@ -530,6 +508,9 @@ export default function App() {
       const isImageAsk =
         settingsRef.current.smartRouting !== false &&
         classifyIntent(text, viaVoice).intent === 'image';
+      if (!isImageAsk && isNativeApp() && settingsRef.current.smartRouting && !hasUsableChatProvider(settingsRef.current)) {
+        await refreshLocalState().catch(() => {});
+      }
       if (!isImageAsk && !hasUsableChatProvider(settingsRef.current)) {
         setOrbState('idle');
         setNotice('Choose a chat provider in Settings → Providers.');
@@ -591,7 +572,7 @@ export default function App() {
       const s = settingsRef.current;
       const smart = s.smartRouting !== false;
       const route = classifyIntent(text, viaVoice);
-      const localWouldAnswer = s.localFirst && isNativeApp();
+      const localWouldAnswer = isNativeApp() && (s.localFirst || (smart && localDownloaded(s.localTier)));
       const shouldSpeak =
         s.replyStyle === 'always' || (viaVoice && s.replyStyle !== 'never');
       try {
@@ -632,88 +613,21 @@ export default function App() {
           }
           return;
         }
-        const preferCloud = smart && prefersCloud(route.intent) && localWouldAnswer;
-        // Agent loop: the model can call phone tools, see the results,
-        // and call more tools (up to 4 steps) before its final answer.
-        // It figures requests out itself (e.g. list_apps -> pick one ->
-        // open_app) instead of relying on hardcoded phrasings.
-        const loopHistory = history.filter(m => m.lane !== 'Gemini · attachment').map((m) => ({ role: m.role, content: m.content }));
-        let result: Awaited<ReturnType<typeof chatWithFallback>> | null = null;
-        let clean = '';
-        let saved: string[] = [];
-        const allToolResults: string[] = [];
-        for (let step = 0; step < 8; step++) {
-          streamed = '';
-          result = await chatWithFallback(
-            s,
-            buildSystemPrompt(s, memoriesRef.current),
-            loopHistory,
-            (piece) => {
-              streamed += piece;
-              patchAssistant({ content: stripBrowseMarkers(stripToolMarkers(extractMemories(streamed).clean)) });
-            },
-            (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
-            controller.signal,
-            { preferCloud },
-          );
-          const mem = extractMemories(result.text);
-          saved = [...saved, ...mem.saved];
-          const toolRes = hasDeviceControl() ? extractToolCalls(mem.clean) : { clean: mem.clean, calls: [] };
-          clean = toolRes.clean;
-          const browse = extractBrowseCalls(clean);
-          clean = browse.clean;
-          if (toolRes.calls.length === 0 && browse.calls.length === 0) break;
-          const confirmCall = toolRes.calls.find((c) => c.needsConfirm);
-          const runCalls = toolRes.calls.filter((c) => !c.needsConfirm);
-          const results: string[] = [];
-          for (const c of runCalls) {
-            try { results.push(await executeDeviceCommand(c.command)); }
-            catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
-          }
-          for (const action of browse.calls) {
+        const preferCloud = smart && prefersCloud(route.intent);
+        const result = await runAgent({
+          settings: s, system: buildSystemPrompt(s, memoriesRef.current),
+          turns: history.filter(m => m.lane !== 'Gemini · attachment').map(({role, content}) => ({role, content})),
+          signal: controller.signal, preferCloud,
+          show: content => { streamed = content; patchAssistant({content}); },
+          speak: shouldSpeak ? speak : undefined,
+          switchLane: label => setNotice(`Switched to ${label}.`),
+          pending: (command, prompt) => setPendingConfirm({command, prompt}),
+          browser: action => {
             setBrowserOpen(true);
             pushBrowserLog(makeLog('action', describeBrowseAction(action)));
-            try {
-              await nativeBrowseExecutor.execute(action);
-              await waitForBrowserSettled().catch(() => {});
-              const snap = await getDomSnapshot().catch(() => null);
-              results.push(snap ? `Browser snapshot:\n${formatSnapshotForModel(snap)}` : 'Browser action done; page not readable yet.');
-            } catch (e: any) { results.push(e?.message ?? 'Browser action failed.'); }
-          }
-          allToolResults.push(...results);
-          if (confirmCall) {
-            setPendingConfirm({
-              command: confirmCall.command,
-              prompt: confirmCall.confirmPrompt ?? 'Do it?',
-            });
-            allToolResults.push(confirmCall.confirmPrompt ?? 'Do it?');
-            clean = [clean, ...allToolResults].filter(Boolean).join('\n\n');
-            break;
-          }
-          // Only learn single-step, deterministic skills — a multi-step
-          // solve (list apps, pick random) must re-run the loop next time.
-          if (step === 0 && runCalls.length > 0 && !runCalls.some((c) => c.command.kind === 'listApps')) {
-            learnSkill(text, runCalls.map((c) => c.command));
-          }
-          if (step === 7) {
-            clean = [clean, ...allToolResults].filter(Boolean).join('\n\n');
-            break;
-          }
-          // Feed results back; model continues or answers finally.
-          loopHistory.push({ role: 'assistant', content: clean || '(used phone tools)' });
-          loopHistory.push({
-            role: 'user',
-            content: `Tool results:\n${results.join('\n')}\n\nContinue the original request. Call another tool if needed, otherwise give your final answer in one or two short sentences without tool markers. Do not repeat tool results verbatim unless the user asked for them.`,
-          });
-          patchAssistant({ content: [clean, ...results].filter(Boolean).join('\n\n') });
-        }
-        if (!result) throw new Error('No reply.');
-        if (allToolResults.length > 0 && !clean.includes(allToolResults[0])) {
-          // Final answer already summarizes; keep action confirmations visible
-          // only when the model gave no real answer.
-          if (!clean) clean = allToolResults.join('\n\n');
-        }
-        const toSave = [...saved];
+          },
+        });
+        const toSave = result.saved;
         if (rememberMatch && toSave.length === 0) {
           toSave.push(`User asked to remember: ${rememberMatch[1].trim()}`);
         }
@@ -723,35 +637,31 @@ export default function App() {
             ...prev,
           ]);
         }
+        if (controller.signal.aborted) throw new Error('Stopped');
         patchAssistant({
-          content: clean || result.text,
+          content: result.text,
           lane: result.laneLabel,
           // Only label it when routing actually changed which brain answered.
           routed: !smart
             ? undefined
-            : preferCloud
+            : preferCloud && localWouldAnswer
               ? result.answeredBy === 'cloud'
-                ? `Routed: ${route.intent === 'coding' ? 'coding' : 'hard question'} → ${result.laneLabel.split(' · ')[0]}`
-                : `Routed: ${route.intent === 'coding' ? 'coding' : 'hard question'} → on-device (cloud unavailable)`
+                ? `Routed: ${route.intent === 'reasoning' ? 'hard question' : route.intent} → ${result.laneLabel.split(' · ')[0]}`
+                : `Routed: ${route.intent === 'reasoning' ? 'hard question' : route.intent} → on-device (cloud unavailable)`
               : result.usedFallback && localWouldAnswer && result.answeredBy === 'cloud'
                 ? `Routed: chat → ${result.laneLabel.split(' · ')[0]} (on-device unavailable)`
                 : undefined,
           savedMemories: toSave.length ? toSave : undefined,
         });
         setBusy(false);
-        // Voice in = voice out, guaranteed (device voice fallback in speak()).
-        // Only an explicit "Never speak" reply style overrides it.
-        if (shouldSpeak) {
-          await speak(clean || stripToolMarkers(result.text));
-        } else {
-          setOrbState('idle');
-        }
+        setOrbState('idle');
       } catch (e: any) {
         setBusy(false);
         setOrbState('idle');
         if (controller.signal.aborted) {
-          patchAssistant({ content: streamed ? extractMemories(streamed).clean : 'Stopped.' });
+          patchAssistant({ content: streamed || 'Stopped.' });
         } else {
+          stopSpeaking();
           patchAssistant({
             content:
               streamed ||
@@ -780,7 +690,7 @@ export default function App() {
     // out of quota / not set up) — no recording upload, no key, no limit.
     if (shouldUseDeviceRecognition(settingsRef.current)) {
       let failure = '';
-      const rec = startDeviceRecognition((message) => { failure = message; });
+      const rec = startDeviceRecognition((message) => { failure = message; }, setNotice);
       if (rec) {
         recognitionRef.current = rec;
         setRecording(true);
@@ -871,6 +781,24 @@ export default function App() {
     if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
   };
 
+  const listenRef = useRef(startRecording);
+  listenRef.current = startRecording;
+  useEffect(() => {
+    if (!panel || !isNativeApp() || query.get('listen') !== '1') return;
+    let requested = true;
+    const start = () => {
+      if (requested && !document.hidden) {
+        requested = false;
+        void listenRef.current();
+      }
+    };
+    const listen = () => { requested = true; start(); };
+    document.addEventListener('visibilitychange', start);
+    const timer = window.setTimeout(start, 0);
+    window.addEventListener('lydia-listen', listen);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', start); window.removeEventListener('lydia-listen', listen); };
+  }, []);
+
   /* ---------- Live call (Gemini Live) ---------- */
 
   const geminiKey = settings.providers.find((p) => p.type === 'gemini' && p.apiKey.trim())?.apiKey ?? '';
@@ -890,6 +818,10 @@ export default function App() {
     }
     stopSpeaking();
     if (recording) stopRecording();
+    if (isNativeApp()) {
+      void launchCall(useLocal ? 'local' : 'gemini').catch(e => setNotice(e.message));
+      return;
+    }
     setCallEngine(useLocal ? 'local' : 'gemini');
     setInCall(true);
   };
@@ -906,6 +838,14 @@ export default function App() {
         ts: Date.now(),
         lane: t.role === 'assistant' ? (callEngine === 'local' ? 'Local call (free)' : 'Live call · gemini-live-1') : undefined,
       }));
+    if (callTask) {
+      if (messages.length) {
+        const chat = { id: uid(), title: 'Call · ' + messages[0].content.slice(0, 44), messages, updatedAt: Date.now() };
+        saveChats([chat, ...loadChats()]);
+      }
+      void CapacitorApp.exitApp();
+      return;
+    }
     if (messages.length === 0) return;
     if (activeChatId && chats.some((c) => c.id === activeChatId)) {
       setChats((prev) =>
@@ -926,7 +866,7 @@ export default function App() {
       setActiveChatId(chat.id);
     }
     setNotice('Call ended — transcript saved to this chat.');
-    if (wakeWordWanted()) resumeWakeWord();
+
   };
 
   const deleteChat = (id: string) => {
@@ -958,6 +898,7 @@ export default function App() {
   const sortedChats = [...chats].sort((a, b) => b.updatedAt - a.updatedAt);
   const showGreeting = !activeChat || activeChat.messages.length === 0;
 
+  if (callTask && !inCall) return null;
   return (
     <>
     {panel && <button className="panel-scrim" aria-label="Dismiss assistant" onClick={dismiss} />}
@@ -970,87 +911,45 @@ export default function App() {
           <button aria-label="Close assistant" onClick={dismiss}><XIcon size={20} /></button>
         </header>
       ) : <>
-      <header className="flex items-center gap-2 px-3 pb-2 pt-[max(0.6rem,env(safe-area-inset-top))]">
-        <button
-          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-slate-200 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
-          onClick={() => setShowChats(true)}
-          aria-label="Your chats"
-        >
-          <MenuIcon size={20} />
+      <header className="topbar">
+        <button aria-label="Your chats" onClick={() => setShowChats(true)}>
+          <Orb state={orbState} level={micLevel} size={44}/>
+          <h1>{settings.character.name}</h1><ChevronDownIcon size={16}/>
         </button>
-        <div className="flex-1 min-w-0">
-          <h1 className="font-bold text-[17px] leading-tight truncate">{settings.character.name}</h1>
-          <p className="text-xs text-slate-400 leading-tight">
-            {orbState === 'listening'
-              ? 'Listening… tap the mic again to send'
-              : orbState === 'thinking'
-                ? 'Thinking…'
-                : orbState === 'speaking'
-                  ? 'Speaking… tap the orb to stop'
-                  : hasProvider
-                    ? 'Ready'
-                    : 'Setup'}
-          </p>
-        </div>
-        <button
-          className="w-10 h-10 grid place-items-center rounded-full border border-emerald-400/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 active:bg-emerald-500/30 transition-colors"
-          onClick={startCall}
-          aria-label={`Live voice call with ${settings.character.name}`}
-          title="Live voice call"
-        >
-          <PhoneIcon size={19} />
-        </button>
-        <button
-          className="h-10 px-3.5 rounded-full border border-blue-500/25 text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
-          onClick={newChat}
-          aria-label="New chat"
-        >
-          <PlusIcon size={21} />
-        </button>
-        <button
-          className="w-10 h-10 grid place-items-center rounded-full border border-blue-500/25 text-slate-200 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
-          onClick={() => setShowSettings(true)}
-          aria-label="Settings"
-        >
-          <SettingsIcon size={20} />
-        </button>
+        <button className="glass" onClick={startCall} aria-label={`Live voice call with ${settings.character.name}`}><PhoneIcon size={19}/></button>
+        <button className="glass" onClick={newChat} aria-label="New chat"><EditIcon size={19}/></button>
+        <button className="glass" onClick={() => setShowSettings(true)} aria-label="Settings"><SettingsIcon size={19}/></button>
       </header>
-
-      {/* Orb */}
-      {(showGreeting || orbState !== 'idle') && <div className="flex justify-center pt-1 pb-1">
-        <button
-          onClick={() => orbState === 'speaking' && stopSpeaking()}
-          aria-label={orbState === 'speaking' ? 'Stop speaking' : `${settings.character.name} orb`}
-          className="rounded-full"
-        >
-          <Orb state={orbState} level={micLevel} size={showGreeting ? 112 : 48} />
-        </button>
-      </div>}
+      {orbState === 'speaking' && <button className="self-center glass rounded-full py-2 px-4 text-sm" onClick={stopSpeaking}>Stop speaking</button>}
       </>}
 
       {/* Messages */}
       <div ref={scrollRef} className="conversation flex-1 overflow-y-auto px-4 pb-4">
         {showGreeting && panel ? (
-          <p className="text-slate-300 text-sm">{hasProvider ? 'How can I help?' : 'Try a phone command or choose a provider in Settings.'}</p>
+          <p className="text-neutral-300 text-sm">{hasProvider ? 'How can I help?' : 'Try a phone command or choose a provider in Settings.'}</p>
         ) : showGreeting ? (
-          <div className="fade-up text-center pt-4 px-2">
-            <p className="text-xl font-semibold leading-snug">{settings.character.greeting}</p>
+          <div className="welcome fade-up">
+            <div className="salutation">
+              <Orb state={orbState} level={micLevel} size={156} />
+              <h2>Hello,<br/>I’m {settings.character.name}.</h2>
+              <p>{settings.character.greeting}</p>
+            </div>
             {!hasProvider && (
-              <div className="mt-5 mx-auto max-w-md rounded-3xl border border-blue-500/25 bg-night-850/80 px-5 py-5 text-left fade-up">
+              <div className="mt-5 mx-auto max-w-md rounded-3xl border border-neutral-500/25 bg-night-850/80 px-5 py-5 text-left fade-up">
                 <p className="font-semibold text-[16px]">Set up a provider to start chatting</p>
-                <p className="mt-1.5 text-slate-300 text-sm leading-relaxed">
+                <p className="mt-1.5 text-neutral-300 text-sm leading-relaxed">
                   Choose a free service or use your own API key. Keys stay on this device.
                 </p>
                 <div className="mt-4 flex flex-col gap-2">
                   <button
-                    className="rounded-2xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-semibold px-5 py-3 transition-colors"
+                    className="rounded-2xl bg-neutral-600 hover:bg-neutral-500 active:bg-neutral-700 text-white font-semibold px-5 py-3 transition-colors"
                     onClick={() => openSettings('providers')}
                   >
                     Add a free provider
                   </button>
                   {isNativeApp() && (
                     <button
-                      className="rounded-2xl border border-blue-400/40 text-sky-200 font-semibold px-5 py-3 hover:bg-blue-500/10 active:bg-blue-500/20 transition-colors"
+                      className="rounded-2xl border border-neutral-400/40 text-neutral-200 font-semibold px-5 py-3 hover:bg-neutral-500/10 active:bg-neutral-500/20 transition-colors"
                       onClick={() => openSettings('local')}
                     >
                       Download on-device model
@@ -1062,28 +961,29 @@ export default function App() {
             {canInstall && (
               <div className="mt-4">
                 <button
-                  className="rounded-2xl border border-blue-400/40 text-sky-200 font-semibold px-5 py-3 inline-flex items-center gap-2 hover:bg-blue-500/10 transition-colors"
+                  className="rounded-2xl border border-neutral-400/40 text-neutral-200 font-semibold px-5 py-3 inline-flex items-center gap-2 hover:bg-neutral-500/10 transition-colors"
                   onClick={install}
                 >
                   <DownloadIcon size={18} /> Install app
                 </button>
-                <p className="mt-2 text-xs text-slate-500">
+                <p className="mt-2 text-xs text-neutral-500">
                   Adds Lydia to your home screen like a real app.
                 </p>
               </div>
             )}
-            {hasProvider && <div className="mt-6 mx-auto grid max-w-sm gap-2">
-              {[
-                'What can you do?',
-                'Give me a quick idea for dinner',
-                'Help me plan tomorrow',
-              ].map((suggestion) => (
-                <button
-                  key={suggestion}
-                  className="rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-left text-sm text-slate-200 hover:bg-white/10"
-                  onClick={() => send(suggestion)}
-                >
-                  <ArrowUpRightIcon size={17} className="float-right text-sky-300" />{suggestion}
+            {hasProvider && <div className="ideas">
+              {([
+                [BulbIcon, 'Ideas', 'Brainstorm something new', 'Brainstorm ideas for '],
+                [LinesIcon, 'Explain', 'Make a complex topic simple', 'Explain in simple terms: '],
+                [EditIcon, 'Write', 'Draft an email or post', 'Write a draft of '],
+                [CompassIcon, 'Plan', 'Organize your day', 'Help me plan '],
+              ] as const).map(([Icon, label, hint, prompt]) => (
+                <button key={label} className="glass" onClick={() => {
+                  setInput(prompt);
+                  document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();
+                }}>
+                  <span className="glass"><Icon size={21}/></span>
+                  <strong>{label}</strong><small>{hint}</small>
                 </button>
               ))}
             </div>}
@@ -1092,19 +992,20 @@ export default function App() {
           <div className="space-y-4 pt-2">
             {activeChat!.messages.map((m) => (
               <div key={m.id} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+                {m.role === 'assistant' && !panel && <Orb state="idle" size={32} />}
                 <div
                   className={
                     'max-w-[88%] sm:max-w-[78%] rounded-3xl px-4 py-3 text-[15.5px] leading-relaxed fade-up ' +
                     (m.role === 'user'
-                      ? 'bg-blue-600 text-white rounded-br-lg'
-                      : 'bg-night-850 border border-blue-500/20 rounded-bl-lg')
+                      ? 'user-bubble'
+                      : 'reply-bubble')
                   }
                 >
                   {m.role === 'assistant' && m.content === '' ? (
                     <span className="flex gap-1.5 py-1" aria-label="Thinking">
-                      <span className="typing-dot w-2 h-2 rounded-full bg-sky-300 inline-block" />
-                      <span className="typing-dot w-2 h-2 rounded-full bg-sky-300 inline-block" />
-                      <span className="typing-dot w-2 h-2 rounded-full bg-sky-300 inline-block" />
+                      <span className="typing-dot w-2 h-2 rounded-full bg-neutral-300 inline-block" />
+                      <span className="typing-dot w-2 h-2 rounded-full bg-neutral-300 inline-block" />
+                      <span className="typing-dot w-2 h-2 rounded-full bg-neutral-300 inline-block" />
                     </span>
                   ) : m.role === 'assistant' ? (
                     <div className="md">
@@ -1117,37 +1018,37 @@ export default function App() {
                     <img
                       src={m.image}
                       alt="Generated image"
-                      className="mt-2 w-full max-w-sm rounded-2xl border border-blue-500/25"
+                      className="mt-2 w-full max-w-sm rounded-2xl border border-neutral-500/25"
                     />
                   )}
                   {m.needsGeminiKey && (
                     <button
-                      className="mt-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-sm font-semibold px-4 py-2 transition-colors"
+                      className="mt-2.5 rounded-xl bg-neutral-600 hover:bg-neutral-500 active:bg-neutral-700 text-white text-sm font-semibold px-4 py-2 transition-colors"
                       onClick={() => openSettings('providers')}
                     >
                       Add a free Gemini key
                     </button>
                   )}
                   {m.savedMemories && m.savedMemories.length > 0 && (
-                    <p className="mt-2 text-xs text-sky-200 bg-blue-500/15 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
+                    <p className="mt-2 text-xs text-neutral-200 bg-neutral-500/15 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
                       <BrainIcon size={14} className="shrink-0" /> Remembered: {m.savedMemories.join(' · ')}
                     </p>
                   )}
                   {m.role === 'assistant' && m.content && (
                     <div className="mt-2 flex items-center gap-3">
                       <button
-                        className="text-xs text-sky-300 font-medium inline-flex items-center gap-1.5 rounded-full border border-sky-400/25 px-2.5 py-1 hover:bg-sky-500/10 active:bg-sky-500/20 transition-colors"
+                        className="text-xs text-neutral-300 font-medium inline-flex items-center gap-1.5 rounded-full border border-neutral-400/25 px-2.5 py-1 hover:bg-neutral-500/10 active:bg-neutral-500/20 transition-colors"
                         onClick={() => (orbState === 'speaking' ? stopSpeaking() : speak(m.content))}
                         aria-label={orbState === 'speaking' ? 'Stop speaking' : 'Listen to this message'}
                       >
                         {orbState === 'speaking' ? <StopIcon size={13} /> : <VolumeIcon size={14} />}
                         {orbState === 'speaking' ? 'Stop' : 'Listen'}
                       </button>
-                      {!panel && m.lane && <span className="text-[11px] text-slate-500">{m.lane}</span>}
+                      {!panel && m.lane && <span className="text-[11px] text-neutral-500">{m.lane}</span>}
                     </div>
                   )}
                   {m.routed && (
-                    <p className="mt-1.5 text-[11px] text-sky-300/80">{m.routed}</p>
+                    <p className="mt-1.5 text-[11px] text-neutral-300/80">{m.routed}</p>
                   )}
                 </div>
               </div>
@@ -1167,16 +1068,16 @@ export default function App() {
         />
       )}
       {pendingConfirm && (
-        <div className="mx-4 mb-2 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-amber-100 text-sm px-4 py-3 fade-up flex items-center gap-3">
+        <div className="mx-4 mb-2 rounded-2xl bg-neutral-500/15 border border-neutral-400/40 text-neutral-100 text-sm px-4 py-3 fade-up flex items-center gap-3">
           <span className="flex-1">{pendingConfirm.prompt}</span>
           <button
-            className="shrink-0 rounded-full bg-blue-600 hover:bg-blue-500 text-white font-semibold px-4 py-2"
+            className="shrink-0 rounded-full bg-neutral-600 hover:bg-neutral-500 text-white font-semibold px-4 py-2"
             onClick={() => send('yes')}
           >
             Yes
           </button>
           <button
-            className="shrink-0 rounded-full border border-amber-300/50 px-4 py-2 font-semibold"
+            className="shrink-0 rounded-full border border-neutral-300/50 px-4 py-2 font-semibold"
             onClick={() => send('no')}
           >
             No
@@ -1185,7 +1086,7 @@ export default function App() {
       )}
 
       {notice && (
-        <div className="mx-4 mb-2 rounded-2xl bg-blue-500/15 border border-blue-400/30 text-sky-100 text-sm px-4 py-2.5 fade-up">
+        <div className="mx-4 mb-2 rounded-2xl bg-neutral-500/15 border border-neutral-400/30 text-neutral-100 text-sm px-4 py-2.5 fade-up">
           {notice}
         </div>
       )}
@@ -1193,20 +1094,20 @@ export default function App() {
       {attachment && <div className="mx-4 mb-2 flex items-center gap-2 rounded-2xl bg-night-700 px-3 py-2 text-sm">
         <div className="min-w-0 flex-1">
           <p className="truncate">{attachment.name}</p>
-          <p className="text-xs text-sky-200">Send shares this with Gemini for one question.</p>
+          <p className="text-xs text-neutral-200">Send shares this with Gemini for one question.</p>
         </div>
         <button disabled={busy} className="p-2" aria-label="Remove attachment" onClick={() => setAttachment(undefined)}><XIcon size={18}/></button>
       </div>}
       {/* Composer */}
       <div className="px-2 pb-[max(0.8rem,env(safe-area-inset-bottom))] pt-1">
-        <div className="flex items-end gap-1 rounded-3xl bg-night-850 border border-blue-500/25 p-2">
+        <div className="composer glass">
           <AttachmentPicker screen={panel && isNativeApp()} disabled={busy || recording || !!pendingConfirm}
             notice={setNotice} attach={setAttachment} />
           <button
             disabled={busy || !!attachment}
             className={
               'disabled:opacity-40 w-11 h-11 shrink-0 grid place-items-center rounded-full transition-colors ' +
-              (recording ? 'bg-red-500 text-white animate-pulse' : 'border border-blue-500/30 text-slate-200 hover:bg-blue-500/10 active:bg-blue-500/20')
+              (recording ? 'bg-neutral-500 text-white animate-pulse' : 'border border-neutral-500/30 text-neutral-200 hover:bg-neutral-500/10 active:bg-neutral-500/20')
             }
             onClick={() => (recording ? stopRecording() : startRecording())}
             aria-label={recording ? 'Stop and send voice message' : 'Talk to Lydia'}
@@ -1215,10 +1116,10 @@ export default function App() {
           </button>
           <textarea
             aria-label="Message"
-            className="min-w-0 flex-1 bg-transparent outline-none resize-none max-h-32 py-2.5 px-1 text-[16px] placeholder:text-slate-500"
+            className="min-w-0 flex-1 bg-transparent outline-none resize-none max-h-32 py-2.5 px-1 text-[16px] placeholder:text-neutral-500"
             rows={1}
             value={input}
-            placeholder={attachment ? 'Ask about this…' : recording ? 'Listening…' : hasProvider || panel ? `Message ${settings.character.name}…` : 'Message or command…'}
+            placeholder={attachment ? 'Ask about this…' : recording ? 'Listening…' : hasProvider || panel ? `Ask ${settings.character.name} anything…` : 'Message or command…'}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !recording) {
@@ -1229,15 +1130,15 @@ export default function App() {
           />
           {busy ? (
             <button
-              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-red-500/85 hover:bg-red-500 text-white transition-colors"
-              onClick={() => abortRef.current?.abort()}
+              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-neutral-500/85 hover:bg-neutral-500 text-white transition-colors"
+              onClick={stopSpeaking}
               aria-label="Stop generating"
             >
               <StopIcon size={18} />
             </button>
           ) : (
             <button
-              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:opacity-40 text-white transition-colors"
+              className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-neutral-600 hover:bg-neutral-500 active:bg-neutral-700 disabled:opacity-40 text-white transition-colors"
               disabled={recording || !input.trim()}
               onClick={() => send(input, false, attachment)}
               aria-label="Send message"
@@ -1252,32 +1153,33 @@ export default function App() {
       {showChats && (
         <div className="fixed inset-0 z-40 bg-black/60" onClick={() => setShowChats(false)}>
           <aside
-            className="fade-up h-full w-[84%] max-w-xs bg-night-900 border-r border-blue-500/25 p-4 overflow-y-auto"
+            className="drawer glass fade-up"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h2 className="font-bold text-lg">Your chats</h2>
-              <button className="w-9 h-9 grid place-items-center rounded-full text-slate-300 hover:bg-blue-500/10 transition-colors" onClick={() => setShowChats(false)} aria-label="Close">
+              <div className="flex items-center gap-2"><Orb state="idle" size={56}/><div><h2 className="text-2xl">{settings.character.name}</h2><p className="text-sm text-neutral-400">AI assistant</p></div></div>
+              <button className="w-9 h-9 grid place-items-center rounded-full text-neutral-300 hover:bg-neutral-500/10 transition-colors" onClick={() => setShowChats(false)} aria-label="Close">
                 <XIcon size={19} />
               </button>
             </div>
             <button
-              className="mt-4 w-full rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-semibold py-3 inline-flex items-center justify-center gap-2 transition-colors"
+              className="mt-4 w-full rounded-2xl bg-neutral-600 hover:bg-neutral-500 text-white font-semibold py-3 inline-flex items-center justify-center gap-2 transition-colors"
               onClick={newChat}
             >
-              <PlusIcon size={18} /> New chat
+              <EditIcon size={18} /> New chat
             </button>
-            <ul className="mt-4 space-y-1.5">
+            <h3>Recent</h3><ul>
               {sortedChats.map((c) => (
                 <li
                   key={c.id}
                   className={
                     'flex items-center gap-2 rounded-2xl px-3 py-2.5 border ' +
                     (c.id === activeChatId
-                      ? 'bg-blue-600/20 border-blue-400/40'
+                      ? 'bg-neutral-600/20 border-neutral-400/40'
                       : 'border-transparent hover:bg-night-800')
                   }
                 >
+                  <MessageIcon size={17}/>
                   <button
                     className="flex-1 text-left min-w-0"
                     onClick={() => {
@@ -1289,7 +1191,7 @@ export default function App() {
                     }}
                   >
                     <span className="block truncate text-[15px] font-medium">{c.title || 'Chat'}</span>
-                    <span className="block text-xs text-slate-500">
+                    <span className="block text-xs text-neutral-500">
                       {new Date(c.updatedAt).toLocaleDateString(undefined, {
                         month: 'short',
                         day: 'numeric',
@@ -1298,7 +1200,7 @@ export default function App() {
                     </span>
                   </button>
                   <button
-                    className="text-red-300/80 hover:text-red-200 p-2 rounded-full hover:bg-red-500/10 transition-colors"
+                    className="text-neutral-300/80 hover:text-neutral-200 p-2 rounded-full hover:bg-neutral-500/10 transition-colors"
                     aria-label="Delete chat"
                     onClick={() => {
                       if (confirm('Delete this chat?')) deleteChat(c.id);
@@ -1309,17 +1211,23 @@ export default function App() {
                 </li>
               ))}
               {sortedChats.length === 0 && (
-                <li className="text-slate-400 text-sm px-1 pt-2">
+                <li className="text-neutral-400 text-sm px-1 pt-2">
                   No chats yet — say hi and your first one will show up here.
                 </li>
               )}
             </ul>
+            <h3>Settings</h3>
+            {([[DatabaseIcon,'Providers','providers'],[SlidersIcon,'Models & voice','roles'],[SmartphoneIcon,'Device control','device'],[UserIcon,'Character','character']] as const)
+              .map(([Icon,label,tab]) => <button className="drawer-link" key={tab} onClick={() => { setShowChats(false); openSettings(tab); }}>
+                <Icon size={19}/>{label}<ChevronRightIcon size={16}/>
+              </button>)}
           </aside>
         </div>
       )}
 
       {inCall && callEngine === 'local' && (
         <LocalCall
+          remember={facts => setMemories(prev => [...facts.map(text => ({id:uid(), text, ts:Date.now()})), ...prev])}
           settings={settings}
           systemInstruction={`${buildSystemPrompt(settings, memories)}\n\nYou are on a voice call. Talk like a real conversation: short, natural replies (1-3 sentences), no markdown, no lists read aloud. If the user asks you to remember something, say you will — it gets saved from the transcript.`}
           onClose={endCall}
@@ -1327,10 +1235,20 @@ export default function App() {
       )}
       {inCall && callEngine === 'gemini' && (
         <LiveCall
+          onPhoneTask={isNativeApp() ? async (request, signal) => {
+            if (document.hidden || !window.confirm('Let Lydia handle this phone request?\n' + request)) return 'Cancelled.';
+            const answer = await runAgent({
+              settings, system: buildSystemPrompt(settings, memories),
+              turns: [{role:'user',content:request}], signal,
+              preferCloud: settings.smartRouting && prefersCloud(classifyIntent(request, true).intent),
+              show: () => {},
+            });
+            return answer.text;
+          } : undefined}
           apiKey={geminiKey}
           voiceName={settings.voiceName}
           characterName={settings.character.name}
-          systemInstruction={`${buildSystemPrompt(settings, memories)}\n\nYou are on a live voice call. Talk like a real conversation: short, natural replies, no markdown, no lists read aloud. If the user asks you to remember something, say you will — it gets saved from the transcript.`}
+          systemInstruction={`${buildSystemPrompt(settings, memories, true)}\n\nYou are on a live voice call. Talk like a real conversation: short, natural replies, no markdown, no lists read aloud. If the user asks you to remember something, say you will — it gets saved from the transcript.`}
           onClose={endCall}
         />
       )}

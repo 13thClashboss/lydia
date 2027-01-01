@@ -10,76 +10,24 @@ import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
 
-object AssistantLaunch {
-    const val EXTRA_ASSIST = "app.lydia.assistant.extra.ASSIST"
-    const val EXTRA_SOURCE = "app.lydia.assistant.extra.SOURCE"
-    const val EXTRA_KEYWORD = "app.lydia.assistant.extra.KEYWORD"
-    const val EXTRA_START_LOCAL_CALL = "app.lydia.assistant.extra.START_LOCAL_CALL"
-
-    const val SOURCE_VOICE_INTERACTION = "voice_interaction"
-    const val SOURCE_WAKE_WORD = "wake_word"
-    const val SOURCE_RECOGNITION = "recognition"
-
-    /** One pending launch, kept process-wide so a cold start (plugin not
-     *  loaded yet when the intent arrives) is not lost. AssistantPlugin
-     *  consumes it in load()/handleOnNewIntent(). */
-    data class Pending(
-        val source: String,
-        val keyword: String?,
-        val startLocalCall: Boolean,
-        val atMs: Long,
-    )
-
-    @Volatile
-    private var pending: Pending? = null
-
-    fun intent(
-        context: Context,
-        source: String,
-        keyword: String? = null,
-        startLocalCall: Boolean = true,
-    ): Intent = Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-            Intent.FLAG_ACTIVITY_SINGLE_TOP or
-            Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(EXTRA_ASSIST, true)
-        putExtra(EXTRA_SOURCE, source)
-        if (keyword != null) putExtra(EXTRA_KEYWORD, keyword)
-        putExtra(EXTRA_START_LOCAL_CALL, startLocalCall)
-    }
-
-    /** Record and launch from the wake-word service. */
-    fun launch(
-        context: Context,
-        source: String,
-        keyword: String? = null,
-        startLocalCall: Boolean = true,
-    ) {
-        pending = Pending(source, keyword, startLocalCall, System.currentTimeMillis())
-        try {
-            context.startActivity(intent(context, source, keyword, startLocalCall))
-        } catch (e: Exception) {
-            // Background-activity-launch restrictions can bite on some OEM
-            // builds; the pending record + wake notification tap still get
-            // the user in, and JS picks the launch up on next foreground.
-            Log.w(TAG, "assist launch blocked: ${e.message}")
-        }
-    }
-
-    @Synchronized
-    fun consumePending(): Pending? {
-        val p = pending
-        pending = null
-        return p
-    }
-
-    private const val TAG = "LydiaAssistant"
-}
-
 /** Entry point the system binds to when Lydia is the default assistant. */
 class AssistantService : VoiceInteractionService() {
+    companion object {
+        @Volatile var current: AssistantService? = null
+            private set
+    }
+
+    override fun onShutdown() {
+        if (current === this) current = null
+        super.onShutdown()
+    }
+    override fun onLaunchVoiceAssistFromKeyguard() {
+        showSession(Bundle(), 0)
+    }
+
     override fun onReady() {
         super.onReady()
+        current = this
         Log.i("LydiaAssistant", "VoiceInteractionService ready")
     }
 }
@@ -87,7 +35,7 @@ class AssistantService : VoiceInteractionService() {
 /** Creates a session per assist invocation. Declared in
  *  res/xml/voice_interaction.xml (android:sessionService). */
 class AssistantSessionService : VoiceInteractionSessionService() {
-    override fun onNewSession(args: Bundle): VoiceInteractionSession =
+    override fun onNewSession(args: Bundle?): VoiceInteractionSession =
         AssistantSession(this)
 }
 
@@ -96,12 +44,18 @@ class AssistantSessionService : VoiceInteractionSessionService() {
 class AssistantSession(context: Context) : VoiceInteractionSession(context) {
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        val locked = context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
+        val target = when {
+            CallActivity.current != null -> CallActivity.current!!.intent
+            locked || args?.getBoolean("wake") == true -> CallActivity.intent(context, "local")
+            else -> Intent(context, VoicePanelActivity::class.java)
+        }
         try {
-            startAssistantActivity(Intent(context, AssistantPanelActivity::class.java))
+            startAssistantActivity(target)
         } catch (e: RuntimeException) {
             Log.w("LydiaAssistant", "Assistant launch failed", e)
             try {
-                context.startActivity(Intent(context, AssistantPanelActivity::class.java)
+                context.startActivity(target
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (blocked: RuntimeException) {
                 Log.w("LydiaAssistant", "Panel launch blocked", blocked)
@@ -139,3 +93,6 @@ class AssistantRecognitionService : RecognitionService() {
         }
     }
 }
+
+/** Only Android’s bound voice session opens the auto-listening panel. */
+class VoicePanelActivity : AssistantPanelActivity()

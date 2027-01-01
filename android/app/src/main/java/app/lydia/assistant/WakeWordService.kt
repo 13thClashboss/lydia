@@ -42,11 +42,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * downloads on demand (~17.6 MB) from the official sherpa-onnx GitHub
  * release into app-private storage, exactly like the TTS voice packs.
  *
- * On detection the app is launched with the assist extra (local call
- * requested) and listening PAUSES — the local call needs the mic, and two
- * recorders fighting over it helps nobody. JS resumes listening when the
- * call ends (AssistantPlugin.resumeWakeWord), or the user taps Resume on
- * the persistent notification.
+ * Voice matching gates the call handoff. The recorder waits while the call
+ * or dictation owns the mic, then resumes without a JavaScript callback.
  *
  * Everything degrades gracefully: no model / no mic permission / spotter
  * fails to load -> state + lastError are set, the service stops itself,
@@ -158,10 +155,12 @@ class WakeWordService : Service() {
      * Pause/resume/stop are flags this loop polls.
      */
     private fun listenLoop() {
+        var reload = false
         var recorder: AudioRecord? = null
         var spotter: KeywordSpotter? = null
         var stream: OnlineStream? = null
         try {
+            val level = sensitivity(this)
             writeKeywordsFile(applicationContext)
             val dir = modelDir(applicationContext)
             spotter = KeywordSpotter(
@@ -182,7 +181,7 @@ class WakeWordService : Service() {
                     maxActivePaths = 4,
                     keywordsFile = keywordsFile(applicationContext).absolutePath,
                     keywordsScore = 1.5f,
-                    keywordsThreshold = 0.25f,
+                    keywordsThreshold = 0.15f,
                     numTrailingBlanks = 2,
                 ),
             )
@@ -210,16 +209,22 @@ class WakeWordService : Service() {
             val floats = FloatArray(CHUNK_SAMPLES)
             var recording = true
             var lastDetectMs = 0L
+            val history = FloatArray(2 * SAMPLE_RATE)
+            var cursor = 0
 
             while (running.get()) {
-                if (paused.get()) {
+                if (sensitivity(this) != level) {
+                    reload = true
+                    break
+                }
+                if (paused.get() || held()) {
                     if (recording) {
                         try { recorder.stop() } catch (_: Exception) {}
                         recording = false
                         state = STATE_PAUSED
                         refreshNotification()
                     }
-                    Thread.sleep(200)
+                    Thread.sleep(60)
                     continue
                 }
                 if (!recording) {
@@ -230,6 +235,7 @@ class WakeWordService : Service() {
                     // Drop audio buffered across the pause so a stale
                     // half-phrase can't trigger a phantom detection.
                     spotter.reset(stream)
+                    history.fill(0f)
                 }
                 val n = recorder.read(pcm, 0, pcm.size)
                 if (n <= 0) {
@@ -238,7 +244,12 @@ class WakeWordService : Service() {
                     Thread.sleep(200)
                     continue
                 }
-                for (i in 0 until n) floats[i] = pcm[i] / 32768f
+                for (i in 0 until n) {
+                    val sample = pcm[i] / 32768f
+                    history[cursor] = sample
+                    cursor = (cursor + 1) % history.size
+                    floats[i] = (sample * 1.8f).coerceIn(-1f, 1f)
+                }
                 stream.acceptWaveform(
                     if (n == floats.size) floats else floats.copyOf(n),
                     SAMPLE_RATE,
@@ -251,7 +262,15 @@ class WakeWordService : Service() {
                         spotter.reset(stream)
                         if (now - lastDetectMs >= DETECT_COOLDOWN_MS) {
                             lastDetectMs = now
-                            onDetected(result.keyword)
+                            val recent = FloatArray(history.size) { history[(cursor + it) % history.size] }
+                            val matched = runCatching { WakeVoice.matches(this, recent) }
+                                .onFailure { lastError = "Voice verification failed. Re-enroll your voice." }
+                                .getOrDefault(false)
+                            if (matched && running.get() && !paused.get() && !held()) {
+                                lastError = null
+                                onDetected(result.keyword)
+                            }
+                            break
                         }
                     }
                 }
@@ -263,11 +282,15 @@ class WakeWordService : Service() {
                 state = STATE_ERROR
             }
         } finally {
-            running.set(false)
             try { recorder?.stop() } catch (_: Exception) {}
             try { recorder?.release() } catch (_: Exception) {}
             try { stream?.release() } catch (_: Exception) {}
             try { spotter?.release() } catch (_: Exception) {}
+            if (reload && running.get()) {
+                Thread({ listenLoop() }, "lydia-wake-word").start()
+                return
+            }
+            running.set(false)
             if (state == STATE_LISTENING || state == STATE_PAUSED) state = STATE_STOPPED
             // If we died on our own (error), don't leave a zombie FGS.
             try {
@@ -282,16 +305,18 @@ class WakeWordService : Service() {
         Log.i(TAG, "wake word detected: $keyword")
         lastDetectedAtMs = System.currentTimeMillis()
         lastKeyword = keyword
-        // Pause BEFORE launching so the local call gets a free mic.
-        paused.set(true)
-        state = STATE_PAUSED
+        // Android can deny a background launch without throwing. Release
+        // the microphone lease automatically even if no Activity ever starts.
+        handoffUntil = android.os.SystemClock.elapsedRealtime() + 5000L
         refreshNotification()
-        AssistantLaunch.launch(
-            applicationContext,
-            AssistantLaunch.SOURCE_WAKE_WORD,
-            keyword = keyword,
-            startLocalCall = true,
-        )
+        android.os.Handler(mainLooper).post {
+            val assistant = AssistantService.current
+            if (assistant != null && runCatching {
+                assistant.showSession(android.os.Bundle().apply { putBoolean("wake", true) }, 0)
+            }.isSuccess) return@post
+            runCatching { startActivity(CallActivity.intent(this, "local")) }
+                .onFailure { lastError = "Open Lydia to start the call." }
+        }
     }
 
     private fun refreshNotification() {
@@ -304,6 +329,7 @@ class WakeWordService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm != null) ensureChannel(nm)
         val isPaused = paused.get()
+        val busy = held()
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).apply {
@@ -320,11 +346,11 @@ class WakeWordService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(
-                if (isPaused) "Lydia wake word paused" else "Listening for \"Hey Lydia\""
+                if (isPaused) "Lydia wake word paused" else if (busy) "Lydia is using the microphone" else "Listening for Lydia or Hey Lydia"
             )
             .setContentText(
                 if (isPaused) "Tap Resume to listen again"
-                else "On-device only — audio never leaves this phone"
+                else if (busy) "Wake detection resumes automatically" else "On-device wake detection · enrolled voice only"
             )
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -371,19 +397,15 @@ class WakeWordService : Service() {
         private val REQUIRED = listOf(ENCODER, DECODER, JOINER, TOKENS)
         private val KEEP = REQUIRED + "bpe.model"
 
-        /**
-         * "HEY LYDIA" in this model's BPE tokens, encoded with the
-         * archive's own bpe.model (verified 2026-12-31):
-         *   HEY LYDIA -> ▁HE Y ▁ LY D IA
-         * Second line is the same pronunciation segmented differently
-         * (LY DI A) for recall. Format per sherpa-onnx KWS docs:
-         * tokens, then :boosting-score #trigger-threshold @tag.
-         * Raise # (e.g. 0.35) if it false-triggers; lower it / raise :
-         * if it misses. Both lines report @HEY_LYDIA.
-         */
-        const val KEYWORDS_TEXT =
-            "▁HE Y ▁ LY D IA :2.0 #0.25 @HEY_LYDIA\n" +
-                "▁HE Y ▁ LY DI A :2.0 #0.25 @HEY_LYDIA\n"
+        fun sensitivity(context: Context) =
+            context.getSharedPreferences("wake", 0).getInt("sensitivity", 65)
+
+        @Volatile private var handoffUntil = 0L
+        @Volatile var dictating = false
+        private fun held() = dictating || CallActivity.current != null ||
+            android.os.SystemClock.elapsedRealtime() < handoffUntil
+
+        fun endHandoff() { handoffUntil = 0L }
 
         private val running = AtomicBoolean(false)
         private val paused = AtomicBoolean(false)
@@ -396,7 +418,7 @@ class WakeWordService : Service() {
         @Volatile var downloadPercent: Int = 0
 
         fun isRunning(): Boolean = running.get()
-        fun isPaused(): Boolean = paused.get()
+        fun isPaused(): Boolean = paused.get() || held()
 
         fun modelDir(context: Context) = File(context.filesDir, "wake-word/kws")
         private fun archiveFile(context: Context) =
@@ -411,10 +433,11 @@ class WakeWordService : Service() {
         }
 
         fun writeKeywordsFile(context: Context) {
+            val source = WakeVoice.keywords(sensitivity(context))
             val f = keywordsFile(context)
             f.parentFile?.mkdirs()
-            if (!f.exists() || f.readText() != KEYWORDS_TEXT) {
-                f.writeText(KEYWORDS_TEXT)
+            if (!f.exists() || f.readText() != source) {
+                f.writeText(source)
             }
         }
 
