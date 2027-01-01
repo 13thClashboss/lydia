@@ -32,6 +32,19 @@ export function nodeLabel(node: PhoneScreenNode): string {
   return `${node.text} ${node.contentDescription} ${node.hint}`.trim();
 }
 
+/**
+ * Search boxes and placeholder questions ("What do you want to buy?",
+ * "Search Marketplace") are prompts, not buttons: tapping them must never
+ * ask "this looks consequential". Mirrors PROMPT_LIKE in the native service.
+ */
+export const PROMPT_LIKE = /(\?\s*$)|(\bsearch\b)|(\bwhat do you want\b)|(\btype to\b)/i;
+
+export function isPromptLikeNode(node: PhoneScreenNode): boolean {
+  if (node.editable) return true;
+  const label = nodeLabel(node).trim();
+  return !!label && PROMPT_LIKE.test(label);
+}
+
 export type NodeRisk = 'manual' | 'send' | 'confirm' | 'injection' | 'ok';
 
 /** Classify one node as a click/type target. */
@@ -43,6 +56,8 @@ export function classifyNode(node: PhoneScreenNode): NodeRisk {
   }
   if (node.editable && HARD_MANUAL_FIELD.test(label)) return 'manual';
   if (HARD_MANUAL_CLICK.test(label) || node.sensitive === 'payment') return 'manual';
+  // Prompts are harmless; "What do you want to buy?" is not a Buy button.
+  if (isPromptLikeNode(node)) return 'ok';
   if (SEND_CLICK.test(label)) return 'send';
   if (SENSITIVE_CLICK.test(label)) return 'confirm';
   return 'ok';
