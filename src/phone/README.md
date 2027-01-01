@@ -23,6 +23,12 @@ switch. Shizuku virtual display is a detected-but-not-wired scaffold
 - `vision.ts` — vision planner for the loop: reads saved settings and
   asks the Gemini chat lane for the next step with a screenshot attached
   (undefined when no Gemini key is set).
+- `resume.ts` + `resumeWatcher.ts` — resume a saved task after an app
+  kill. `index.ts` installs the watcher at launch: it checks for a fresh
+  checkpoint at start and whenever the app comes back to the foreground,
+  then restarts the loop with `resumeFrom` (pill + notification show the
+  resumed task). Skipped when the checkpoint is stale, the kill switch
+  is on, a task is already active, or accessibility is off.
 - `agentLoop.ts` — `runPhoneAgentLoop`, `phoneToolPrompt()`,
   `extractPhoneCalls` / `stripPhoneMarkers` for streaming. Actions:
   click, doubleClick, longClick, tapAt, swipe, type, clearText,
@@ -109,7 +115,12 @@ const result = await runPhoneAgentLoop({
   different strategy each time (wait, vision, re-read, scroll, back)
   and hands over before looping forever.
 - Checkpoint: progress is saved after each step (`lydia.phone.checkpoint.v1`)
-  and cleared on terminal states; pass `resumeFrom` to continue.
+  and cleared on terminal states. After an app kill, the resume watcher
+  loads a fresh checkpoint (30 min max age) and continues the task.
+- Vision coordinates: the native screenshot reports the real screen size
+  (`screenWidth`/`screenHeight`) next to the JPEG size, so the planner's
+  `tapAt`/`swipe` scale factor is exact. Older APKs fall back to a
+  screen-size estimate from the node bounds.
 
 ## Honest limits
 
