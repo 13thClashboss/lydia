@@ -83,6 +83,10 @@ import {
   getDeviceCapabilities,
   hasDeviceControl,
   listInstalledApps,
+  LearnedSkill,
+  loadLearnedSkills,
+  deleteLearnedSkill,
+  describeCommand,
 } from './deviceControl';
 
 const inputCls =
@@ -2806,6 +2810,7 @@ function DeviceControlTab() {
   const [apps, setApps] = useState<InstalledApp[]>([]);
   const [showApps, setShowApps] = useState(false);
   const [appFilter, setAppFilter] = useState('');
+  const [skills, setSkills] = useState<LearnedSkill[]>(() => loadLearnedSkills());
 
   const refresh = useCallback(async () => {
     setCaps(await getDeviceCapabilities());
@@ -2924,6 +2929,38 @@ function DeviceControlTab() {
             {caps.appCount} launchable apps found · volume {caps.volumePercent}% ·
             flashlight {caps.hasFlashlight ? (caps.flashlightOn ? 'on' : 'off') : 'not available'}
           </p>
+        )}
+      </section>
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Learned skills</h3>
+        <p className={hintCls}>
+          When you ask for a phone action in a way Lydia doesn't recognize instantly, the
+          brain figures it out with phone tools — and she remembers that exact phrasing as
+          a skill, so next time it runs instantly with no model call. Delete any skill she
+          learned wrong.
+        </p>
+        {skills.length === 0 ? (
+          <p className={hintCls}>No learned skills yet. Try asking for a phone action in your own words.</p>
+        ) : (
+          <ul className="space-y-2">
+            {skills.map((sk) => (
+              <li key={sk.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2">
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm text-slate-200 break-words">"{sk.phrase}"</div>
+                  <div className={hintCls}>
+                    {sk.commands.map(describeCommand).join(' + ')} · used {sk.uses}×
+                  </div>
+                </div>
+                <button
+                  className="shrink-0 rounded-lg border border-red-500/40 text-red-300 hover:bg-red-500/10 px-3 py-1.5 text-sm font-medium"
+                  onClick={() => { deleteLearnedSkill(sk.id); setSkills(loadLearnedSkills()); toast('Skill deleted.'); }}
+                >
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
         )}
       </section>
 

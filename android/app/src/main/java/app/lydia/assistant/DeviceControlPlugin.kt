@@ -145,6 +145,12 @@ class DeviceControlPlugin : Plugin() {
             "playPause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
             "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
             "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            // Restart approximation: previous-track key restarts the
+            // current song in most players. Exact seek needs a media
+            // session (notification listener / accessibility, Phase 5).
+            "restart" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            "rewind" -> KeyEvent.KEYCODE_MEDIA_REWIND
+            "fastForward" -> KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
             "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
             else -> null
         }

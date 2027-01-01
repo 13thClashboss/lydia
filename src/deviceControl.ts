@@ -165,7 +165,7 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
     const name = m[1].trim();
     const nl = name.toLowerCase();
     // "play music/song" is transport (below); games/instruments are chat.
-    if (!/^(music|song|songs|track|tracks|audio|playback|something|anything|some)\b/.test(nl) &&
+    if (!/^(music|song|songs|track|tracks|audio|playback|something|anything|some|this|that|it)\b/.test(nl) &&
         !/^(a|an|the)\s/.test(nl) &&
         !/\b(game|chess|guitar|piano|football|basketball|soccer|tennis|video|movie|film|episode)\b/.test(nl)) {
       return { command: { kind: 'openAppAndPlay', name }, needsConfirm: false };
@@ -179,8 +179,24 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
     return { command: { kind: 'media', action: 'play' }, needsConfirm: false };
   if (/^(next|skip)(?:\s+(?:song|track))?$/.test(lower) || /^skip\s+(?:this|it)$/.test(lower))
     return { command: { kind: 'media', action: 'next' }, needsConfirm: false };
-  if (/^(previous|prev|last|back)(?:\s+(?:song|track))?$/.test(lower) && /(song|track)/.test(lower))
+
+  // Restart / replay / previous / seek. Honest limit: without a
+  // notification-listener or accessibility service (Phase 5) we cannot
+  // seek inside another app's media session, so restart sends the
+  // previous-track key (most players restart the song first, then go
+  // back a track if pressed again) and rewind/fast-forward send the
+  // standard media rewind/fast-forward keys, which players may honor
+  // as a short jump or ignore.
+  if (/^(restart|replay|repeat|start over|play again|from the (start|beginning))(?:\s+(?:this|the|that))?(?:\s+(?:song|track|music))?$/.test(lower) ||
+      /^(?:play|start)\s+(?:this|the|that)\s+(?:song|track)\s+(?:again|over|from the (?:start|beginning))$/.test(lower))
+    return { command: { kind: 'media', action: 'restart' }, needsConfirm: false };
+  if (/^(previous|prev|last|back|go back)(?:\s+(?:song|track))?$/.test(lower))
     return { command: { kind: 'media', action: 'previous' }, needsConfirm: false };
+  m = lower.match(/^(rewind|fast ?forward|skip ahead|skip back|jump ahead|jump back|go forward|seek)(?:\s+(?:by\s+)?([\w.-]+)\s*(seconds?|secs?|minutes?|mins?))?$/);
+  if (m) {
+    const back = /rewind|back/.test(m[1]);
+    return { command: { kind: 'media', action: back ? 'rewind' : 'fastForward' }, needsConfirm: false };
+  }
 
   // Volume
   if (/^(?:turn\s+)?(?:the\s+)?volume\s+up$/.test(lower) || /^louder$/.test(lower))
@@ -343,6 +359,9 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
         case 'stop': return 'Stopped.';
         case 'next': return 'Next track.';
         case 'previous': return 'Previous track.';
+        case 'restart': return 'Restarting the song.';
+        case 'rewind': return 'Rewinding.';
+        case 'fastForward': return 'Fast-forwarding.';
         case 'mute': return 'Muted.';
         case 'unmute': return `Unmuted — volume ${volumePercent}%.`;
         case 'setVolume': return `Volume set to ${volumePercent}%.`;
@@ -384,7 +403,7 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
 export const DEVICE_COMMAND_EXAMPLES: string[] = [
   'Open Spotify',
   'Play music on Metrolist',
-  'Pause music / Next song',
+  'Pause music / Next song / Restart this song',
   'Volume up / Volume to 40%',
   'Flashlight on',
   'Set a timer for 5 minutes',
@@ -393,3 +412,184 @@ export const DEVICE_COMMAND_EXAMPLES: string[] = [
   'Call 555-1234 (asks first)',
   'Text 555-1234 saying on my way (asks first)',
 ];
+
+
+/* ---------------- Model tool-calling + learned skills ----------------
+ * The model can act on the phone by emitting markers like
+ * [[TOOL:media action=previous]] in its reply. The app strips the
+ * markers, executes them, and shows the result. When a phrasing the
+ * instant parser missed gets solved this way, the phrasing -> tool
+ * mapping is saved as a learned skill, so next time it runs instantly
+ * with no model call. Call/text tools still need on-screen confirmation
+ * and are never learned.
+ */
+
+export const DEVICE_TOOL_PROMPT = `Phone tools: you can control the phone yourself by putting a tool marker anywhere in your reply. The app executes it and shows the user the result. Available tools:
+[[TOOL:open_app name=Spotify]]
+[[TOOL:open_app_and_play name=Metrolist]]
+[[TOOL:media action=play]] (actions: play, pause, stop, next, previous, restart, rewind, fastForward, mute, unmute, volumeUp, volumeDown)
+[[TOOL:volume percent=40]]
+[[TOOL:flashlight mode=on]] (on, off, toggle)
+[[TOOL:timer seconds=300]]
+[[TOOL:alarm hour=7 minute=30]]
+[[TOOL:settings panel=wifi]] (wifi, bluetooth, display, sound, battery, apps, accessibility, notifications, location, date, main)
+[[TOOL:call target=555-1234]] and [[TOOL:text target=555-1234 body=on my way]] (these ask the user to confirm first)
+Rules: when the user asks for a phone action, emit the matching tool marker instead of explaining or refusing — never claim you cannot control apps or music. Keep your visible reply to one short sentence; the app adds the result. Only emit tools the user actually asked for. Note: restart/replay sends the previous-track key (most players restart the song); exact in-song seeking is not available yet.`;
+
+const TOOL_MARKER = /\[\[TOOL:([a-z_]+)((?:\s+[a-zA-Z]+=[^\]]*?)?)\]\]/g;
+
+function parseToolArgs(raw: string): Record<string, string> {
+  const args: Record<string, string> = {};
+  const re = /([a-zA-Z]+)=([^=]*?)(?=\s+[a-zA-Z]+=|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw.trim())) !== null) args[m[1]] = m[2].trim();
+  return args;
+}
+
+function toolToCommand(name: string, a: Record<string, string>): ParsedCommand | null {
+  switch (name) {
+    case 'open_app':
+      return a.name ? { command: { kind: 'openApp', name: a.name }, needsConfirm: false } : null;
+    case 'open_app_and_play':
+      return a.name ? { command: { kind: 'openAppAndPlay', name: a.name }, needsConfirm: false } : null;
+    case 'media': {
+      const ok = ['play','pause','stop','next','previous','restart','rewind','fastForward','mute','unmute','volumeUp','volumeDown','playPause'];
+      return ok.includes(a.action)
+        ? { command: { kind: 'media', action: a.action }, needsConfirm: false } : null;
+    }
+    case 'volume': {
+      const percent = parseInt(a.percent ?? '', 10);
+      return Number.isFinite(percent)
+        ? { command: { kind: 'media', action: 'setVolume', percent: Math.min(100, Math.max(0, percent)) }, needsConfirm: false } : null;
+    }
+    case 'flashlight':
+      return ['on','off','toggle'].includes(a.mode)
+        ? { command: { kind: 'flashlight', mode: a.mode as 'on'|'off'|'toggle' }, needsConfirm: false } : null;
+    case 'timer': {
+      const seconds = parseInt(a.seconds ?? '', 10);
+      return seconds > 0 && seconds <= 24 * 3600
+        ? { command: { kind: 'timer', seconds, label: a.label || undefined }, needsConfirm: false } : null;
+    }
+    case 'alarm': {
+      const hour = parseInt(a.hour ?? '', 10);
+      const minute = parseInt(a.minute ?? '0', 10);
+      return hour >= 0 && hour <= 23 && minute >= 0 && minute < 60
+        ? { command: { kind: 'alarm', hour, minute, label: a.label || undefined }, needsConfirm: false } : null;
+    }
+    case 'settings':
+      return a.panel ? { command: { kind: 'settings', panel: a.panel }, needsConfirm: false } : null;
+    case 'call':
+      return a.target ? {
+        command: { kind: 'call', target: a.target }, needsConfirm: true,
+        confirmPrompt: `Open the dialer for ${a.target}? You'll tap call yourself.`,
+      } : null;
+    case 'text':
+      return a.target && a.body ? {
+        command: { kind: 'text', target: a.target, body: a.body }, needsConfirm: true,
+        confirmPrompt: `Open messages to ${a.target} with "${a.body}" ready? You'll tap send yourself.`,
+      } : null;
+    default:
+      return null;
+  }
+}
+
+/** Strip tool markers from model text; return clean text + commands. */
+export function extractToolCalls(text: string): { clean: string; calls: ParsedCommand[] } {
+  const calls: ParsedCommand[] = [];
+  const clean = text.replace(TOOL_MARKER, (_m, name, rawArgs) => {
+    const parsed = toolToCommand(String(name), parseToolArgs(String(rawArgs ?? '')));
+    if (parsed) calls.push(parsed);
+    return '';
+  }).replace(/\n{3,}/g, '\n\n').trim();
+  return { clean, calls };
+}
+
+/** Hide complete or partial tool markers while streaming. */
+export function stripToolMarkers(text: string): string {
+  return text.replace(TOOL_MARKER, '').replace(/\[\[TOOL:[^\]]*$/, '').trim();
+}
+
+export interface LearnedSkill {
+  id: string;
+  /** The exact phrasing the user used, as typed/spoken. */
+  phrase: string;
+  commands: DeviceCommand[];
+  ts: number;
+  uses: number;
+}
+
+const SKILLS_KEY = 'lydia-learned-skills';
+
+export function normalizePhrase(text: string): string {
+  return clean(text).toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\s+/g, ' ').trim();
+}
+
+export function loadLearnedSkills(): LearnedSkill[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SKILLS_KEY) ?? '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (s) => s && typeof s.phrase === 'string' && Array.isArray(s.commands) && s.commands.length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveLearnedSkills(skills: LearnedSkill[]) {
+  try {
+    localStorage.setItem(SKILLS_KEY, JSON.stringify(skills.slice(0, 200)));
+  } catch { /* storage full — skills are a bonus, never break chat */ }
+}
+
+/** Exact-phrasing match against learned skills (instant, no model). */
+export function matchLearnedSkill(text: string): LearnedSkill | null {
+  const norm = normalizePhrase(text);
+  if (!norm) return null;
+  return loadLearnedSkills().find((s) => normalizePhrase(s.phrase) === norm) ?? null;
+}
+
+/** Save phrasing -> commands as a skill. Call/text are never learned. */
+export function learnSkill(phrase: string, commands: DeviceCommand[]): LearnedSkill | null {
+  const safe = commands.filter((c) => c.kind !== 'call' && c.kind !== 'text');
+  if (!phrase.trim() || safe.length === 0) return null;
+  const skills = loadLearnedSkills();
+  const norm = normalizePhrase(phrase);
+  const existing = skills.find((s) => normalizePhrase(s.phrase) === norm);
+  if (existing) {
+    existing.commands = safe;
+    existing.ts = Date.now();
+    saveLearnedSkills(skills);
+    return existing;
+  }
+  const skill: LearnedSkill = {
+    id: Math.random().toString(36).slice(2, 10),
+    phrase: phrase.trim(), commands: safe, ts: Date.now(), uses: 0,
+  };
+  saveLearnedSkills([skill, ...skills]);
+  return skill;
+}
+
+export function recordSkillUse(id: string) {
+  const skills = loadLearnedSkills();
+  const s = skills.find((x) => x.id === id);
+  if (s) { s.uses += 1; saveLearnedSkills(skills); }
+}
+
+export function deleteLearnedSkill(id: string) {
+  saveLearnedSkills(loadLearnedSkills().filter((s) => s.id !== id));
+}
+
+export function describeCommand(c: DeviceCommand): string {
+  switch (c.kind) {
+    case 'openApp': return `Open ${c.name}`;
+    case 'openAppAndPlay': return `Open ${c.name} and play`;
+    case 'media': return c.action === 'setVolume' ? `Volume to ${c.percent}%` : `Media: ${c.action}`;
+    case 'flashlight': return `Flashlight ${c.mode}`;
+    case 'timer': return `Timer ${formatDuration(c.seconds)}`;
+    case 'alarm': return `Alarm ${formatTime(c.hour, c.minute)}`;
+    case 'settings': return `Open ${c.panel} settings`;
+    case 'call': return `Call ${c.target} (asks first)`;
+    case 'text': return `Text ${c.target} (asks first)`;
+  }
+}

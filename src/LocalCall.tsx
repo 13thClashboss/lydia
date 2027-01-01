@@ -4,7 +4,7 @@ import { OrbState, Settings } from './types';
 import { CallTurn } from './LiveCall';
 import { chatWithFallback, synthesizeSpeech } from './api';
 import { classifyIntent, prefersCloud } from './router';
-import { executeDeviceCommand, hasDeviceControl, parseDeviceCommand } from './deviceControl';
+import { executeDeviceCommand, extractToolCalls, hasDeviceControl, learnSkill, matchLearnedSkill, parseDeviceCommand, recordSkillUse, stripToolMarkers } from './deviceControl';
 import {
   hasDeviceRecognition,
   speakDevice,
@@ -110,6 +110,21 @@ export default function LocalCall({
     // Jarvis device commands run locally in calls too — no model, instant.
     // Call/text commands are not run from a call (they need on-screen
     // confirmation), so those fall through to the brain.
+    const learned = hasDeviceControl() ? matchLearnedSkill(userText) : null;
+    if (learned) {
+      recordSkillUse(learned.id);
+      const results: string[] = [];
+      for (const cmd of learned.commands) {
+        try { results.push(await executeDeviceCommand(cmd)); }
+        catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
+      }
+      if (endedRef.current || generationRef.current !== generation) return;
+      const reply = results.join(' ');
+      addTurn({ role: 'assistant', text: reply });
+      setStatus('speaking');
+      await speakReply(reply, generation);
+      return;
+    }
     const deviceCmd = hasDeviceControl() ? parseDeviceCommand(userText) : null;
     if (deviceCmd && !deviceCmd.needsConfirm) {
       let reply: string;
@@ -140,7 +155,7 @@ export default function LocalCall({
         turnsRef.current.map((t) => ({ role: t.role, content: t.text })),
         (chunk) => {
           streamed += chunk;
-          if (generationRef.current === generation) setPartialAssistant(streamed);
+          if (generationRef.current === generation) setPartialAssistant(stripToolMarkers(streamed));
         },
         () => {},
         controller.signal,
@@ -154,7 +169,19 @@ export default function LocalCall({
         },
       );
       if (endedRef.current || generationRef.current !== generation) return;
-      const reply = result.text.replace(/\[\[REMEMBER:[^\]]*\]\]/g, '').trim();
+      let reply = result.text.replace(/\[\[REMEMBER:[^\]]*\]\]/g, '').trim();
+      if (hasDeviceControl()) {
+        const toolRes = extractToolCalls(reply);
+        // Call/text tools need on-screen confirmation — not run in calls.
+        const runCalls = toolRes.calls.filter((c) => !c.needsConfirm);
+        const results: string[] = [];
+        for (const c of runCalls) {
+          try { results.push(await executeDeviceCommand(c.command)); }
+          catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
+        }
+        if (runCalls.length > 0) learnSkill(userText, runCalls.map((c) => c.command));
+        reply = [toolRes.clean, ...results].filter(Boolean).join(' ');
+      }
       setPartialAssistant('');
       addTurn({ role: 'assistant', text: reply });
       setStatus('speaking');

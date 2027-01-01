@@ -23,6 +23,12 @@ import {
   hasDeviceControl,
   onSharedText,
   parseDeviceCommand,
+  DEVICE_TOOL_PROMPT,
+  extractToolCalls,
+  stripToolMarkers,
+  matchLearnedSkill,
+  learnSkill,
+  recordSkillUse,
 } from './deviceControl';
 import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
@@ -52,7 +58,7 @@ function buildSystemPrompt(settings: Settings, memories: Memory[]): string {
       : '';
   return `${settings.character.personality}
 
-Device controls: this app can control the phone directly — open apps by name, play/pause/skip music (including "play music on <app>"), volume, flashlight, timers, alarms, settings panels, and call/text with confirmation. Clear commands like those are handled by the app itself before reaching you. Never claim you cannot control apps or music playback; if a command seems to have missed, tell the user to try phrasing it as a direct command like "play music on Metrolist" or "open Spotify".
+${DEVICE_TOOL_PROMPT}
 
 Memory: when the user asks you to remember something, or shares an important lasting fact about themselves, end your reply with a line like [[REMEMBER: the fact, in third person]]. Only save lasting facts, not small talk. Never mention this marker system.${memoryBlock}`;
 }
@@ -354,6 +360,25 @@ export default function App() {
         }
         setPendingConfirm(null);
       }
+      // Learned skill: a phrasing the model solved with tools before
+      // now runs instantly, no model call.
+      const learned = hasDeviceControl() ? matchLearnedSkill(text) : null;
+      if (learned) {
+        recordSkillUse(learned.id);
+        stopSpeaking();
+        setInput('');
+        const results: string[] = [];
+        for (const cmd of learned.commands) {
+          try { results.push(await executeDeviceCommand(cmd)); }
+          catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
+        }
+        appendExchange(results.join(' '), 'Learned skill');
+        const s = settingsRef.current;
+        if (s.replyStyle === 'always' || (viaVoice && s.replyStyle !== 'never')) {
+          await speak(results.join(' '));
+        }
+        return;
+      }
       const deviceCmd = hasDeviceControl() ? parseDeviceCommand(text) : null;
       if (deviceCmd) {
         if (deviceCmd.needsConfirm) {
@@ -481,13 +506,38 @@ export default function App() {
           history.map((m) => ({ role: m.role, content: m.content })),
           (piece) => {
             streamed += piece;
-            patchAssistant({ content: extractMemories(streamed).clean });
+            patchAssistant({ content: stripToolMarkers(extractMemories(streamed).clean) });
           },
           (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
           controller.signal,
           { preferCloud },
         );
-        const { clean, saved } = extractMemories(result.text);
+        const mem = extractMemories(result.text);
+        const toolRes = hasDeviceControl() ? extractToolCalls(mem.clean) : { clean: mem.clean, calls: [] };
+        const saved = mem.saved;
+        let clean = toolRes.clean;
+        if (toolRes.calls.length > 0) {
+          const confirmCall = toolRes.calls.find((c) => c.needsConfirm);
+          const runCalls = toolRes.calls.filter((c) => !c.needsConfirm);
+          const results: string[] = [];
+          for (const c of runCalls) {
+            try { results.push(await executeDeviceCommand(c.command)); }
+            catch (e: any) { results.push(e?.message ?? 'That device command failed.'); }
+          }
+          if (runCalls.length > 0) {
+            // Skill-creator: this phrasing missed the instant parser
+            // and the model solved it with tools — remember it.
+            learnSkill(text, runCalls.map((c) => c.command));
+          }
+          if (confirmCall) {
+            setPendingConfirm({
+              command: confirmCall.command,
+              prompt: confirmCall.confirmPrompt ?? 'Do it?',
+            });
+            results.push(confirmCall.confirmPrompt ?? 'Do it?');
+          }
+          clean = [clean, ...results].filter(Boolean).join('\n\n');
+        }
         const toSave = [...saved];
         if (rememberMatch && toSave.length === 0) {
           toSave.push(`User asked to remember: ${rememberMatch[1].trim()}`);
@@ -517,7 +567,7 @@ export default function App() {
         // Voice in = voice out, guaranteed (device voice fallback in speak()).
         // Only an explicit "Never speak" reply style overrides it.
         if (shouldSpeak) {
-          await speak(clean || result.text);
+          await speak(clean || stripToolMarkers(result.text));
         } else {
           setOrbState('idle');
         }
