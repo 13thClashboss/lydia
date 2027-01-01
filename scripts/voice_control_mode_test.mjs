@@ -335,7 +335,7 @@ await check('Chat orbs stop animating (still + off-screen pause, fewer points)',
 await check('Streamed tokens are coalesced and message rows are memoised', () => {
   const app = read('src/App.tsx');
   const shared = read('src/AppShared.tsx');
-  const send = read('src/useSend.ts');
+  const send = read('src/useSend.ts') + read('src/sendLocal.ts') + read('src/sendAgent.ts');
   assert.match(send, /createFrameCoalescer\(/);
   assert.match(shared, /export const MessageRow = memo\(function MessageRow/);
   assert.match(app, /<MessageRow/);
@@ -401,13 +401,13 @@ await check('Phone loop planner gets a phone-only system prompt', () => {
   const agent = read('src/agent.ts');
   assert.match(agent, /PHONE_LOOP_SYSTEM/);
   assert.match(agent, /isCompoundPhoneTask\(original\)/);
-  const send = read('src/useSend.ts');
+  const send = read('src/useSend.ts') + read('src/sendLocal.ts');
   assert.match(send, /PHONE_LOOP_SYSTEM/);
   assert.doesNotMatch(send, /askModel: async \(prompt\) => \{[\s\S]{0,160}buildSystemPrompt/);
 });
 
 await check('Phone markers run alone (no mixed basic tool calls in the same reply)', () => {
-  const app = read('src/useSend.ts');
+  const app = read('src/useSend.ts') + read('src/sendAgent.ts');
   assert.match(app, /if \(phone\.calls\.length === 0\) \{[\s\S]{0,220}for \(const \[, name, value\] of special\)/);
   const agent = read('src/agent.ts');
   assert.match(agent, /if \(phone\.calls\.length === 0\) \{[\s\S]{0,220}for \(const \[name,value\] of special\)/);
