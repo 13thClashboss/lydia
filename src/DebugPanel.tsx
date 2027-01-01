@@ -51,12 +51,17 @@ export default function DebugPanel({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState<string>('');
   const [now, setNow] = useState(Date.now());
   const logRef = useRef<HTMLDivElement>(null);
+  const wasRecording = useRef(false);
 
   const native = hasNativeDebug();
 
   const refresh = useCallback(async () => {
     if (!native) return;
-    const st = await recordingState().catch(() => ({ recording: false }));
+    const st = await recordingState().catch(() => ({ recording: false, autoStopped: false }));
+    if (wasRecording.current && !st.recording && st.autoStopped) {
+      setMsg('Recording stopped at 4.8 MB and was saved. Tap Share to send it. Start a new recording for the next part.');
+    }
+    wasRecording.current = st.recording;
     setRecording(st.recording);
     if (!st.recording) setRecStartedAt(null);
     setCaptures(await listCaptures());
@@ -67,7 +72,11 @@ export default function DebugPanel({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     void refresh();
     const timer = setInterval(() => {
-      if (recording) setNow(Date.now());
+      if (recording) {
+        setNow(Date.now());
+        // Poll so an automatic stop at the size limit shows up in the panel.
+        void refresh();
+      }
     }, 1000);
     return () => clearInterval(timer);
   }, [refresh, recording]);
@@ -110,7 +119,7 @@ export default function DebugPanel({ onClose }: { onClose: () => void }) {
       if (!res.started) return res.reason ?? 'Screen recording was not started.';
       setRecStartedAt(Date.now());
       setNow(Date.now());
-      return 'Recording started. It keeps going while you use the app (and during phone control). Tap Stop when done.';
+      return 'Recording started. It keeps going while you use the app (and during phone control), and stops by itself near 4.8 MB. Tap Stop when done.';
     });
 
   const shot = () =>
@@ -182,8 +191,9 @@ export default function DebugPanel({ onClose }: { onClose: () => void }) {
             <h3 className="font-bold">Screen capture</h3>
             <p className="text-[13px] text-neutral-400 leading-relaxed">
               Record the screen or take a screenshot while you use the app. Android asks for your
-              permission each time. Files stay on this phone until you tap Share. Before you share a
-              recording, hide anything private (passwords, messages, payment screens).
+              permission each time. Recordings stop by themselves near 4.8 MB so the file stays
+              small enough to share in chat. Files stay on this phone until you tap Share. Before
+              you share a recording, hide anything private (passwords, messages, payment screens).
             </p>
             {!native && (
               <p className="text-[13px] text-amber-300/90">

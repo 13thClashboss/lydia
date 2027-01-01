@@ -22,7 +22,7 @@ type ShareResult = { ok: boolean; shared?: boolean; name?: string };
 interface LydiaDebugPlugin {
   startRecording(): Promise<StartResult>;
   stopRecording(): Promise<StopResult>;
-  recordingState(): Promise<{ recording: boolean; name?: string }>;
+  recordingState(): Promise<{ recording: boolean; name?: string; autoStopped?: boolean }>;
   takeScreenshot(): Promise<ShotResult>;
   listCaptures(): Promise<{ captures: DebugCaptureFile[] }>;
   deleteCapture(options: { name: string }): Promise<{ ok: boolean }>;
@@ -62,7 +62,7 @@ export async function stopScreenRecording(): Promise<StopResult> {
   }
 }
 
-export async function recordingState(): Promise<{ recording: boolean; name?: string }> {
+export async function recordingState(): Promise<{ recording: boolean; name?: string; autoStopped?: boolean }> {
   if (!hasNativeDebug()) return { recording: false };
   try {
     return await Debug.recordingState();
