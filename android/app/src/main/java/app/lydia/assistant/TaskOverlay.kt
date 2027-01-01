@@ -69,8 +69,10 @@ object TaskOverlay {
                 val params = overlayParams(
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-                ).apply { y = dp(app, 48) }
+                    // Bottom-center glass bar: keeps the top and middle of
+                    // the screen clear, like Gemini's live bar.
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                ).apply { y = dp(app, 26) }
                 runCatching { wm.addView(pill, params) }
                     .onFailure { return@post }
                 pillView = pill
@@ -109,23 +111,22 @@ object TaskOverlay {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(Color.argb(235, 10, 18, 38), dp(context, 28).toFloat())
-            setPadding(dp(context, 14), dp(context, 8), dp(context, 8), dp(context, 8))
-            elevation = dp(context, 8).toFloat()
+            background = barBg(context)
+            setPadding(dp(context, 16), dp(context, 9), dp(context, 8), dp(context, 9))
+            elevation = dp(context, 10).toFloat()
         }
         val dot = TextView(context).apply {
             text = "●"
-            setTextColor(Color.rgb(56, 189, 248))
-            textSize = 12f
+            setTextColor(Color.rgb(125, 180, 255))
+            textSize = 11f
         }
         val label = TextView(context).apply {
             setTextColor(Color.WHITE)
             textSize = 13f
             maxLines = 1
             setPadding(dp(context, 6), 0, dp(context, 8), 0)
-            // Cap the label so the pill never spans the whole screen and
-            // covers the app Lydia is operating.
-            maxWidth = dp(context, 150)
+            // Cap the label so the bar stays compact at the bottom.
+            maxWidth = dp(context, 132)
         }
         statusLabel = label
         val pause = pillButton(context, "Pause") {
@@ -133,7 +134,7 @@ object TaskOverlay {
         }
         pauseButton = pause
         val takeover = pillButton(context, "Take over") { onTakeover?.invoke() }
-        val stop = pillButton(context, "Stop", Color.rgb(252, 165, 165)) { onStop?.invoke() }
+        val stop = pillButton(context, "Stop", Color.rgb(255, 160, 175)) { onStop?.invoke() }
         row.addView(dot)
         row.addView(label)
         row.addView(pause)
@@ -141,6 +142,21 @@ object TaskOverlay {
         row.addView(stop)
         return row
     }
+
+    /** Glossy blue-violet glass background for the bottom bar. */
+    private fun barBg(context: Context): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                Color.argb(215, 64, 104, 220),
+                Color.argb(225, 54, 46, 140),
+                Color.argb(228, 22, 24, 62),
+            ),
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(context, 34).toFloat()
+            setStroke(dp(context, 1).coerceAtLeast(1), Color.argb(90, 200, 220, 255))
+        }
 
     private fun pillButton(
         context: Context,
