@@ -93,8 +93,10 @@ import {
 import {
   isDefaultAssistant, requestAssistantRole, wakeWordStatus, startWakeWord, stopWakeWord,
   speakerStatus, enrollSpeaker, verifySpeaker, deleteSpeakerEnrollment,
-  setSensitivity, WakeWordStatus, SpeakerStatus,
+  setWakeWordWanted, setSensitivity, WakeWordStatus, SpeakerStatus,
+  syncWakeWordSettings, wakeSensitivityLabel, clampWakeSensitivity,
 } from './assistant';
+import { PhoneControlSettings } from './phone';
 import {
   getAutomationStatus, openAccessibilitySettings, openNotificationSettings, setKillSwitch,
   listRoutines, saveRoutine, deleteRoutine, describeRoutine, Routine, AutomationStatus,
@@ -104,13 +106,13 @@ import {
 import { parseDeviceCommand } from './deviceControl';
 
 const inputCls =
-  'w-full rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5 text-[15px] text-neutral-100 placeholder:text-neutral-500 outline-none focus:border-neutral-400/70';
-const labelCls = 'block text-sm font-semibold text-neutral-200 mb-1';
-const hintCls = 'text-[13px] text-neutral-400 leading-snug';
+  'w-full min-w-0 glass-inset rounded-2xl px-4 py-3 text-[15px] text-neutral-50 placeholder:text-neutral-500 outline-none focus:border-white/50 transition-colors';
+const labelCls = 'block text-sm font-semibold text-neutral-200 mb-1.5';
+const hintCls = 'text-[13px] text-neutral-400 leading-relaxed';
 const btnPrimary =
-  'rounded-xl bg-neutral-600 hover:bg-neutral-500 active:bg-neutral-700 text-white font-semibold px-4 py-2.5 disabled:opacity-50';
+  'rounded-full bg-white hover:bg-neutral-200 active:bg-neutral-300 text-black shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_10px_28px_rgba(255,255,255,0.12)] font-semibold px-5 py-2.5 disabled:opacity-40 transition-colors';
 const btnGhost =
-  'rounded-xl border border-neutral-500/30 text-neutral-200 hover:bg-neutral-500/10 px-4 py-2.5 font-medium disabled:opacity-50';
+  'glass-chip rounded-full text-neutral-100 px-5 py-2.5 font-medium disabled:opacity-40';
 
 /* ---------------- Toast ("Added Kilo Gateway") ---------------- */
 
@@ -132,7 +134,7 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
         <div
           key={toast.id}
           role="status"
-          className="fade-up fixed left-1/2 -translate-x-1/2 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[70] max-w-[92vw] rounded-full bg-neutral-600 text-white font-semibold text-sm px-5 py-3 shadow-lg shadow-neutral-950/50 text-center inline-flex items-center gap-2"
+          className="fade-up fixed left-1/2 -translate-x-1/2 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[70] max-w-[92vw] rounded-full bg-white text-black font-semibold text-sm px-5 py-3 shadow-[0_18px_44px_rgba(0,0,0,0.65)] text-center inline-flex items-center gap-2"
         >
           <CheckIcon size={16} className="shrink-0" /> {toast.msg}
         </div>
@@ -145,7 +147,7 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
 function GetKeyLink({ url, label = 'Get API key' }: { url: string; label?: string }) {
   return (
     <a
-      className="inline-flex items-center gap-1 rounded-full bg-neutral-500/15 border border-neutral-400/40 text-neutral-200 text-sm font-semibold px-3.5 py-1.5 hover:bg-neutral-500/25"
+      className="glass-chip inline-flex items-center gap-1 rounded-full text-neutral-100 text-sm font-semibold px-4 py-2"
       href={url}
       target="_blank"
       rel="noreferrer"
@@ -212,8 +214,8 @@ class TabErrorBoundary extends Component<
   render() {
     if (this.state.error) {
       return (
-        <div className="rounded-2xl bg-neutral-500/10 border border-neutral-500/30 p-4">
-          <h3 className="font-bold text-neutral-200">{this.props.label} hit a snag</h3>
+        <div className="glass-card rounded-[1.75rem] border-red-500/30 p-5">
+          <h3 className="font-bold text-red-200">{this.props.label} hit a snag</h3>
           <p className={hintCls + ' mt-1'}>
             This page failed to load, but your chats and other settings are fine. Try another
             tab, or close and reopen Settings. If it keeps happening, screenshot this message.
@@ -272,16 +274,16 @@ export function SettingsScreen({
   ];
   return (
     <ToastProvider>
-    <div className="settings-sheet fixed inset-0 z-40 flex flex-col">
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-neutral-500/20 pt-[max(0.75rem,env(safe-area-inset-top))]">
+    <div className="settings-sheet fixed inset-0 z-40 bg-black/95 backdrop-blur-xl flex flex-col">
+      <div className="flex items-center gap-2 px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] max-w-2xl w-full mx-auto">
         <button
           onClick={onClose}
-          className="rounded-full border border-neutral-500/30 w-9 h-9 grid place-items-center text-neutral-200 hover:bg-neutral-500/10 transition-colors"
+          className="rounded-full w-11 h-11 -ml-2 grid place-items-center text-neutral-200 hover:bg-white/10 active:bg-white/15 transition-colors"
           aria-label="Back to chat"
         >
           <ArrowLeftIcon size={18} />
         </button>
-        <h2 className="text-lg font-bold">Settings</h2>
+        <h2 className="text-xl font-semibold tracking-tight">Settings</h2>
       </div>
       <select
         aria-label="Settings section"
@@ -291,29 +293,31 @@ export function SettingsScreen({
       >
         {tabs.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
       </select>
-      <div className="hidden sm:flex gap-2 px-4 py-3 overflow-x-auto">
+      <div className="no-scrollbar hidden sm:flex gap-2 px-4 pb-4 pt-1 overflow-x-auto max-w-2xl w-full mx-auto">
         {tabs.map((t) => (
           <button
             key={t.id}
             onClick={() => setTab(t.id)}
             className={
-              'whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold border inline-flex items-center gap-1.5 transition-colors ' +
+              'whitespace-nowrap rounded-full px-4 py-2.5 text-sm font-semibold border inline-flex items-center gap-1.5 transition-colors ' +
               (tab === t.id
-                ? 'bg-neutral-600 border-neutral-500 text-white'
-                : 'border-neutral-500/30 text-neutral-300')
+                ? 'bg-white border-white text-black shadow-[0_8px_24px_rgba(255,255,255,0.14)]'
+                : 'glass-chip text-neutral-300')
             }
           >
             {t.icon} {t.label}
           </button>
         ))}
       </div>
-      <div className="flex-1 overflow-y-auto px-4 pb-10">
+      <div className="flex-1 overflow-y-auto px-4 pb-12">
         <div className="max-w-2xl mx-auto min-w-0">
           <TabErrorBoundary key={tab} label={tabs.find((t) => t.id === tab)?.label ?? 'Settings'}>
             {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
             {tab === 'local' && <LocalModelTab settings={settings} onChange={onChange} />}
             {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
-            {tab === 'device' && <DeviceControlTab onOpenCarMode={onOpenCarMode} />}
+            {tab === 'device' && (
+              <DeviceControlTab settings={settings} onChange={onChange} onOpenCarMode={onOpenCarMode} />
+            )}
             {tab === 'character' && <CharacterTab settings={settings} onChange={onChange} />}
             {tab === 'memory' && <MemoryTab memories={memories} onMemories={onMemories} />}
             {tab === 'data' && (
@@ -404,7 +408,7 @@ function ProvidersTab({
         to a backup if one hits its limit, so you never have to switch by hand.
         Keys are stored only on this device.
       </p>
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+      <section className="glass-card rounded-[1.75rem] p-4">
         <h3 className="font-bold">Add a free provider (one tap)</h3>
         <p className={hintCls + ' mt-1'}>
           Adds it as a backup brain. Then paste its key below if it needs one
@@ -414,7 +418,7 @@ function ProvidersTab({
           {(() => {
             const added = settings.providers.some((p) => p.type === 'gemini');
             return (
-              <div className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 glass-inset rounded-2xl px-3 py-2.5 min-w-0">
                 <span className="flex-1 min-w-[140px] font-medium text-[15px] break-words">
                   Gemini (free tier)
                   {added && <span className="text-neutral-300 text-sm font-semibold inline-flex items-center gap-1"> · Added <CheckIcon size={14} /></span>}
@@ -436,7 +440,7 @@ function ProvidersTab({
             return (
               <div
                 key={preset.name}
-                className="flex flex-wrap items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2.5 min-w-0"
+                className="flex flex-wrap items-center gap-2 glass-inset rounded-2xl px-3 py-2.5 min-w-0"
               >
                 <span className="flex-1 min-w-[140px] font-medium text-[15px] break-words">
                   {preset.name}
@@ -507,20 +511,20 @@ function ProviderCard({
 
   const keyUrl = keyUrlForProvider(provider);
   return (
-    <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3 min-w-0 overflow-hidden">
+    <section className="glass-card rounded-[1.75rem] p-4 space-y-3 min-w-0 overflow-hidden">
       <div className="flex items-center gap-2 min-w-0">
-        <span className="shrink-0 text-xs font-bold uppercase tracking-wide rounded-full bg-neutral-600/25 text-neutral-200 px-2.5 py-1">
+        <span className="shrink-0 text-xs font-bold uppercase tracking-wide rounded-full bg-white/10 text-neutral-200 px-2.5 py-1">
           {provider.type === 'gemini' ? 'Gemini' : 'OpenAI-style'}
         </span>
         <input
-          className="flex-1 min-w-0 bg-transparent font-bold text-[16px] outline-none border-b border-transparent focus:border-neutral-400/60 px-1 py-0.5"
+          className="flex-1 min-w-0 bg-transparent font-bold text-[16px] outline-none border-b border-transparent focus:border-white/60 px-1 py-0.5"
           value={provider.name}
           onChange={(e) => onUpdate({ name: e.target.value })}
           aria-label="Provider name"
         />
         {canRemove && (
           <button
-            className="shrink-0 text-neutral-300 text-sm font-medium px-2 py-1 rounded-lg border border-neutral-500/30"
+            className="shrink-0 text-red-300 text-sm font-medium px-2 py-1 rounded-full border border-red-500/30"
             onClick={() => {
               if (confirm(`Remove ${provider.name}? Its key will be deleted from this device.`)) onRemove();
             }}
@@ -580,7 +584,7 @@ function ProviderCard({
           {testState === 'testing' ? 'Testing…' : 'Test connection'}
         </button>
         {testMsg && (
-          <span className={'text-sm break-words min-w-0 ' + (testState === 'ok' ? 'text-neutral-300' : testState === 'error' ? 'text-neutral-300' : 'text-neutral-300')}>
+          <span className={'text-sm break-words min-w-0 ' + (testState === 'ok' ? 'text-neutral-300' : testState === 'error' ? 'text-red-300' : 'text-neutral-300')}>
             {testMsg}
           </span>
         )}
@@ -654,7 +658,7 @@ function LaneChain({
   };
 
   return (
-    <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 min-w-0">
+    <section className="glass-card rounded-[1.75rem] p-4 min-w-0">
       <h3 className="font-bold">{title}</h3>
       <p className={hintCls + ' mt-1'}>{explain}</p>
       <p className={hintCls + ' mt-1 flex items-center gap-1.5'}>Hold the <GripIcon size={14} className="inline shrink-0" /> handle and drag to reorder — top is tried first.</p>
@@ -676,10 +680,10 @@ function LaneChain({
                 rowRefs.current[i] = el;
               }}
               className={
-                'rounded-xl bg-night-900 border p-2.5 min-w-0 ' +
+                'glass-inset rounded-[1.25rem] p-2.5 min-w-0 ' +
                 (isDragged
-                  ? 'border-neutral-400/70 shadow-lg shadow-black/50 relative z-10'
-                  : 'border-neutral-500/15')
+                  ? 'border-white/70 shadow-lg shadow-black/50 relative z-10'
+                  : 'border-white/15')
               }
               style={{
                 transform: isDragged
@@ -709,7 +713,7 @@ function LaneChain({
                 </span>
                 <span className="flex-1" />
                 <button
-                  className="shrink-0 p-1.5 rounded-lg border border-neutral-500/30 text-neutral-300 hover:bg-neutral-500/10 transition-colors"
+                  className="shrink-0 p-1.5 rounded-full border border-red-500/30 text-red-300 hover:bg-red-500/10 transition-colors"
                   onClick={() => {
                     setLanes(lanes.filter((_, j) => j !== i));
                     toast('Backup removed');
@@ -730,7 +734,7 @@ function LaneChain({
           );
         })}
         {lanes.length === 0 && (
-          <p className="text-sm text-neutral-200 bg-neutral-500/10 rounded-xl px-3 py-2">
+          <p className="text-sm text-neutral-200 glass-inset rounded-2xl px-4 py-3">
             Nothing set here yet — add one below so this feature works.
           </p>
         )}
@@ -856,7 +860,7 @@ function LaneEditor({
   };
 
   const selectCls =
-    'w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70';
+    'w-full min-w-0 glass-inset rounded-2xl px-2.5 py-2.5 text-sm outline-none focus:border-white/50';
 
   return (
     <div className="mt-2 space-y-2 min-w-0">
@@ -1028,7 +1032,7 @@ function LaneEditor({
         </select>
         {showCustom && (
           <input
-            className="mt-2 w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
+            className="mt-2 w-full min-w-0 glass-inset rounded-2xl px-2.5 py-2.5 text-sm outline-none focus:border-white/50"
             value={lane.model}
             onChange={(e) => onLane({ ...lane, model: e.target.value })}
             placeholder="Exact model name from the provider"
@@ -1121,7 +1125,7 @@ function GeminiVoicePicker({
       </label>
       <div className="flex flex-wrap gap-2">
         <select
-          className="flex-1 min-w-[180px] rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
+          className="flex-1 min-w-[180px] glass-inset rounded-2xl px-2.5 py-2.5 text-sm outline-none focus:border-white/50"
           value={settings.voiceName}
           onChange={(e) => onChange({ ...settings, voiceName: e.target.value })}
           aria-label="Gemini voice"
@@ -1148,7 +1152,7 @@ function GeminiVoicePicker({
         </button>
       </div>
       {msg && (
-        <p className={'mt-2 text-sm ' + (state === 'error' ? 'text-neutral-300' : 'text-neutral-300')}>
+        <p className={'mt-2 text-sm ' + (state === 'error' ? 'text-red-300' : 'text-neutral-300')}>
           {msg}
         </p>
       )}
@@ -1414,7 +1418,7 @@ function CloneManager({
   };
 
   return (
-    <div className="mt-3 rounded-xl bg-night-850 border border-neutral-500/15 p-3">
+    <div className="mt-3 glass-inset rounded-2xl p-3">
       <p className="font-semibold text-sm">Your cloned voices</p>
       <p className={hintCls + ' mt-1'}>
         Record or import 5–30 seconds of a voice and ZipVoice learns to speak in it. Only clone
@@ -1430,7 +1434,7 @@ function CloneManager({
             return (
               <div
                 key={clone.id}
-                className="flex items-center gap-2 flex-wrap rounded-lg bg-night-900/60 border border-neutral-500/15 px-3 py-2"
+                className="flex items-center gap-2 flex-wrap glass-inset rounded-2xl px-3 py-2"
               >
                 <span className="font-semibold text-sm min-w-0">
                   {clone.name}
@@ -1760,7 +1764,7 @@ function LocalVoicesSection({
 
   if (!hasLocalVoices()) {
     return (
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+      <section className="glass-card rounded-[1.75rem] p-4">
         <h3 className="font-bold flex items-center gap-2">
           <VolumeIcon size={18} className="text-neutral-300" /> Local voices (free, unlimited)
         </h3>
@@ -1775,7 +1779,7 @@ function LocalVoicesSection({
   }
 
   return (
-    <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+    <section className="glass-card rounded-[1.75rem] p-4">
       <h3 className="font-bold flex items-center gap-2">
         <VolumeIcon size={18} className="text-neutral-300" /> Local voices (free, unlimited)
       </h3>
@@ -1790,7 +1794,7 @@ function LocalVoicesSection({
           const downloaded = info?.downloaded ?? false;
           const isDownloading = downloading === spec.engine;
           return (
-            <div key={spec.engine} className="rounded-xl bg-night-900/60 border border-neutral-500/15 p-3">
+            <div key={spec.engine} className="glass-inset rounded-2xl p-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <p className="font-semibold">
                   {spec.label}
@@ -1815,7 +1819,7 @@ function LocalVoicesSection({
                 <div className="mt-2">
                   <label className="block text-xs font-semibold text-neutral-400 mb-1">Kokoro voice</label>
                   <select
-                    className="w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
+                    className="w-full min-w-0 glass-inset rounded-2xl px-2.5 py-2.5 text-sm outline-none focus:border-white/50"
                     value={settings.kokoroVoice ?? 1}
                     onChange={(e) => onChange({ ...settings, kokoroVoice: parseInt(e.target.value, 10) })}
                     aria-label="Kokoro voice"
@@ -1832,7 +1836,7 @@ function LocalVoicesSection({
                 <div className="mt-2">
                   <label className="block text-xs font-semibold text-neutral-400 mb-1">Supertonic voice</label>
                   <select
-                    className="w-full min-w-0 rounded-lg bg-night-800 border border-neutral-500/25 px-2.5 py-2.5 text-sm outline-none focus:border-neutral-400/70"
+                    className="w-full min-w-0 glass-inset rounded-2xl px-2.5 py-2.5 text-sm outline-none focus:border-white/50"
                     value={settings.supertonicVoice ?? 0}
                     onChange={(e) => onChange({ ...settings, supertonicVoice: parseInt(e.target.value, 10) })}
                     aria-label="Supertonic voice"
@@ -1847,9 +1851,9 @@ function LocalVoicesSection({
               )}
               {isDownloading && (
                 <div className="mt-2">
-                  <div className="h-2.5 rounded-full bg-night-800 overflow-hidden">
+                  <div className="h-2.5 rounded-full bg-neutral-800 overflow-hidden">
                     <div
-                      className="h-full bg-neutral-500 transition-all"
+                      className="h-full bg-white transition-all"
                       style={{ width: `${progress.percent}%` }}
                     />
                   </div>
@@ -1944,7 +1948,7 @@ function LocalVoicesSection({
           min={0.6}
           max={1.6}
           step={0.05}
-          className="w-full accent-neutral-600"
+          className="w-full accent-white"
           value={settings.localVoiceSpeed ?? 1}
           onChange={(e) => onChange({ ...settings, localVoiceSpeed: parseFloat(e.target.value) })}
           aria-label="Local voice speed"
@@ -2015,7 +2019,7 @@ function RolesTab({
         </label>
         <select
           id="roles-section"
-          className="w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-3 font-semibold outline-none focus:border-neutral-400/70"
+          className="w-full min-w-0 glass-inset rounded-2xl px-3 py-3 font-semibold outline-none focus:border-white/50"
           value={section}
           onChange={(e) => setSection(e.target.value as typeof section)}
           aria-label="Models and voice section"
@@ -2109,7 +2113,7 @@ function RolesTab({
       )}
 
       {section === 'device-voice' && hasDeviceTts() && (
-        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+        <section className="glass-card rounded-[1.75rem] p-4">
           <h3 className="font-bold flex items-center gap-2"><SmartphoneIcon size={18} className="text-neutral-300" /> Device voice (free, offline)</h3>
           <p className={hintCls + ' mt-1'}>
             These are Google's own voices from your phone's Google Speech Services — the nice
@@ -2123,7 +2127,7 @@ function RolesTab({
                 Google voice
               </label>
               <select
-                className="w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5"
+                className="w-full min-w-0 glass-inset rounded-2xl px-3 py-2.5"
                 value={settings.deviceVoiceName}
                 onChange={(e) => onChange({ ...settings, deviceVoiceName: e.target.value })}
                 aria-label="Google device voice"
@@ -2156,7 +2160,7 @@ function RolesTab({
                 min={0.6}
                 max={1.6}
                 step={0.05}
-                className="w-full accent-neutral-600"
+                className="w-full accent-white"
                 value={settings.deviceVoiceRate}
                 onChange={(e) =>
                   onChange({ ...settings, deviceVoiceRate: parseFloat(e.target.value) })
@@ -2173,7 +2177,7 @@ function RolesTab({
                 min={0.6}
                 max={1.6}
                 step={0.05}
-                className="w-full accent-neutral-600"
+                className="w-full accent-white"
                 value={settings.deviceVoicePitch}
                 onChange={(e) =>
                   onChange({ ...settings, deviceVoicePitch: parseFloat(e.target.value) })
@@ -2199,7 +2203,7 @@ function RolesTab({
       )}
 
       {section === 'device-voice' && !hasDeviceTts() && (
-        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+        <section className="glass-card rounded-[1.75rem] p-4">
           <h3 className="font-bold">Device voice</h3>
           <p className={hintCls + ' mt-1'}>
             This browser doesn't offer a built-in voice. In the Android app, Google's
@@ -2214,7 +2218,7 @@ function RolesTab({
 
       {section === 'routing' && (
       <>
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+      <section className="glass-card rounded-[1.75rem] p-4">
         <h3 className="font-bold">Live call mode</h3>
         <p className={hintCls + ' mt-1'}>
           <strong>Local call</strong> listens while Lydia speaks. Talk to interrupt or tap the orb.
@@ -2222,7 +2226,7 @@ function RolesTab({
           <strong>Gemini Live</strong> streams audio to Google and needs a Gemini key.
         </p>
         <select
-          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5"
+          className="mt-3 w-full min-w-0 glass-inset rounded-2xl px-3 py-2.5"
           value={settings.callMode ?? 'local'}
           onChange={(e) => onChange({ ...settings, callMode: e.target.value as Settings['callMode'] })}
           aria-label="Live call mode"
@@ -2233,7 +2237,7 @@ function RolesTab({
         </select>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+      <section className="glass-card rounded-[1.75rem] p-4">
         <div className="flex items-center justify-between gap-3">
           <h3 className="font-bold">Smart routing</h3>
           <button
@@ -2242,7 +2246,7 @@ function RolesTab({
             aria-label="Smart routing"
             className={
               'relative w-12 h-7 shrink-0 rounded-full transition-colors ' +
-              (settings.smartRouting !== false ? 'bg-neutral-600' : 'bg-neutral-600')
+              (settings.smartRouting !== false ? 'bg-white' : 'bg-neutral-700')
             }
             onClick={() =>
               onChange({ ...settings, smartRouting: !(settings.smartRouting !== false) })
@@ -2250,8 +2254,8 @@ function RolesTab({
           >
             <span
               className={
-                'absolute top-1 w-5 h-5 rounded-full bg-white transition-all ' +
-                (settings.smartRouting !== false ? 'left-6' : 'left-1')
+                'absolute top-1 w-5 h-5 rounded-full shadow transition-all ' +
+                (settings.smartRouting !== false ? 'left-6 bg-black' : 'left-1 bg-white')
               }
             />
           </button>
@@ -2264,7 +2268,7 @@ function RolesTab({
         </p>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+      <section className="glass-card rounded-[1.75rem] p-4">
         <h3 className="font-bold">Reply style</h3>
         <p className={hintCls + ' mt-1'}>
           Match how I sent it: type a message, get a text reply; talk to Lydia, she talks back
@@ -2272,7 +2276,7 @@ function RolesTab({
           keeps replies text-only.
         </p>
         <select
-          className="mt-3 w-full min-w-0 rounded-xl bg-night-900 border border-neutral-500/25 px-3 py-2.5"
+          className="mt-3 w-full min-w-0 glass-inset rounded-2xl px-3 py-2.5"
           value={settings.replyStyle ?? 'match'}
           onChange={(e) =>
             onChange({ ...settings, replyStyle: e.target.value as Settings['replyStyle'] })
@@ -2303,7 +2307,7 @@ function CharacterTab({
   return (
     <div className="space-y-4">
       <p className={hintCls}>Who Lydia is. Changes apply to your next message.</p>
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-4">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-4">
         <div>
           <label className={labelCls}>Name</label>
           <input className={inputCls} value={c.name} onChange={(e) => set({ name: e.target.value })} />
@@ -2370,13 +2374,13 @@ function MemoryTab({
         </button>
       </div>
       {memories.length === 0 && (
-        <p className="text-neutral-400 text-sm rounded-2xl border border-neutral-500/20 bg-night-850 p-4">
+        <p className="glass-card rounded-[1.75rem] text-neutral-400 text-sm p-5">
           No memories yet. Try telling Lydia in chat: “Remember that I like my coffee black.”
         </p>
       )}
       <ul className="space-y-2">
         {memories.map((m) => (
-          <li key={m.id} className="rounded-2xl bg-night-850 border border-neutral-500/20 p-3.5">
+          <li key={m.id} className="glass-card rounded-[1.75rem] p-3.5">
             {editing === m.id ? (
               <div className="space-y-2">
                 <textarea
@@ -2428,7 +2432,7 @@ function MemoryTab({
       </ul>
       {memories.length > 0 && (
         <button
-          className="w-full rounded-xl border border-neutral-500/40 text-neutral-200 py-2.5 font-medium"
+          className="w-full rounded-full border border-red-500/40 text-red-200 py-2.5 font-medium"
           onClick={() => {
             if (confirm('Delete ALL memories? Lydia will forget everything saved here.')) onMemories([]);
           }}
@@ -2481,7 +2485,7 @@ function DataTab({
 
   return (
     <div className="space-y-4">
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold flex items-center gap-2"><DownloadIcon size={18} className="text-neutral-300" /> Install app</h3>
         {installed ? (
           <p className={hintCls}>You're using the installed app. Nice.</p>
@@ -2505,7 +2509,7 @@ function DataTab({
           </p>
         )}
       </section>
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Where your stuff lives</h3>
         <p className={hintCls}>
           Everything — chats, memories, settings, and API keys — is stored only on this device,
@@ -2517,7 +2521,7 @@ function DataTab({
           Clearing your browser data would erase it, so grab a backup now and then.
         </p>
       </section>
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Backup</h3>
         <div className="flex flex-wrap gap-3">
           <button className={btnPrimary + ' inline-flex items-center gap-2'} onClick={exportData}>
@@ -2540,13 +2544,13 @@ function DataTab({
         </div>
         {msg && <p className="text-sm text-neutral-300">{msg}</p>}
       </section>
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/25 p-4 space-y-3">
-        <h3 className="font-bold text-neutral-200">Start over</h3>
+      <section className="glass-card rounded-[1.75rem] border-red-500/30 p-4 space-y-3">
+        <h3 className="font-bold text-red-200">Start over</h3>
         <p className={hintCls}>
           Deletes every chat, memory, setting, and API key from this device. There's no undo.
         </p>
         <button
-          className="rounded-xl border border-neutral-500/50 text-neutral-200 px-4 py-2.5 font-semibold"
+          className="rounded-full border border-red-500/50 text-red-200 px-4 py-2.5 font-semibold"
           onClick={() => {
             if (confirm('Really delete everything and start over?')) onWipe();
           }}
@@ -2621,7 +2625,7 @@ function LocalModelTab({
   if (!native) {
     return (
       <div className="space-y-4">
-        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+        <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
           <h3 className="font-bold flex items-center gap-2"><BrainIcon size={18} className="text-neutral-300" /> A brain that lives on your phone</h3>
           <p className={hintCls}>
             The Android app can download an AI model that runs entirely on your phone —
@@ -2635,7 +2639,7 @@ function LocalModelTab({
           </p>
           <ul className="space-y-2">
             {LOCAL_TIERS.map((t) => (
-              <li key={t.tier} className="rounded-xl bg-night-900 border border-neutral-500/15 p-3">
+              <li key={t.tier} className="glass-inset rounded-2xl p-3">
                 <span className="font-semibold">
                   {t.label} — {t.modelName}
                 </span>{' '}
@@ -2719,7 +2723,7 @@ function LocalModelTab({
           } size.`}
       </p>
 
-      <label className="flex items-center justify-between gap-3 cursor-pointer rounded-2xl bg-night-850 border border-neutral-500/20 p-4">
+      <label className="flex items-center justify-between gap-3 cursor-pointer glass-card rounded-[1.75rem] p-4">
         <span>
           <span className="font-semibold block">Use on-device model first</span>
           <span className={hintCls}>
@@ -2729,37 +2733,37 @@ function LocalModelTab({
         </span>
         <input
           type="checkbox"
-          className="w-6 h-6 accent-neutral-600 shrink-0"
+          className="w-6 h-6 accent-white shrink-0"
           checked={settings.localFirst}
           onChange={(e) => onChange({ ...settings, localFirst: e.target.checked })}
         />
       </label>
 
-      {msg && <p className="text-sm text-neutral-300 bg-neutral-500/10 rounded-xl px-3 py-2">{msg}</p>}
-      {error && <p className="text-sm text-neutral-300 bg-neutral-500/10 rounded-xl px-3 py-2">{error}</p>}
+      {msg && <p className="text-sm text-neutral-300 glass-inset rounded-2xl px-4 py-3">{msg}</p>}
+      {error && <p className="text-sm text-red-300 rounded-2xl border border-red-500/25 bg-red-500/10 px-4 py-3">{error}</p>}
 
       {LOCAL_TIERS.map((t) => {
         const info = models.find((m) => m.tier === t.tier);
         const recommended = device?.recommendedTier === t.tier;
         const downloading = progress?.tier === t.tier;
         return (
-          <section key={t.tier} className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-2.5">
+          <section key={t.tier} className="glass-card rounded-[1.75rem] p-4 space-y-2.5">
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="font-bold">
                 {t.label} — {t.modelName}
               </h3>
               {recommended && (
-                <span className="text-xs font-bold rounded-full bg-neutral-500/20 text-neutral-200 px-2.5 py-1">
+                <span className="text-xs font-bold rounded-full bg-white/20 text-neutral-200 px-2.5 py-1">
                   Best for this phone
                 </span>
               )}
               {info?.loaded && (
-                <span className="text-xs font-bold rounded-full bg-neutral-600/30 text-neutral-200 px-2.5 py-1">
+                <span className="text-xs font-bold rounded-full bg-white/15 text-neutral-200 px-2.5 py-1">
                   Loaded · {info.backend === 'gpu' ? 'GPU' : 'CPU'}
                 </span>
               )}
               {settings.localTier === t.tier && info?.downloaded && (
-                <span className="text-xs font-bold rounded-full bg-neutral-500/25 text-neutral-200 px-2.5 py-1">
+                <span className="text-xs font-bold rounded-full bg-white/10 text-neutral-200 px-2.5 py-1">
                   Selected
                 </span>
               )}
@@ -2769,9 +2773,9 @@ function LocalModelTab({
             </p>
             {downloading && (
               <div>
-                <div className="h-2.5 rounded-full bg-night-900 overflow-hidden">
+                <div className="h-2.5 rounded-full bg-black overflow-hidden">
                   <div
-                    className="h-full bg-neutral-500 transition-all"
+                    className="h-full bg-white transition-all"
                     style={{ width: `${progress?.percent ?? 0}%` }}
                   />
                 </div>
@@ -2804,7 +2808,7 @@ function LocalModelTab({
               )}
               {info?.downloaded && (
                 <button
-                  className="rounded-xl border border-neutral-500/40 text-neutral-200 px-4 py-2.5 font-medium disabled:opacity-50"
+                  className="rounded-full border border-red-500/40 text-red-200 px-4 py-2.5 font-medium disabled:opacity-50"
                   disabled={busyTier !== null}
                   onClick={() => remove(t.tier, t.modelName)}
                 >
@@ -2827,7 +2831,15 @@ function LocalModelTab({
 /* ---------------- Device control (Jarvis tools) ---------------- */
 
 
-function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
+function AssistantAutomationSection({
+  settings,
+  onChange,
+  onOpenCarMode,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+  onOpenCarMode?: () => void;
+}) {
   const toast = useToast();
   const [isDefault, setIsDefault] = useState<boolean | null>(null);
   const [wake, setWake] = useState<WakeWordStatus | null>(null);
@@ -2839,6 +2851,24 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
   const [routineName, setRoutineName] = useState('');
   const [routineCmds, setRoutineCmds] = useState('');
   const [busy, setBusy] = useState('');
+  const wakeSyncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Slider: update Settings immediately, push to native debounced so
+  // dragging doesn't recreate the spotter on every pixel.
+  const onSensitivity = (value: number) => {
+    const sensitivity = clampWakeSensitivity(value);
+    onChange({ ...settings, wakeWordSensitivity: sensitivity });
+    if (wakeSyncTimer.current) clearTimeout(wakeSyncTimer.current);
+    wakeSyncTimer.current = setTimeout(() => {
+      syncWakeWordSettings({ sensitivity }).then((st) => { if (st) setWake(st); }).catch(() => {});
+    }, 300);
+  };
+  const onVoiceGate = (enabled: boolean) => {
+    onChange({ ...settings, wakeWordVoiceGate: enabled });
+    syncWakeWordSettings({ voiceGateEnabled: enabled })
+      .then((st) => { if (st) setWake(st); })
+      .catch(() => {});
+  };
 
   const refresh = useCallback(async () => {
     const [d, w, sp, a, r, f] = await Promise.all([
@@ -2864,7 +2894,7 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
 
   return (
     <>
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Default assistant &amp; wake word</h3>
         <p className={hintCls}>
           Set Lydia as your default assistant to open a compact panel. In Android gesture settings, assign a long press of the power button to the digital assistant if supported. Enroll your voice first. Both “Lydia” and “Hey Lydia” are checked on your phone. Detection resumes automatically after each call.
@@ -2877,23 +2907,74 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
             {isDefault ? 'Lydia is default assistant' : 'Make Lydia default assistant'}
           </button>
           <button className={btnGhost} disabled={!!busy} onClick={() => act('Wake word', async () => {
-            if (wake?.running) { await stopWakeWord(); return 'Wake word off.'; }
-            if (!speaker?.enrolled) return "Enroll your voice below first.";
-            const st = await startWakeWord();
+            if (wake?.running) { setWakeWordWanted(false); await stopWakeWord(); return 'Wake word off.'; }
+            if (settings.wakeWordVoiceGate && !speaker?.enrolled) return 'Enroll your voice below first.';
+            setWakeWordWanted(true);
+            const st = await startWakeWord({
+              sensitivity: settings.wakeWordSensitivity,
+              voiceGateEnabled: settings.wakeWordVoiceGate,
+            });
             return st.lastError ? `Wake word: ${st.lastError}` : 'Listening for “Lydia” or “Hey Lydia”.';
           })}>
             Wake word {wake?.running ? 'on — tap to stop' : 'off — tap to start'}
           </button>
         </div>
-        {wake && <label className="block text-sm">Wake sensitivity · {wake.sensitivity}%
-          <input className="w-full mt-2" type="range" min={0} max={100}
-            value={wake.sensitivity} onChange={e => setWake({ ...wake, sensitivity: +e.target.value })}
-            onPointerUp={e => setSensitivity(+e.currentTarget.value).catch(() => refresh())}
-            onKeyUp={e => setSensitivity(+e.currentTarget.value).catch(() => refresh())}
-            onBlur={e => setSensitivity(+e.target.value).catch(() => refresh())}/>
-          <small className="block text-neutral-400">Higher detects quieter speech. Voice matching stays on.</small>
-        </label>}
-        {wake && <p className={hintCls}>Wake word: {wake.state}{wake.downloading ? ` · downloading ${wake.downloadPercent}%` : ''}{wake.lastError ? ` · ${wake.lastError}` : ''}</p>}
+        {wake && (
+          <p className={hintCls}>
+            Wake word: {wake.state}
+            {wake.downloading ? ` · downloading ${wake.downloadPercent}%` : ''}
+            {wake.sensitivity != null ? ` · sensitivity ${wake.sensitivity}` : ''}
+            {wake.voiceGateEnabled != null ? ` · voice gate ${wake.voiceGateEnabled ? 'on' : 'off'}` : ''}
+            {wake.paused && wake.pauseReason && wake.pauseReason !== 'none'
+              ? ` · paused (${wake.pauseReason}${wake.autoRearmAtMs ? `, auto-rearms ${new Date(wake.autoRearmAtMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : ''})`
+              : ''}
+            {wake.lastGateResult ? ` · last voice check: ${wake.lastGateResult}${wake.lastGateScore != null && wake.lastGateScore >= 0 ? ` (${wake.lastGateScore.toFixed(2)})` : ''}` : ''}
+            {wake.lastGateError ? ` · voice gate error: ${wake.lastGateError}` : ''}
+            {wake.lastError ? ` · ${wake.lastError}` : ''}
+          </p>
+        )}
+        <div className="space-y-1.5">
+          <label className={labelCls} htmlFor="wake-sensitivity">
+            Wake-word sensitivity: {settings.wakeWordSensitivity}
+          </label>
+          <input
+            id="wake-sensitivity"
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={settings.wakeWordSensitivity}
+            onChange={(e) => onSensitivity(Number(e.target.value))}
+            onPointerUp={(e) => setSensitivity(Number(e.currentTarget.value)).catch(() => refresh())}
+            onKeyUp={(e) => setSensitivity(Number(e.currentTarget.value)).catch(() => refresh())}
+            onBlur={(e) => setSensitivity(Number(e.target.value)).catch(() => refresh())}
+            className="w-full accent-white"
+            aria-describedby="wake-sensitivity-hint"
+          />
+          <p id="wake-sensitivity-hint" className={hintCls}>
+            {wakeSensitivityLabel(settings.wakeWordSensitivity)}. 70 hears a normal
+            speaking voice; lower needs a louder, clearer voice. Applies live while
+            listening and is saved on the phone. Higher detects quieter speech.
+          </p>
+        </div>
+        <label className="flex items-start gap-3 glass-inset rounded-2xl px-3.5 py-3 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={settings.wakeWordVoiceGate}
+            onChange={(e) => onVoiceGate(e.target.checked)}
+            className="mt-1 h-4 w-4 accent-white shrink-0"
+          />
+          <span className="min-w-0">
+            <span className="block text-sm font-semibold text-neutral-100">
+              Only my enrolled voice can wake Lydia
+            </span>
+            <span className={hintCls}>
+              When a voiceprint is enrolled below, other voices and the TV won't wake
+              her. With no voiceprint enrolled, any voice can — enroll first for this
+              to mean anything.
+            </span>
+          </span>
+        </label>
         <h4 className="font-semibold text-sm">Your voiceprint (only your voice)</h4>
         <p className={hintCls}>
           Enroll so Lydia can tell your voice from other people/TV. Model downloads once
@@ -2918,7 +2999,7 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
         </div>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Screen control, notifications, routines</h3>
         <p className={hintCls}>
           On Galaxy phones, go to Settings → Advanced features → Side button → Long press → Digital assistant.
@@ -2945,7 +3026,7 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
         </div>
         {notifs.length > 0 && (
           <ul className="space-y-1.5">{notifs.map((n) => (
-            <li key={n.key} className="rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200">
+            <li key={n.key} className="glass-inset rounded-2xl px-3 py-2 text-sm text-neutral-200">
               <span className="font-semibold">{n.appLabel}</span> — {n.title}{n.text ? `: ${n.text}` : ''}
             </li>))}</ul>
         )}
@@ -2962,9 +3043,9 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
           return 'Routine saved — say its name in chat.';
         })}>Save routine</button>
         {routines.map((r) => (
-          <div key={r.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2">
+          <div key={r.id} className="flex items-center gap-2 glass-inset rounded-2xl px-3 py-2">
             <div className="flex-1 min-w-0 text-sm text-neutral-200">{describeRoutine(r)}</div>
-            <button className="shrink-0 rounded-lg border border-neutral-500/40 text-neutral-300 px-3 py-1.5 text-sm"
+            <button className="shrink-0 rounded-full border border-red-500/40 text-red-300 px-3 py-1.5 text-sm"
               onClick={() => act('Delete routine', async () => { await deleteRoutine(r.id); return 'Routine deleted.'; })}>Delete</button>
           </div>
         ))}
@@ -2980,9 +3061,9 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
           })}>Trigger first routine when I arrive here</button>
         </div>
         {fences.map((f) => (
-          <div key={f.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2">
+          <div key={f.id} className="flex items-center gap-2 glass-inset rounded-2xl px-3 py-2">
             <div className="flex-1 text-sm text-neutral-200">{f.name} · {Math.round(f.radiusMeters)} m · {f.triggerOn}</div>
-            <button className="shrink-0 rounded-lg border border-neutral-500/40 text-neutral-300 px-3 py-1.5 text-sm"
+            <button className="shrink-0 rounded-full border border-red-500/40 text-red-300 px-3 py-1.5 text-sm"
               onClick={() => act('Delete trigger', async () => { await deleteGeofence(f.id); return 'Trigger deleted.'; })}>Delete</button>
           </div>
         ))}
@@ -2991,7 +3072,15 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
   );
 }
 
-function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
+function DeviceControlTab({
+  settings,
+  onChange,
+  onOpenCarMode,
+}: {
+  settings: Settings;
+  onChange: (s: Settings) => void;
+  onOpenCarMode?: () => void;
+}) {
   const toast = useToast();
   const native = hasDeviceControl();
   const [caps, setCaps] = useState<DeviceCapabilities | null>(null);
@@ -3023,7 +3112,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
   if (!native) {
     return (
       <div className="space-y-4">
-        <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+        <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
           <h3 className="font-bold flex items-center gap-2">
             <SmartphoneIcon size={18} className="text-neutral-300" /> Control your phone by asking
           </h3>
@@ -3039,7 +3128,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
           </p>
           <ul className="space-y-1.5">
             {DEVICE_COMMAND_EXAMPLES.map((ex) => (
-              <li key={ex} className="rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200">
+              <li key={ex} className="glass-inset rounded-2xl px-3 py-2 text-sm text-neutral-200">
                 "{ex}"
               </li>
             ))}
@@ -3055,7 +3144,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
 
   return (
     <div className="space-y-4">
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold flex items-center gap-2">
           <SmartphoneIcon size={18} className="text-neutral-300" /> Control your phone by asking
         </h3>
@@ -3066,7 +3155,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         </p>
         <ul className="space-y-1.5">
           {DEVICE_COMMAND_EXAMPLES.map((ex) => (
-            <li key={ex} className="rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200">
+            <li key={ex} className="glass-inset rounded-2xl px-3 py-2 text-sm text-neutral-200">
               "{ex}"
             </li>
           ))}
@@ -3079,7 +3168,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         </p>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Try it now</h3>
         <div className="flex flex-wrap gap-2">
           <button
@@ -3121,7 +3210,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         )}
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Default music app</h3>
         <p className={hintCls}>
           "Play music" opens this app and presses play. Lydia never assumes Spotify —
@@ -3144,7 +3233,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         </select>
       </section>
 
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Learned skills</h3>
         <p className={hintCls}>
           When you ask for a phone action in a way Lydia doesn't recognize instantly, the
@@ -3157,7 +3246,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         ) : (
           <ul className="space-y-2">
             {skills.map((sk) => (
-              <li key={sk.id} className="flex items-center gap-2 rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2">
+              <li key={sk.id} className="flex items-center gap-2 glass-inset rounded-2xl px-3 py-2">
                 <div className="flex-1 min-w-0">
                   <div className="text-sm text-neutral-200 break-words">"{sk.phrase}"</div>
                   <div className={hintCls}>
@@ -3165,7 +3254,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
                   </div>
                 </div>
                 <button
-                  className="shrink-0 rounded-lg border border-neutral-500/40 text-neutral-300 hover:bg-neutral-500/10 px-3 py-1.5 text-sm font-medium"
+                  className="shrink-0 rounded-full border border-red-500/40 text-red-300 hover:bg-red-500/10 px-3 py-1.5 text-sm font-medium"
                   onClick={() => { deleteLearnedSkill(sk.id); setSkills(loadLearnedSkills()); toast('Skill deleted.'); }}
                 >
                   Delete
@@ -3176,9 +3265,11 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
         )}
       </section>
 
-      <AssistantAutomationSection onOpenCarMode={onOpenCarMode} />
+      <AssistantAutomationSection settings={settings} onChange={onChange} onOpenCarMode={onOpenCarMode} />
 
-      <section className="rounded-2xl bg-night-850 border border-neutral-500/20 p-4 space-y-3">
+      <PhoneControlSettings />
+
+      <section className="glass-card rounded-[1.75rem] p-4 space-y-3">
         <h3 className="font-bold">Permissions</h3>
         <p className={hintCls}>
           Device control needs no scary permissions. Timers and alarms go through your
@@ -3201,7 +3292,7 @@ function DeviceControlTab({ onOpenCarMode }: { onOpenCarMode?: () => void }) {
               {filteredApps.map((a) => (
                 <li key={a.packageName}>
                   <button
-                    className="w-full text-left rounded-xl bg-night-900 border border-neutral-500/15 px-3 py-2 text-sm text-neutral-200 hover:bg-neutral-500/10"
+                    className="w-full text-left glass-inset rounded-2xl px-3 py-2 text-sm text-neutral-200 hover:bg-white/10"
                     onClick={() =>
                       run(`Open ${a.label}`, () =>
                         executeDeviceCommand({ kind: 'openApp', name: a.label }),

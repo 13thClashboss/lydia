@@ -1,29 +1,214 @@
 @import "tailwindcss";
 
+/*
+ * Lydia — glossy piano-black / white theme.
+ *
+ * One monochrome system for the whole app:
+ *  - Piano black surfaces with a soft top gloss, glassy translucent cards,
+ *    hairline white edges, and smoothed (extra-large) corner radii.
+ *  - White is the only accent: primary actions are white pills with black
+ *    text, everything else is a shade of gray. The single exception is a
+ *    deep, desaturated red kept only for destructive / recording states,
+ *    where hue carries safety meaning.
+ *  - Legacy color utilities (blue / sky / slate / emerald / amber / accent)
+ *    are remapped onto the gray scale below, so screens that still use the
+ *    old class names render in-theme without being rewritten. New code
+ *    should use white / neutral / black utilities or the glass classes.
+ */
+
 @theme {
-  --color-night-950: #070707;
-  --color-night-900: #090909;
-  --color-night-850: #101010;
-  --color-night-800: #181818;
-  --color-night-700: #202020;
-  --color-accent-300: #d3d3d3;
-  --color-accent-400: #bdbdbd;
-  --color-accent-500: #636363;
+  /* Smoothed corners everywhere (squircle-leaning radius scale). */
+  --radius-xs: 0.5rem;
+  --radius-sm: 0.75rem;
+  --radius-md: 1rem;
+  --radius-lg: 1.25rem;
+  --radius-xl: 1.5rem;
+  --radius-2xl: 1.75rem;
+  --radius-3xl: 2.25rem;
+  --radius-4xl: 2.75rem;
+
+  /* Piano-black surfaces. */
+  --color-night-950: #000000;
+  --color-night-900: #050505;
+  --color-night-850: #0c0c0c;
+  --color-night-800: #141414;
+  --color-night-700: #1f1f1f;
+
+  /* Accent = white. 500 is a mid gray so white text on it stays readable
+     on screens that pair bg-accent-500 with text-white. */
+  --color-accent-300: #e5e5e5;
+  --color-accent-400: #a3a3a3;
+  --color-accent-500: #525252;
+
+  /* Legacy palettes remapped to gray. Light steps stay light (they are
+     used for text), 400/500 become the hairline-edge / tint steps, and
+     600 is a mid gray so legacy `bg-blue-600 text-white` pairings keep
+     contrast. App/Settings use explicit white-on-black primaries. */
+  --color-blue-100: #f5f5f5;
+  --color-blue-200: #e5e5e5;
+  --color-blue-300: #d4d4d4;
+  --color-blue-400: #a3a3a3;
+  --color-blue-500: #ffffff;
+  --color-blue-600: #737373;
+  --color-blue-700: #525252;
+
+  --color-sky-100: #f5f5f5;
+  --color-sky-200: #e5e5e5;
+  --color-sky-300: #d4d4d4;
+  --color-sky-400: #a3a3a3;
+  --color-sky-500: #ffffff;
+
+  --color-slate-100: #f5f5f5;
+  --color-slate-200: #e5e5e5;
+  --color-slate-300: #d4d4d4;
+  --color-slate-400: #a3a3a3;
+  --color-slate-500: #737373;
+  --color-slate-600: #525252;
+
+  --color-emerald-200: #f5f5f5;
+  --color-emerald-300: #e5e5e5;
+  --color-emerald-400: #a3a3a3;
+  --color-emerald-500: #ffffff;
+  --color-emerald-600: #f5f5f5;
+  --color-emerald-950: #000000;
+
+  --color-amber-100: #f5f5f5;
+  --color-amber-200: #e5e5e5;
+  --color-amber-300: #d4d4d4;
+  --color-amber-400: #a3a3a3;
+  --color-amber-500: #ffffff;
+
+  /* Danger / recording only: deep red that sits on piano black. */
+  --color-red-200: #fecaca;
+  --color-red-300: #fca5a5;
+  --color-red-400: #f87171;
+  --color-red-500: #dc2626;
+  --color-red-600: #b91c1c;
 }
 
-html, body, #root {
+html,
+body,
+#root {
   height: 100%;
 }
 
-body {
-  background: black;
+html {
   color-scheme: dark;
-  color: #ededed;
-  font-family: ui-sans-system, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  -webkit-tap-highlight-color: transparent;
 }
 
-/* Markdown inside chat bubbles */
+body {
+  /* Piano black: a soft gloss falling from the top, vignette at the
+     edges, true black underneath. No hue anywhere. */
+  background:
+    radial-gradient(120% 70% at 50% -10%, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.02) 42%, transparent 68%),
+    radial-gradient(90% 60% at 50% 115%, rgba(255, 255, 255, 0.04) 0%, transparent 60%),
+    #000000;
+  background-attachment: fixed;
+  color: #f5f5f5;
+  font-family: ui-sans-system, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: #ffffff;
+  color: #000000;
+}
+
+/* Visible keyboard focus, monochrome. Text fields show focus through
+   their glass border instead, so they are excluded here. */
+:focus-visible:not(input, textarea, select) {
+  outline: 2px solid rgba(255, 255, 255, 0.85);
+  outline-offset: 2px;
+}
+
+/* Native controls (sliders, checkboxes, selects) follow the theme. */
+input[type="range"],
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: #ffffff;
+}
+select option {
+  background: #0c0c0c;
+  color: #f5f5f5;
+}
+
+/* ---------- Glass surfaces ---------- */
+/* In the components layer so Tailwind utilities can still override them. */
+@layer components {
+
+/* Standard card: translucent black, hairline white edge, top gloss. */
+.glass-card {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.015) 38%, rgba(255, 255, 255, 0) 70%),
+    rgba(16, 16, 16, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 18px 40px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(18px) saturate(0);
+  -webkit-backdrop-filter: blur(18px) saturate(0);
+}
+
+/* Stronger glass for the composer, drawer, sheets and toasts. */
+.glass-strong {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.025) 40%, rgba(255, 255, 255, 0) 72%),
+    rgba(12, 12, 12, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 24px 56px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(22px) saturate(0);
+  -webkit-backdrop-filter: blur(22px) saturate(0);
+}
+
+/* Recessed inset rows / inputs sitting inside a glass card. */
+.glass-inset {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0) 55%),
+    rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+/* Small pill chip (suggestions, links, meta actions). */
+.glass-chip {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02)),
+    rgba(20, 20, 20, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  backdrop-filter: blur(14px) saturate(0);
+  -webkit-backdrop-filter: blur(14px) saturate(0);
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+.glass-chip:hover {
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.glass-chip:active {
+  transform: scale(0.98);
+}
+
+/* The orb is the only mark — render its canvas monochrome so the whole
+   app stays black/white regardless of the canvas palette. */
+.orb-mono canvas {
+  filter: grayscale(1) brightness(1.35) contrast(1.05);
+}
+
+/* Hide scrollbars on chip/tab rails while keeping them scrollable. */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+} /* @layer components */
+
+/* ---------- Markdown inside chat ---------- */
 .md p { margin: 0.35em 0; }
 .md p:first-child { margin-top: 0; }
 .md p:last-child { margin-bottom: 0; }
@@ -32,37 +217,46 @@ body {
 .md ol { list-style: decimal; }
 .md li { margin: 0.2em 0; }
 .md code {
-  background: rgba(205, 205, 205, 0.14);
-  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0.5rem;
   padding: 0.1em 0.35em;
   font-size: 0.88em;
 }
 .md pre {
-  background: #0b0b0b;
-  border: 1px solid rgba(205, 205, 205, 0.25);
-  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 1.25rem;
   padding: 0.8em;
   overflow-x: auto;
   margin: 0.6em 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
-.md pre code { background: transparent; padding: 0; }
-.md a { color: #d3d3d3; text-decoration: underline; }
+.md pre code { background: transparent; border: 0; padding: 0; }
+.md a { color: #ffffff; text-decoration: underline; text-underline-offset: 3px; }
 .md blockquote {
-  border-left: 3px solid rgba(205, 205, 205, 0.5);
+  border-left: 3px solid rgba(255, 255, 255, 0.35);
   padding-left: 0.8em;
   margin: 0.5em 0;
-  color: #c8c8c8;
+  color: #d4d4d4;
 }
 .md table { border-collapse: collapse; margin: 0.6em 0; display: block; overflow-x: auto; }
-.md th, .md td { border: 1px solid rgba(205, 205, 205, 0.3); padding: 0.35em 0.6em; }
+.md th, .md td { border: 1px solid rgba(255, 255, 255, 0.16); padding: 0.35em 0.6em; }
 .md h1, .md h2, .md h3 { font-weight: 700; margin: 0.7em 0 0.35em; }
-.md hr { border-color: rgba(205, 205, 205, 0.25); margin: 0.8em 0; }
+.md hr { border-color: rgba(255, 255, 255, 0.14); margin: 0.8em 0; }
 
+/* ---------- Motion ---------- */
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
 }
 .fade-up { animation: fadeUp 0.25s ease both; }
+
+@keyframes drawerIn {
+  from { opacity: 0; transform: translateX(-24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.drawer-in { animation: drawerIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) both; }
 
 @keyframes blinkDot {
   0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
@@ -72,8 +266,18 @@ body {
 .typing-dot:nth-child(2) { animation-delay: 0.15s; }
 .typing-dot:nth-child(3) { animation-delay: 0.3s; }
 
+@media (prefers-reduced-motion: reduce) {
+  .fade-up,
+  .drawer-in,
+  .typing-dot {
+    animation: none;
+  }
+}
+
 ::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-thumb { background: rgba(205, 205, 205, 0.35); border-radius: 999px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.35); }
 
 .conversation { min-height: 0; overflow-wrap: anywhere; }
 @media (max-width: 380px) {

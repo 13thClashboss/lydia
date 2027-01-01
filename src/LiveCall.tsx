@@ -3,6 +3,14 @@ import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb';
 import { OrbState } from './types';
 import { CallControls } from './CallControls';
+import {
+  cleanupTranscript,
+  onCallAudioFocusLost,
+  onCallEndRequested,
+  startCallService,
+  stopCallService,
+  updateCallService,
+} from './deviceVoice';
 
 export interface CallTurn {
   role: 'user' | 'assistant';
@@ -49,7 +57,12 @@ function base64ToBytes(b64: string): Uint8Array {
  * Live voice call with Gemini Live (gemini-live-1) over a raw WebSocket.
  * Streams mic audio up as 16 kHz PCM, plays reply audio (24 kHz PCM) back
  * through a scheduled queue so chunks join seamlessly, and supports
- * barge-in: when the server says we interrupted, queued audio is flushed.
+ * barge-in: talking over her flushes queued playback locally at once
+ * (and the server's interrupted signal does the same). The mic is live
+ * from the moment the call opens — audio captured while connecting is
+ * buffered and sent on setup, so the first words aren't lost. A
+ * foreground service (CallService) keeps the call alive backgrounded /
+ * screen-off / swiped from Recents.
  */
 export default function LiveCall({
   apiKey,
@@ -74,6 +87,7 @@ export default function LiveCall({
   const [partialUser, setPartialUser] = useState('');
   const [partialAssistant, setPartialAssistant] = useState('');
   const [micLevel, setMicLevel] = useState(0);
+  const [spokenFraction, setSpokenFraction] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -90,6 +104,11 @@ export default function LiveCall({
   const partialUserRef = useRef('');
   const partialAssistantRef = useRef('');
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const statusRef = useRef<CallStatus>('connecting');
+  statusRef.current = status;
+  const receivedAudioSecRef = useRef(0); // reply audio received this turn
+  const loudBuffersRef = useRef(0); // consecutive loud mic buffers (barge-in)
+  const speakingSinceRef = useRef(0);
 
   useEffect(() => {
     transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight });
@@ -97,7 +116,8 @@ export default function LiveCall({
 
   const commitTurn = (role: 'user' | 'assistant') => {
     const ref = role === 'user' ? partialUserRef : partialAssistantRef;
-    const text = ref.current.trim();
+    const text =
+      role === 'user' ? cleanupTranscript(ref.current, true) : ref.current.trim();
     ref.current = '';
     if (role === 'user') setPartialUser('');
     else setPartialAssistant('');
@@ -131,6 +151,8 @@ export default function LiveCall({
     source.buffer = buffer;
     source.connect(ctx.destination);
     const startAt = Math.max(ctx.currentTime, nextPlayTimeRef.current);
+    if (playSourcesRef.current.size === 0) speakingSinceRef.current = Date.now();
+    receivedAudioSecRef.current += buffer.duration;
     source.start(startAt);
     nextPlayTimeRef.current = startAt + buffer.duration;
     playSourcesRef.current.add(source);
@@ -138,6 +160,8 @@ export default function LiveCall({
     source.onended = () => {
       playSourcesRef.current.delete(source);
       if (playSourcesRef.current.size === 0 && readyRef.current && !endedRef.current) {
+        receivedAudioSecRef.current = 0;
+        setSpokenFraction(0);
         setStatus('listening');
       }
     };
@@ -145,6 +169,7 @@ export default function LiveCall({
 
   const tasks = useRef(new Map<string, AbortController>());
   const teardown = () => {
+    stopCallService();
     tasks.current.forEach(c => c.abort());
     tasks.current.clear();
     readyRef.current = false;
@@ -183,6 +208,51 @@ export default function LiveCall({
     onClose(turnsRef.current);
   };
 
+
+  const finishRef = useRef<() => void>(() => {});
+  finishRef.current = finish;
+
+  useEffect(() => {
+    startCallService(`${characterName} call`, 'Connecting…');
+    const offEnd = onCallEndRequested(() => finishRef.current());
+    const offFocus = onCallAudioFocusLost(() => {
+      if (statusRef.current === 'speaking') flushPlayback();
+    });
+    return () => {
+      offEnd();
+      offFocus();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    updateCallService(
+      muted
+        ? 'Muted'
+        : status === 'speaking'
+          ? `${characterName} is speaking`
+          : status === 'connecting'
+            ? 'Connecting…'
+            : status === 'error'
+              ? 'Call problem'
+              : 'Listening…',
+    );
+  }, [status, muted, characterName]);
+
+  // Text/voice sync: how much of the received reply audio has played.
+  useEffect(() => {
+    if (status !== 'speaking') return;
+    const tick = () => {
+      const ctx = ctxRef.current;
+      const received = receivedAudioSecRef.current;
+      if (!ctx || received <= 0) return;
+      const remaining = Math.max(0, nextPlayTimeRef.current - ctx.currentTime);
+      setSpokenFraction(Math.min(1, Math.max(0, (received - remaining) / received)));
+    };
+    tick();
+    const id = setInterval(tick, 200);
+    return () => clearInterval(id);
+  }, [status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -263,6 +333,8 @@ export default function LiveCall({
         if (msg.setupComplete) {
           readyRef.current = true;
           setStatus('listening');
+          // Mic was live while connecting: send what was said already.
+          flushPendingPcm();
           return;
         }
 
@@ -328,6 +400,27 @@ export default function LiveCall({
         }
       };
 
+      const sendPcmChunk = (chunk: Int16Array) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(
+          JSON.stringify({
+            realtimeInput: {
+              audio: {
+                mimeType: 'audio/pcm;rate=16000',
+                data: bytesToBase64(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)),
+              },
+            },
+          }),
+        );
+      };
+      const flushPendingPcm = () => {
+        while (pendingPcmRef.current.length >= 1600) {
+          const chunk = pendingPcmRef.current.slice(0, 1600);
+          pendingPcmRef.current = pendingPcmRef.current.slice(1600);
+          sendPcmChunk(chunk);
+        }
+      };
+
       // Mic capture -> 16 kHz PCM16, sent in ~100 ms chunks.
       const source = ctx.createMediaStreamSource(stream);
       sourceRef.current = source;
@@ -337,29 +430,40 @@ export default function LiveCall({
         const input = e.inputBuffer.getChannelData(0);
         let sum = 0;
         for (const v of input) sum += v * v;
-        setMicLevel(Math.min(1, Math.sqrt(sum / input.length) * 4));
+        const rms = Math.sqrt(sum / input.length);
+        setMicLevel(Math.min(1, rms * 4));
 
-        if (!readyRef.current || mutedRef.current || ws.readyState !== WebSocket.OPEN) return;
+        // Local barge-in: sustained loud speech over her playback
+        // (echo cancellation is on, so this is the user, not the
+        // speaker) flushes her audio immediately instead of waiting
+        // for the server's interrupted signal.
+        if (
+          playSourcesRef.current.size > 0 &&
+          !mutedRef.current &&
+          Date.now() - speakingSinceRef.current > 400 &&
+          rms > 0.12
+        ) {
+          loudBuffersRef.current++;
+          if (loudBuffersRef.current >= 3) {
+            loudBuffersRef.current = 0;
+            flushPlayback();
+            commitTurn('assistant');
+          }
+        } else {
+          loudBuffersRef.current = 0;
+        }
+
+        if (mutedRef.current) return;
         const pcm = downsampleToPcm16(input, ctx.sampleRate);
         const merged = new Int16Array(pendingPcmRef.current.length + pcm.length);
         merged.set(pendingPcmRef.current);
         merged.set(pcm, pendingPcmRef.current.length);
-        pendingPcmRef.current = merged;
+        // While connecting, buffer up to ~5 s so opening words survive;
+        // drop the oldest audio beyond that.
+        pendingPcmRef.current =
+          merged.length > 80000 ? merged.slice(merged.length - 80000) : merged;
         // 1600 samples = 100 ms at 16 kHz.
-        while (pendingPcmRef.current.length >= 1600) {
-          const chunk = pendingPcmRef.current.slice(0, 1600);
-          pendingPcmRef.current = pendingPcmRef.current.slice(1600);
-          ws.send(
-            JSON.stringify({
-              realtimeInput: {
-                audio: {
-                  mimeType: 'audio/pcm;rate=16000',
-                  data: bytesToBase64(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)),
-                },
-              },
-            }),
-          );
-        }
+        if (readyRef.current) flushPendingPcm();
       };
       source.connect(processor);
       // ScriptProcessor only runs when connected to the destination; route it
@@ -382,7 +486,10 @@ export default function LiveCall({
   const toggleMute = () => {
     mutedRef.current = !mutedRef.current;
     setMuted(mutedRef.current);
-    if (mutedRef.current) setMicLevel(0);
+    if (mutedRef.current) {
+      setMicLevel(0);
+      pendingPcmRef.current = new Int16Array(0);
+    }
   };
 
   const orbState: OrbState =
@@ -439,14 +546,30 @@ export default function LiveCall({
         {partialUser && (
           <div className="flex justify-end">
             <p className="max-w-[85%] rounded-2xl rounded-br-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-neutral-600/60 text-white">
-              {partialUser}
+              {cleanupTranscript(partialUser, false)}
             </p>
           </div>
         )}
         {partialAssistant && (
           <div className="flex justify-start">
             <p className="max-w-[85%] rounded-2xl rounded-bl-md px-3.5 py-2 text-[14.5px] leading-relaxed bg-night-850/70 border border-neutral-500/20">
-              {partialAssistant}
+              {spokenFraction > 0 && spokenFraction < 1 ? (
+                <>
+                  <span>
+                    {partialAssistant.slice(
+                      0,
+                      Math.floor(partialAssistant.length * spokenFraction),
+                    )}
+                  </span>
+                  <span className="opacity-55">
+                    {partialAssistant.slice(
+                      Math.floor(partialAssistant.length * spokenFraction),
+                    )}
+                  </span>
+                </>
+              ) : (
+                partialAssistant
+              )}
             </p>
           </div>
         )}
@@ -459,7 +582,10 @@ export default function LiveCall({
       </div>
 
       <CallControls muted={muted} toggle={toggleMute} finish={finish} />
-      <p className="mt-3 text-xs text-neutral-500">Muting the mic leaves video sharing on.</p>
+      <p className="mt-3 text-xs text-neutral-500">
+        Talk over her to interrupt — keeps going if you leave the app. Muting the mic
+        leaves video sharing on. Free tier: about 20 live sessions a day.
+      </p>
     </div>
   );
 }

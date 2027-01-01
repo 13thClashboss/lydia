@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { REFUSAL_RECOVERY_PROMPT, looksLikeRefusal } from './router';
 
 /**
  * Phase 4 — in-chat visible browser (agent layer).
@@ -204,18 +205,19 @@ export function browseToolPrompt(): string {
 [[TOOL:browse action=scroll direction=down]] (or up)
 [[TOOL:browse action=back]] [[TOOL:browse action=forward]] [[TOOL:browse action=reload]] [[TOOL:browse action=snapshot]]
 [[TOOL:browse action=done text=your final answer based on the pages]]
-Rules: after each action you get a fresh snapshot (URL, title, page text, numbered clickable elements). Only click/type indexes from the LATEST snapshot. Put query/text/url last in the marker. Never type passwords or payment details — if a page needs login/payment, stop and tell the user to take over. Ask before buying, sending, deleting, or submitting anything irreversible. If you can answer from the snapshot, finish with action=done instead of clicking more.`;
+Rules: you CAN browse — never claim you cannot access the web or open pages. After each action you get a fresh snapshot (URL, title, page text, numbered clickable elements). Only click/type indexes from the LATEST snapshot. Put query/text/url last in the marker. Never type passwords or payment details — if a page needs login/payment, stop and tell the user to take over. Ask before buying, sending, deleting, or submitting anything irreversible. If you can answer from the snapshot, finish with action=done instead of clicking more.`;
 }
 export const BROWSE_TOOL_PROMPT = browseToolPrompt();
 
-const BROWSE_MARKER = /\[\[TOOL:browse((?:\s+[a-zA-Z]+=[^\]]*?)?)\]\]/g;
+const BROWSE_MARKER = /\[\[?TOOL:browse((?:\s+[a-zA-Z]+=[^\]]*?)?)\]?\]/gi;
 
 function parseBrowseArgs(raw: string): Record<string, string> {
   const args: Record<string, string> = {};
   // Value runs until the next " key=" or end; free-text values go last.
   const re = /([a-zA-Z]+)=([\s\S]*?)(?=\s+[a-zA-Z]+=|$)/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(raw.trim())) !== null) args[m[1].toLowerCase()] = m[2].trim();
+  while ((m = re.exec(raw.trim())) !== null)
+    args[m[1].toLowerCase()] = m[2].trim().replace(/^["']|["']$/g, '').trim();
   return args;
 }
 
@@ -226,6 +228,9 @@ function argsToAction(a: Record<string, string>): BrowseAction | null {
       return { action: 'open', url: a.url || undefined, query: a.query || undefined };
     case 'navigate':
     case 'goto':
+    case 'open_url':
+    case 'visit':
+      if (!a.url && a.query) return { action: 'search', query: a.query };
       return a.url ? { action: 'navigate', url: normalizeBrowserInput(a.url) } : null;
     case 'search':
       return a.query ? { action: 'search', query: a.query } : null;
@@ -240,7 +245,9 @@ function argsToAction(a: Record<string, string>): BrowseAction | null {
     case 'back': return { action: 'back' };
     case 'forward': return { action: 'forward' };
     case 'reload': return { action: 'reload' };
-    case 'snapshot': return { action: 'snapshot' };
+    case 'snapshot':
+    case 'read':
+    case 'read_page': return { action: 'snapshot' };
     case 'close': return { action: 'close' };
     case 'wait': {
       const ms = parseInt(a.ms ?? '1000', 10);
@@ -269,7 +276,7 @@ export function extractBrowseCalls(text: string): { clean: string; calls: Browse
 
 /** Hide complete or partial browse markers while streaming. */
 export function stripBrowseMarkers(text: string): string {
-  return text.replace(BROWSE_MARKER, '').replace(/\[\[TOOL:browse[^\]]*$/, '').trim();
+  return text.replace(BROWSE_MARKER, '').replace(/\[\[?TOOL:browse[^\]]*$/i, '').trim();
 }
 
 export function describeBrowseAction(a: BrowseAction): string {
@@ -304,7 +311,17 @@ export function formatSnapshotForModel(snap: DomSnapshot, maxChars = 9000): stri
     '',
     'Clickable / typeable elements:',
   ].filter((l, i) => l !== '' || i > 2);
+  const seenEls = new Set<string>();
+  let shown = 0;
   for (const el of snap.elements) {
+    if (shown >= 80) {
+      lines.push(`…${snap.elements.length - shown} more elements not shown; scroll for more.`);
+      break;
+    }
+    const dedupeKey = `${el.tag}|${el.text}|${el.href}`;
+    if (el.text && seenEls.has(dedupeKey)) continue;
+    seenEls.add(dedupeKey);
+    shown += 1;
     const bits = [
       `[${el.index}]`,
       el.tag + (el.type ? `:${el.type}` : ''),
@@ -459,6 +476,9 @@ export async function runBrowserAgentLoop(opts: BrowserAgentOptions): Promise<Br
   const history: string[] = [];
   let snapshot: DomSnapshot | null = null;
   let steps = 0;
+  let refusalRetried = false;
+  let lastActionKey = '';
+  let repeatCount = 0;
 
   const pausedNow = async (): Promise<boolean> => {
     if (opts.isPaused) return !!(await opts.isPaused());
@@ -506,7 +526,8 @@ export async function runBrowserAgentLoop(opts: BrowserAgentOptions): Promise<Br
       if (!(await waitOutTakeover())) {
         return {
           status: opts.signal?.aborted ? 'aborted' : 'takeover-timeout',
-          text: '', steps, log, snapshot,
+          text: opts.signal?.aborted ? '' : 'You took over the browser, so I paused there. The page is still open — say the word and I will pick it back up.',
+          steps, log, snapshot,
         };
       }
 
@@ -528,10 +549,29 @@ export async function runBrowserAgentLoop(opts: BrowserAgentOptions): Promise<Br
       const action = calls[0];
       steps += 1;
 
+      if (!action && looksLikeRefusal(clean) && !refusalRetried) {
+        // Never a can't-browse dead end: correct it once and continue.
+        refusalRetried = true;
+        emit('info', 'Model claimed it could not browse — correcting and retrying.');
+        history.push(`   -> ${REFUSAL_RECOVERY_PROMPT}`);
+        continue;
+      }
       if (!action) {
         // Marker-free reply = the model answered from what it has seen.
         emit('done', 'Answered from the page.');
-        return { status: 'answered', text: clean, steps, log, snapshot };
+        return {
+          status: 'answered',
+          text: clean || (snapshot ? `I read ${(snapshot as DomSnapshot).title || (snapshot as DomSnapshot).url} but could not pull a clear answer from it. The page is open — tell me what to look for.` : 'The browser did not open. Try asking again.'),
+          steps, log, snapshot,
+        };
+      }
+      const actionKey = JSON.stringify(action);
+      repeatCount = actionKey === lastActionKey ? repeatCount + 1 : 0;
+      lastActionKey = actionKey;
+      if (repeatCount >= 2) {
+        history.push('   -> You already tried that exact step twice and it did not change the page. Pick a different element, scroll, search differently, or finish with action=done explaining what you found.');
+        repeatCount = 0;
+        continue;
       }
       if (action.action === 'done') {
         emit('done', action.text || clean || 'Done.');
@@ -569,7 +609,13 @@ export async function runBrowserAgentLoop(opts: BrowserAgentOptions): Promise<Br
       if (snap) emit('result', `${snap.title || snap.url} — ${snap.elements.length} elements`);
     }
     emit('info', `Stopped after ${maxSteps} steps.`);
-    return { status: 'max-steps', text: '', steps, log, snapshot };
+    return {
+      status: 'max-steps',
+      text: snapshot
+        ? `I browsed ${steps} steps and stopped at ${(snapshot as DomSnapshot).title || (snapshot as DomSnapshot).url} so I do not loop forever. The page is open — ask me to keep going or tell me what to look for.`
+        : `I tried ${steps} browsing steps without landing on a readable page. Try a more specific search.`,
+      steps, log, snapshot,
+    };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     emit('error', msg);

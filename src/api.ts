@@ -9,6 +9,14 @@ import {
 } from './deviceVoice';
 import { chatLocal, isNativeApp, tierLabel, localDownloaded, refreshLocalState } from './localModel';
 import { LocalVoiceEngine, hasLocalVoices, localVoiceDownloaded, refreshLocalVoiceState } from './localTts';
+import {
+  Intent,
+  REFUSAL_RECOVERY_PROMPT,
+  classifyIntent,
+  looksLikeRefusal,
+  needsTools,
+  prefersCloud,
+} from './router';
 
 export interface ChatTurn {
   role: 'user' | 'assistant';
@@ -158,7 +166,11 @@ async function geminiChat(
     },
     provider.name,
   );
-  if (!res.ok) throw new Error(friendlyError(res.status, await res.text().catch(() => ''), provider.name));
+  if (!res.ok) {
+    const err: any = new Error(friendlyError(res.status, await res.text().catch(() => ''), provider.name));
+    err.status = res.status;
+    throw err;
+  }
   return readSse(
     res,
     (json) =>
@@ -194,7 +206,11 @@ async function openAiChat(
       ],
     }),
   }, provider.name);
-  if (!res.ok) throw new Error(friendlyError(res.status, await res.text().catch(() => ''), provider.name));
+  if (!res.ok) {
+    const err: any = new Error(friendlyError(res.status, await res.text().catch(() => ''), provider.name));
+    err.status = res.status;
+    throw err;
+  }
   return readSse(res, (json) => json?.choices?.[0]?.delta?.content ?? '', onChunk);
 }
 
@@ -207,9 +223,145 @@ export interface ChatResult {
   answeredBy: 'local' | 'cloud';
 }
 
+/* ---------------- Best model per task + lane cooldowns ---------------- */
+
+/**
+ * Heuristic capability score for ordering the user's OWN chat lanes by task.
+ * Only reorders lanes the user already configured — never adds a provider,
+ * never spends on a lane they didn't choose. Chat/voice keep user order
+ * (their quota/preference call); coding/reasoning/browser/screen/device
+ * put the strongest suitable model first.
+ */
+export function scoreModelForIntent(model: string, intent: Intent): number {
+  const m = model.toLowerCase();
+  // Non-chat models that sometimes sit in a chain by mistake.
+  if (/whisper|tts|image|embed|rerank|moderation/.test(m)) return -100;
+  let score = 0;
+  const size = m.match(/(\d+(?:\.\d+)?)\s*b\b/);
+  if (size) {
+    const b = parseFloat(size[1]);
+    score += Math.min(40, Math.log2(Math.max(1, b)) * 6); // 480b > 120b > 70b > 32b > 20b > 8b
+    if (b < 8 && intent !== 'chat' && intent !== 'voice') score -= 25;
+  }
+  if (/coder|code|devstral|starcoder/.test(m)) score += intent === 'coding' ? 45 : 4;
+  if (/gpt-oss|deepseek|glm|qwen3|kimi|llama-3\.3|llama-4|mistral-large|command-r\+/.test(m)) score += 18;
+  if (/pro|ultra|max|opus|sonnet|hydrogen|large|405b|480b/.test(m)) score += 16;
+  if (/flash|mini|small|lite|nano|haiku|instant|turbo|fast/.test(m)) {
+    // Speed wins for snappy tool steps and chat; depth wins for hard asks.
+    score += intent === 'device' || intent === 'chat' || intent === 'voice' ? 10 : -6;
+  }
+  if (/free|auto/.test(m)) score += 2; // aggregator free lanes: fine, unknown strength
+  if (intent === 'coding' && /gemma|phi|tinyllama/.test(m)) score -= 12;
+  return score;
+}
+
+export function orderLanesForIntent(lanes: Lane[], intent: Intent): Lane[] {
+  if (intent === 'chat' || intent === 'voice' || intent === 'image') return lanes;
+  return lanes
+    .map((lane, i) => ({ lane, i, score: scoreModelForIntent(lane.model, intent) }))
+    .sort((a, b) => b.score - a.score || a.i - b.i)
+    .map((x) => x.lane);
+}
+
+/**
+ * Lanes that just failed hard (429 quota / 401-403 key / 404 model) are
+ * skipped for a while instead of being hammered on every agent-loop step.
+ * Keyed by provider+model+key fingerprint, so fixing the key/model in
+ * Settings clears it immediately. If every lane is cooling, all are tried
+ * anyway — a cooldown must never become a dead end.
+ */
+const laneCooldowns = new Map<string, number>();
+const laneKey = (provider: Provider, model: string) =>
+  `${provider.id}|${model}|${cleanKey(provider).length}:${cleanKey(provider).slice(-4)}`;
+
+function markLaneCooldown(provider: Provider, model: string, status?: number) {
+  if (status === 429) laneCooldowns.set(laneKey(provider, model), Date.now() + 90_000);
+  else if (status === 401 || status === 403 || status === 404)
+    laneCooldowns.set(laneKey(provider, model), Date.now() + 10 * 60_000);
+}
+
+function usableLanes(settings: Settings, lanes: Lane[]): Lane[] {
+  const now = Date.now();
+  const warm = lanes.filter((lane) => {
+    const provider = settings.providers.find((x) => x.id === lane.providerId);
+    if (!provider) return false;
+    return (laneCooldowns.get(laneKey(provider, lane.model)) ?? 0) <= now;
+  });
+  return warm.length ? warm : lanes;
+}
+
+/**
+ * Intent for this call. Agent-loop continuations ("Tool results: …") inherit
+ * the ORIGINAL request's intent, so step 2+ keeps the same brain class and
+ * lane order instead of flipping to chat / the small local model mid-task.
+ */
+export function intentForTurns(turns: ChatTurn[]): { intent: Intent; continuation: boolean } {
+  const userTurns = turns.filter((t) => t.role === 'user');
+  const last = userTurns[userTurns.length - 1]?.content ?? '';
+  const continuation = /^Tool results:/.test(last.trim());
+  for (let i = userTurns.length - 1; i >= 0; i--) {
+    const content = userTurns[i].content.trim();
+    if (/^Tool results:/.test(content)) continue;
+    return { intent: classifyIntent(content).intent, continuation };
+  }
+  return { intent: 'chat', continuation };
+}
+
+/**
+ * Streaming holdback for actionable requests: buffer the first chunk of a
+ * reply until we know it isn't a can't-do refusal. A refusal is never
+ * shown — the caller retries once with a correction instead. Anything with
+ * a tool marker, or plainly not a refusal, flushes immediately.
+ */
+class RefusalHoldback {
+  private buffer = '';
+  private flushed = false;
+  emitted = false;
+  constructor(
+    private emit: (t: string) => void,
+    private active: boolean,
+  ) {}
+  push = (piece: string) => {
+    if (!this.active || this.flushed) {
+      this.emitted = true;
+      this.emit(piece);
+      return;
+    }
+    this.buffer += piece;
+    if (/\[\[TOOL:/i.test(this.buffer) || this.buffer.length >= 280) {
+      if (looksLikeRefusal(this.buffer) && !/\[\[TOOL:/i.test(this.buffer)) return; // keep holding
+      this.flush();
+    }
+  };
+  private flush() {
+    if (this.buffer) {
+      this.emitted = true;
+      this.emit(this.buffer);
+      this.buffer = '';
+    }
+    this.flushed = true;
+  }
+  /** True when the held reply was a refusal (nothing was shown). */
+  finish(fullText: string): boolean {
+    if (!this.active) return false;
+    if (!this.flushed && looksLikeRefusal(fullText)) return true;
+    this.flush();
+    return false;
+  }
+}
+
+export interface ChatOptions {
+  preferCloud?: boolean;
+  intent?: Intent;
+  /** Default: settings.smartRouting. Off = user lane order, local as set. */
+  smartRouting?: boolean;
+}
+
 /**
  * Try each lane in the chat fallback chain until one answers.
  * A lane that fails before producing any text falls through to the next.
+ * Local and cloud get the identical system prompt (all tools either way);
+ * routing only decides who goes first and which configured lane leads.
  */
 export async function chatWithFallback(
   settings: Settings,
@@ -218,91 +370,142 @@ export async function chatWithFallback(
   onChunk: (t: string) => void,
   onLaneSwitch: (label: string) => void,
   signal: AbortSignal,
-  opts: { preferCloud?: boolean } = {},
+  opts: ChatOptions = {},
 ): Promise<ChatResult> {
-  const lanes = settings.roles.chat.filter((l) =>
+  const smart = opts.smartRouting ?? settings.smartRouting !== false;
+  const derived = intentForTurns(turns);
+  const intent = opts.intent ?? derived.intent;
+  const actionable =
+    system.includes('[[TOOL:') && (needsTools(intent) || derived.continuation);
+  const baseLanes = settings.roles.chat.filter((l) =>
     settings.providers.some((p) => p.id === l.providerId),
   );
-  if (isNativeApp() && settings.smartRouting && !localDownloaded(settings.localTier)) {
+  const ordered = smart ? orderLanesForIntent(baseLanes, intent) : baseLanes;
+  // Smart routing can use a downloaded on-device model even when it is not
+  // set to go first; refresh its state once before deciding availability.
+  if (isNativeApp() && smart && !localDownloaded(settings.localTier)) {
     await refreshLocalState().catch(() => {});
   }
   signal.throwIfAborted();
-  const localAvailable = isNativeApp() && (settings.localFirst ||
-    (settings.smartRouting && localDownloaded(settings.localTier)));
-  if (lanes.length === 0 && !localAvailable) {
-    throw new Error('No chat provider is set up yet. Open Settings → Providers and add one.');
-  }
-  let lastError: Error | null = null;
-  // Smart routing: coding / hard questions skip the small on-device model and
-  // go to the cloud chain first; local becomes the last-resort fallback.
-  const localFirst = localAvailable && !(opts.preferCloud && lanes.length > 0);
-  const tryLocal = async (isFallback: boolean): Promise<ChatResult> => {
-    let gotText = false;
-    try {
-      const text = await chatLocal(settings.localTier, system, turns, (t) => {
-        gotText = true;
-        onChunk(t);
-      }, signal);
-      return { text, laneLabel: tierLabel(settings.localTier), usedFallback: isFallback, answeredBy: 'local' };
-    } catch (e: any) {
-      if (signal.aborted) throw e;
-      const err: any = e instanceof Error ? e : new Error(String(e));
-      if (gotText) err.partial = true; // partial answer shown; never restart elsewhere
-      throw err;
+
+  const runOnce = async (
+    callTurns: ChatTurn[],
+    lanesIn: Lane[],
+    preferCloud: boolean,
+  ): Promise<{ result: ChatResult; refused: boolean }> => {
+    const lanes = usableLanes(settings, lanesIn);
+    const localAvailable =
+      isNativeApp() &&
+      (settings.localFirst || (smart && localDownloaded(settings.localTier)));
+    if (lanes.length === 0 && !localAvailable) {
+      throw new Error('No chat provider is set up yet. Open Settings → Providers and add one.');
     }
-  };
-  // On-device brain first (Android app): free, private, works offline.
-  // If it fails before producing text, cloud lanes below take over.
-  if (localFirst) {
-    try {
-      return await tryLocal(false);
-    } catch (e: any) {
-      if (signal.aborted || e?.partial) throw e;
-      lastError = e instanceof Error ? e : new Error(String(e));
-      if (lanes.length === 0) throw lastError;
-      const next = lanes[0];
-      const nextProvider = settings.providers.find((p) => p.id === next.providerId);
-      onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model}`);
-    }
-  }
-  for (let i = 0; i < lanes.length; i++) {
-    const lane = lanes[i];
-    const provider = settings.providers.find((p) => p.id === lane.providerId)!;
-    const label = `${provider.name} · ${lane.model}`;
-    if (!cleanKey(provider) && provider.type === 'gemini') {
-      lastError = new Error('No Gemini API key saved yet. Open Settings → Providers and paste your key.');
-      continue;
-    }
-    let gotText = false;
-    try {
-      const wrapped = (t: string) => {
-        gotText = true;
-        onChunk(t);
-      };
-      const text =
-        provider.type === 'gemini'
-          ? await geminiChat(provider, lane.model, system, turns, wrapped, signal)
-          : await openAiChat(provider, lane.model, system, turns, wrapped, signal);
-      if (!text.trim()) throw new Error('The model sent back an empty reply.');
-      return { text, laneLabel: label, usedFallback: i > 0 || lastError !== null, answeredBy: 'cloud' };
-    } catch (e: any) {
-      if (signal.aborted) throw e;
-      lastError = e instanceof Error ? e : new Error(String(e));
-      if (gotText) throw lastError; // partial answer already shown; don't restart on another lane
-      if (i < lanes.length - 1) {
-        const next = lanes[i + 1];
+    const holdback = new RefusalHoldback(onChunk, actionable);
+    let lastError: Error | null = null;
+    // Smart routing: coding / hard / tool-multi-step asks skip the small
+    // on-device model and go to the cloud chain first; local is last resort.
+    const localFirst = localAvailable && !(preferCloud && lanes.length > 0);
+    const tryLocal = async (isFallback: boolean): Promise<ChatResult> => {
+      try {
+        const text = await chatLocal(settings.localTier, system, callTurns, holdback.push, signal);
+        if (!text.trim()) throw new Error('The on-device model sent back an empty reply.');
+        return { text, laneLabel: tierLabel(settings.localTier), usedFallback: isFallback, answeredBy: 'local' };
+      } catch (e: any) {
+        if (signal.aborted) throw e;
+        const err: any = e instanceof Error ? e : new Error(String(e));
+        if (holdback.emitted) err.partial = true; // partial answer shown; never restart elsewhere
+        throw err;
+      }
+    };
+    if (localFirst) {
+      try {
+        const result = await tryLocal(false);
+        return { result, refused: holdback.finish(result.text) };
+      } catch (e: any) {
+        if (signal.aborted || e?.partial) throw e;
+        lastError = e instanceof Error ? e : new Error(String(e));
+        if (lanes.length === 0) throw lastError;
+        const next = lanes[0];
         const nextProvider = settings.providers.find((p) => p.id === next.providerId);
         onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model}`);
       }
     }
+    for (let i = 0; i < lanes.length; i++) {
+      const lane = lanes[i];
+      const provider = settings.providers.find((p) => p.id === lane.providerId)!;
+      const label = `${provider.name} · ${lane.model}`;
+      if (!cleanKey(provider) && provider.type === 'gemini') {
+        lastError = new Error('No Gemini API key saved yet. Open Settings → Providers and paste your key.');
+        continue;
+      }
+      try {
+        const text =
+          provider.type === 'gemini'
+            ? await geminiChat(provider, lane.model, system, callTurns, holdback.push, signal)
+            : await openAiChat(provider, lane.model, system, callTurns, holdback.push, signal);
+        if (!text.trim()) throw new Error('The model sent back an empty reply.');
+        const result: ChatResult = {
+          text, laneLabel: label,
+          usedFallback: i > 0 || lastError !== null, answeredBy: 'cloud',
+        };
+        return { result, refused: holdback.finish(text) };
+      } catch (e: any) {
+        if (signal.aborted) throw e;
+        lastError = e instanceof Error ? e : new Error(String(e));
+        markLaneCooldown(provider, lane.model, (e as any)?.status);
+        if (holdback.emitted) throw lastError; // partial answer shown; don't restart elsewhere
+        if (i < lanes.length - 1) {
+          const next = lanes[i + 1];
+          const nextProvider = settings.providers.find((p) => p.id === next.providerId);
+          onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model}`);
+        }
+      }
+    }
+    if (localAvailable && !localFirst) {
+      onLaneSwitch(tierLabel(settings.localTier));
+      const result = await tryLocal(true);
+      return { result, refused: holdback.finish(result.text) };
+    }
+    throw lastError ?? new Error('Every provider in the fallback chain failed.');
+  };
+
+  const preferCloud = opts.preferCloud ?? (smart && prefersCloud(intent));
+  const first = await runOnce(turns, ordered, preferCloud);
+  if (!first.refused || signal.aborted) return first.result;
+
+  // Can't-do dead end intercepted: retry ONCE with a correction. A local
+  // refusal escalates to cloud; a cloud refusal rotates to the next lane.
+  // The refusal text was held back, so the user only sees the retry.
+  const retryTurns: ChatTurn[] = [
+    ...turns,
+    { role: 'assistant', content: first.result.text },
+    { role: 'user', content: REFUSAL_RECOVERY_PROMPT },
+  ];
+  const retryLanes =
+    first.result.answeredBy === 'cloud' && ordered.length > 1
+      ? [...ordered.slice(1), ordered[0]]
+      : ordered;
+  const retryPreferCloud =
+    first.result.answeredBy === 'local' && retryLanes.length > 0 ? true : preferCloud;
+  onLaneSwitch(
+    retryPreferCloud && retryLanes.length
+      ? `${settings.providers.find((p) => p.id === retryLanes[0].providerId)?.name ?? 'backup'} · ${retryLanes[0].model}`
+      : tierLabel(settings.localTier),
+  );
+  try {
+    const second = await runOnce(retryTurns, retryLanes, retryPreferCloud);
+    // Even if it refuses again, return it — one correction is the budget,
+    // and its text (held back until now) gets flushed by finish() only
+    // when not a refusal; flush a second refusal so the user sees an answer.
+    if (second.refused) onChunk(second.result.text);
+    return { ...second.result, usedFallback: true };
+  } catch (e: any) {
+    if (signal.aborted) throw e;
+    // Retry infrastructure failed: show the original reply rather than an
+    // error replacing an answer the model did give.
+    onChunk(first.result.text);
+    return first.result;
   }
-  // Smart routing sent this to the cloud first — if every cloud lane failed
-  // before answering, the on-device model still gets the last word.
-  if (localAvailable && !localFirst) {
-    onLaneSwitch(tierLabel(settings.localTier));
-    return tryLocal(true);
-  }
-  throw lastError ?? new Error('Every provider in the fallback chain failed.');
 }
 
 /* ---------------- Image generation (Gemini) ---------------- */

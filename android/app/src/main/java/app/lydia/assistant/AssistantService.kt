@@ -10,6 +10,79 @@ import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
 
+object AssistantLaunch {
+    const val EXTRA_ASSIST = "app.lydia.assistant.extra.ASSIST"
+    const val EXTRA_SOURCE = "app.lydia.assistant.extra.SOURCE"
+    const val EXTRA_KEYWORD = "app.lydia.assistant.extra.KEYWORD"
+    const val EXTRA_START_LOCAL_CALL = "app.lydia.assistant.extra.START_LOCAL_CALL"
+
+    const val SOURCE_VOICE_INTERACTION = "voice_interaction"
+    const val SOURCE_WAKE_WORD = "wake_word"
+    const val SOURCE_RECOGNITION = "recognition"
+
+    /** One pending launch, kept process-wide so a cold start (plugin not
+     *  loaded yet when the intent arrives) is not lost. AssistantPlugin
+     *  consumes it in load()/handleOnNewIntent(). */
+    data class Pending(
+        val source: String,
+        val keyword: String?,
+        val startLocalCall: Boolean,
+        val atMs: Long,
+    )
+
+    @Volatile
+    private var pending: Pending? = null
+
+    fun intent(
+        context: Context,
+        source: String,
+        keyword: String? = null,
+        startLocalCall: Boolean = true,
+    ): Intent = Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_ASSIST, true)
+        putExtra(EXTRA_SOURCE, source)
+        if (keyword != null) putExtra(EXTRA_KEYWORD, keyword)
+        putExtra(EXTRA_START_LOCAL_CALL, startLocalCall)
+    }
+
+    /** Record + launch. Used by the wake-word service and recognition stub,
+     *  which have no Activity of their own. */
+    fun launch(
+        context: Context,
+        source: String,
+        keyword: String? = null,
+        startLocalCall: Boolean = true,
+    ) {
+        pending = Pending(source, keyword, startLocalCall, System.currentTimeMillis())
+        try {
+            context.startActivity(intent(context, source, keyword, startLocalCall))
+        } catch (e: Exception) {
+            // Background-activity-launch restrictions can bite on some OEM
+            // builds; the pending record + wake notification tap still get
+            // the user in, and JS picks the launch up on next foreground.
+            Log.w(TAG, "assist launch blocked: ${e.message}")
+        }
+    }
+
+    /** Record without launching (the voice session launches via
+     *  startVoiceActivity, which has the right privileges). */
+    fun record(source: String, keyword: String? = null, startLocalCall: Boolean = true) {
+        pending = Pending(source, keyword, startLocalCall, System.currentTimeMillis())
+    }
+
+    @Synchronized
+    fun consumePending(): Pending? {
+        val p = pending
+        pending = null
+        return p
+    }
+
+    private const val TAG = "LydiaAssistant"
+}
+
 /** Entry point the system binds to when Lydia is the default assistant. */
 class AssistantService : VoiceInteractionService() {
     companion object {

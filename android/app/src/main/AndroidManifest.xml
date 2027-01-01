@@ -62,9 +62,6 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
             android:taskAffinity="app.lydia.assistant.call" android:launchMode="singleTask"
             android:excludeFromRecents="true" android:exported="false" />
-        <service android:name=".CallService" android:foregroundServiceType="microphone"
-            android:stopWithTask="false" android:exported="false" />
-
         <!-- LiteRT-LM GPU backend needs these vendor libraries (docs: developers.google.com/edge/litert-lm/android) -->
         <uses-native-library android:name="libvndksupport.so" android:required="false" />
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
@@ -94,6 +91,11 @@
         <!-- Phase 3: wake word -->
         <service android:name=".WakeWordService" android:exported="false"
             android:foregroundServiceType="microphone" />
+        <!-- Voice call: keeps the call alive backgrounded / screen-off /
+             swiped from Recents (stopWithTask=false) -->
+        <service android:name=".CallService" android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="microphone|mediaPlayback" />
         <!-- Phase 4: visible browser -->
         <activity android:name=".BrowserActivity" android:exported="false"
             android:launchMode="singleTop" android:theme="@style/AppTheme.NoActionBar"
@@ -105,6 +107,12 @@
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_service_config" />
+        </service>
+        <!-- Area 5: phone-control task (persistent notification + controls) -->
+        <service android:name=".PhoneTaskService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-requested on-device phone-control task the user watches, with pause, takeover, and stop controls in the notification and floating pill" />
         </service>
         <service android:name=".NotificationListener" android:exported="true"
             android:label="@string/app_name"
@@ -135,13 +143,30 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Keep the CPU awake during a voice call with the screen off -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Wake-word detection while locked posts a full-screen-intent alert
+         so the call can surface over the keyguard (MainActivity only shows
+         when locked for assist launches). Android 14+ may still require
+         the user to allow full-screen notifications for Lydia. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Area 5: phone control -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Floating pause/takeover/stop pill + draft approval card (user-granted in Settings) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Resolve "text Mom" to a contact (runtime permission, read-only) -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <!-- Jarvis tools: set timers/alarms through the clock app -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <!-- See launchable apps so "open Spotify" can find them (Android 11+) -->
     <queries>
+        <!-- Detect Shizuku for the (scaffold-only) virtual-display status -->
+        <package android:name="moe.shizuku.privileged.api" />
+        <!-- Find system speech recognizers for dictation -->
         <intent><action android:name="android.speech.RecognitionService" /></intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />

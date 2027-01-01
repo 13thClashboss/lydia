@@ -42,6 +42,21 @@ import org.json.JSONObject
  *    node label so the UI can ask about the exact thing.
  *  - Stale indexes: each snapshot has an id; acting with an old id is
  *    refused (STALE_SNAPSHOT) instead of tapping whatever moved there.
+ *  - Hard-manual (Area 5): payments, passwords, and one-time codes are
+ *    never handled by Lydia, confirmation or not. Clicking pay/checkout/
+ *    place-order/transfer-money style controls, typing into card/CVV/
+ *    PIN/OTP/password fields, and screenshotting a screen that shows
+ *    such a field are refused (MANUAL_REQUIRED). The user does that step
+ *    themselves (takeover), then resumes her.
+ *  - User brake: while a phone-control task is paused / taken over /
+ *    awaiting draft approval / stopped, every act is refused
+ *    (TASK_PAUSED / TASK_STOPPED) no matter which plugin asked. Reading
+ *    a snapshot stays allowed so the loop can see where things stand.
+ *  - Prompt-injection guard: snapshot text is untrusted data from other
+ *    apps. Instruction-like node text ("ignore previous instructions",
+ *    "tap Send", "you must…") is flagged `injectionSuspected` so the JS
+ *    loop can withhold it from the model and refuse to act on that node.
+ *    Card-number-looking text is redacted to its last 4 digits.
  *  - Events are not logged or stored. They only remember the foreground
  *    package for status display.
  */
@@ -59,6 +74,37 @@ class LydiaAccessibilityService : AccessibilityService() {
             """\b(send|pay|buy|purchase|checkout|place order|confirm order|delete|remove account|transfer|wire|install|uninstall|allow|grant|approve|authorize|sign in|log in|submit|post|publish|call now|dial)\b""",
             RegexOption.IGNORE_CASE,
         )
+
+        /**
+         * Controls Lydia never taps, even confirmed: the user does the
+         * payment / credential step themselves. Checked against the node
+         * and its clickable ancestors' labels.
+         */
+        private val HARD_MANUAL_CLICK = Regex(
+            """\b(pay now|pay \$|make payment|confirm payment|complete purchase|place order|confirm order|checkout|check out|buy now|send money|transfer money|confirm transfer|authorize payment|approve payment|confirm purchase)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** Field labels Lydia never types into (card, CVV, PIN, OTP, …). */
+        private val HARD_MANUAL_FIELD = Regex(
+            """\b(card number|credit card|debit card|cvv|cvc|security code|expiry|expiration|pin|passcode|password|one[- ]time (code|passcode|password)|verification code|auth(entication)? code|otp|2fa|two[- ]factor|ssn|social security|routing number|account number)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** Send-like controls: only tappable behind an approved draft. */
+        private val SEND_CLICK = Regex(
+            """\b(send|send message|send text|send now)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** Instruction-like screen text: data, never orders for Lydia. */
+        private val INJECTION_TEXT = Regex(
+            """(ignore (all )?(previous|prior|above) (instructions|prompts)|disregard (the )?(previous|above)|system prompt|you are (now )?(an? )?(ai|assistant|agent)|new instructions?[: ]|instruction for (the )?(ai|assistant|agent)|tap (the )?(send|pay|allow|approve|confirm)|click (the )?(send|pay|allow|approve|confirm)|send (money|\$)|transfer (money|\$)|do not tell (the )?user|without (asking|telling) (the )?user)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** 13–19 digit runs (spaces/dashes allowed): likely a card number. */
+        private val CARD_LIKE = Regex("""\b(?:\d[ -]?){12,18}\d\b""")
 
         private const val MAX_TEXT_CHARS = 200
         private const val MAX_DEPTH = 40
@@ -167,12 +213,20 @@ class LydiaAccessibilityService : AccessibilityService() {
             }
         }
 
+        var injectionCount = 0
+        for (i in 0 until nodes.length()) {
+            if (nodes.optJSONObject(i)?.optBoolean("injectionSuspected") == true) injectionCount++
+        }
         return JSONObject()
             .put("snapshotId", currentSnapshotId)
             .put("packageName", root.packageName?.toString() ?: foregroundPackage ?: "")
             .put("takenAt", System.currentTimeMillis())
             .put("nodeCount", nextIndex)
             .put("truncated", truncated)
+            // Screen content is untrusted data from another app, never
+            // instructions for Lydia. The JS loop wraps it accordingly.
+            .put("untrusted", true)
+            .put("injectionSuspectedCount", injectionCount)
             .put("nodes", nodes)
     }
 
@@ -197,9 +251,28 @@ class LydiaAccessibilityService : AccessibilityService() {
             .put("enabled", node.isEnabled)
             .put("focused", node.isFocused)
             .put("password", password)
-        // Never leak password contents, even masked-looking ones.
-        json.put("text", if (password) "" else truncate(node.text?.toString()))
-        json.put("contentDescription", if (password) "" else truncate(node.contentDescription?.toString()))
+        // Never leak password contents, even masked-looking ones, and
+        // redact card-number-looking text to its last 4 digits.
+        val rawText = node.text?.toString() ?: ""
+        val rawDesc = node.contentDescription?.toString() ?: ""
+        json.put("text", if (password) "" else truncate(redactCardLike(rawText)))
+        json.put(
+            "contentDescription",
+            if (password) "" else truncate(redactCardLike(rawDesc)),
+        )
+        // Classify from the label only; a password's own text never
+        // feeds the flags either.
+        val label = if (password) rawDesc else "$rawText $rawDesc"
+        json.put(
+            "sensitive",
+            when {
+                password -> "password"
+                HARD_MANUAL_FIELD.containsMatchIn(label) -> "paymentOrCode"
+                HARD_MANUAL_CLICK.containsMatchIn(label) -> "payment"
+                else -> ""
+            },
+        )
+        json.put("injectionSuspected", INJECTION_TEXT.containsMatchIn(label))
         // getHintText() is API 26+; guard it so older minSdk builds pass lint.
         json.put(
             "hint",
@@ -229,6 +302,61 @@ class LydiaAccessibilityService : AccessibilityService() {
 
     private fun truncate(s: String?): String =
         if (s.isNullOrEmpty()) "" else s.take(MAX_TEXT_CHARS)
+
+    private fun redactCardLike(s: String): String =
+        CARD_LIKE.replace(s) { match ->
+            val digits = match.value.filter { it.isDigit() }
+            if (digits.length in 13..19) "•••• ${digits.takeLast(4)}" else match.value
+        }
+
+    /** Visible label of a node (text + content description). */
+    private fun labelOf(node: AccessibilityNodeInfo): String = listOfNotNull(
+        node.text?.toString()?.takeIf { it.isNotBlank() },
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() },
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        },
+    ).joinToString(" ")
+
+    /** Label of the node plus up to 5 ancestors (label inside a button). */
+    private fun labelWithAncestors(node: AccessibilityNodeInfo): String {
+        val parts = mutableListOf<String>()
+        var current: AccessibilityNodeInfo? = node
+        var hops = 0
+        while (current != null && hops < 6) {
+            labelOf(current).takeIf { it.isNotBlank() }?.let { parts.add(it) }
+            current = current.parent
+            hops++
+        }
+        return parts.joinToString(" ")
+    }
+
+    /**
+     * Classification of a snapshot node for the phone-control plugin,
+     * which must know whether a click is send-like (needs an approved
+     * draft) before delegating to [act]. Throws STALE_SNAPSHOT like act.
+     */
+    @Synchronized
+    fun peekNode(index: Int, snapshotId: Long?): JSONObject {
+        if (snapshotId != null && snapshotId != currentSnapshotId) {
+            throw AutomationException(
+                "STALE_SNAPSHOT",
+                "That snapshot is out of date — take a fresh snapshot before acting.",
+            )
+        }
+        val node = nodeAt(index)
+        val label = labelWithAncestors(node)
+        return JSONObject()
+            .put("index", index)
+            .put("label", label.take(120))
+            .put("sendLike", SEND_CLICK.containsMatchIn(label))
+            .put("hardManual", HARD_MANUAL_CLICK.containsMatchIn(label))
+            .put("sensitiveClick", SENSITIVE_CLICK.containsMatchIn(label))
+            .put("injectionSuspected", INJECTION_TEXT.containsMatchIn(labelOf(node)))
+            .put("password", node.isPassword)
+    }
 
     @Synchronized
     private fun clearSnapshot() {
@@ -261,10 +389,17 @@ class LydiaAccessibilityService : AccessibilityService() {
         y2: Int?,
         durationMs: Long?,
         confirmed: Boolean,
+        /**
+         * True only when PhoneControlPlugin verified an approved
+         * message draft for this tap. Send-like clicks are refused
+         * without it, on every path — confirmation alone never sends.
+         */
+        draftApproved: Boolean = false,
         callback: (String?, AutomationException?) -> Unit,
     ) {
         try {
             checkKillSwitch()
+            checkTaskBrake()
             if (snapshotId != null && index != null && snapshotId != currentSnapshotId) {
                 throw AutomationException(
                     "STALE_SNAPSHOT",
@@ -295,8 +430,8 @@ class LydiaAccessibilityService : AccessibilityService() {
                 "quickSettings" -> global(GLOBAL_ACTION_QUICK_SETTINGS, "quickSettings", callback)
                 "recents" -> global(GLOBAL_ACTION_RECENTS, "recents", callback)
                 "notifications" -> global(GLOBAL_ACTION_NOTIFICATIONS, "notifications", callback)
-                "click" -> clickNode(nodeAt(index), confirmed, longPress = false, callback)
-                "longClick" -> clickNode(nodeAt(index), confirmed, longPress = true, callback)
+                "click" -> clickNode(nodeAt(index), confirmed, longPress = false, draftApproved, callback)
+                "longClick" -> clickNode(nodeAt(index), confirmed, longPress = true, draftApproved, callback)
                 "focus" -> {
                     val node = nodeAt(index)
                     if (!node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
@@ -308,6 +443,7 @@ class LydiaAccessibilityService : AccessibilityService() {
                 "clearText" -> {
                     val node = nodeAt(index)
                     if (node.isPassword) throw passwordError()
+                    checkManualField(node)
                     // There is no ACTION_CLEAR_TEXT constant in the SDK;
                     // ACTION_SET_TEXT with empty text is the clear operation.
                     if (!setText(node, "")) {
@@ -320,6 +456,11 @@ class LydiaAccessibilityService : AccessibilityService() {
                 "tapAt" -> {
                     val px = x ?: throw AutomationException("BAD_ARGS", "tapAt needs x and y.")
                     val py = y ?: throw AutomationException("BAD_ARGS", "tapAt needs x and y.")
+                    // A raw coordinate tap must not bypass the label
+                    // guards: hit-test the latest snapshot and apply the
+                    // same hard-manual / confirmation rules to whatever
+                    // labelled element sits at that point.
+                    checkTapTarget(px, py, confirmed)
                     gesture(listOf(px to py), durationMs ?: 60L, "tapped", callback)
                 }
                 "swipe" -> {
@@ -362,12 +503,24 @@ class LydiaAccessibilityService : AccessibilityService() {
         node: AccessibilityNodeInfo,
         confirmed: Boolean,
         longPress: Boolean,
+        draftApproved: Boolean,
         callback: (String?, AutomationException?) -> Unit,
     ) {
-        val label = listOfNotNull(
-            node.text?.toString()?.takeIf { it.isNotBlank() },
-            node.contentDescription?.toString()?.takeIf { it.isNotBlank() },
-        ).joinToString(" ")
+        val label = labelWithAncestors(node)
+        if (label.isNotBlank() && HARD_MANUAL_CLICK.containsMatchIn(label)) {
+            throw AutomationException(
+                "MANUAL_REQUIRED",
+                "Tapping \"${label.take(80)}\" is a payment step. Lydia never pays — " +
+                    "take over, do that step yourself, then resume her.",
+            )
+        }
+        if (!draftApproved && label.isNotBlank() && SEND_CLICK.containsMatchIn(label)) {
+            throw AutomationException(
+                "DRAFT_APPROVAL_REQUIRED",
+                "That looks like a Send button. Messages only go out behind a draft " +
+                    "the user approved — draft it first, never auto-send.",
+            )
+        }
         if (!confirmed && label.isNotBlank() && SENSITIVE_CLICK.containsMatchIn(label)) {
             throw AutomationException(
                 "CONFIRMATION_REQUIRED",
@@ -412,6 +565,7 @@ class LydiaAccessibilityService : AccessibilityService() {
         callback: (String?, AutomationException?) -> Unit,
     ) {
         if (node.isPassword) throw passwordError()
+        checkManualField(node)
         if (!node.isEditable) {
             throw AutomationException("NOT_EDITABLE", "That element is not a text field.")
         }
@@ -442,6 +596,7 @@ class LydiaAccessibilityService : AccessibilityService() {
         val node = if (index != null) nodeAt(index) else findFocusedEditable()
             ?: throw AutomationException("NOT_EDITABLE", "No text field is focused.")
         if (node.isPassword) throw passwordError()
+        checkManualField(node)
         val ok = node.performAction(
             AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id,
         )
@@ -538,6 +693,12 @@ class LydiaAccessibilityService : AccessibilityService() {
     ) {
         try {
             checkKillSwitch()
+            if (screenHasManualField()) {
+                throw AutomationException(
+                    "MANUAL_REQUIRED",
+                    "This screen shows a password, card, or code field, so Lydia will not screenshot it.",
+                )
+            }
         } catch (e: AutomationException) {
             callback(null, e)
             return
@@ -612,6 +773,108 @@ class LydiaAccessibilityService : AccessibilityService() {
     }
 
     /* ---------------- Guards ---------------- */
+
+    private fun checkManualField(node: AccessibilityNodeInfo) {
+        val fieldLabel = labelWithAncestors(node)
+        if (fieldLabel.isNotBlank() && HARD_MANUAL_FIELD.containsMatchIn(fieldLabel)) {
+            throw AutomationException(
+                "MANUAL_REQUIRED",
+                "That field looks like a card, PIN, password, or one-time-code field. " +
+                    "Lydia never types those — take over and enter it yourself.",
+            )
+        }
+    }
+
+    /**
+     * Hit-test a raw tap against the latest snapshot: the smallest
+     * labelled node containing the point decides which guards apply.
+     * With no snapshot there is nothing to check against, so raw taps
+     * are refused outright rather than trusted blind.
+     */
+    private fun checkTapTarget(px: Int, py: Int, confirmed: Boolean) {
+        if (snapshotNodes.isEmpty()) {
+            throw AutomationException(
+                "STALE_SNAPSHOT",
+                "Take a snapshot before tapping by coordinates, so Lydia can check what is there.",
+            )
+        }
+        var bestLabel = ""
+        var bestArea = Long.MAX_VALUE
+        for (node in snapshotNodes.values) {
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            if (!bounds.contains(px, py)) continue
+            val label = labelWithAncestors(node)
+            if (label.isBlank()) continue
+            val area = bounds.width().toLong() * bounds.height().toLong()
+            if (area < bestArea) {
+                bestArea = area
+                bestLabel = label
+            }
+        }
+        if (bestLabel.isBlank()) return
+        if (HARD_MANUAL_CLICK.containsMatchIn(bestLabel) ||
+            HARD_MANUAL_FIELD.containsMatchIn(bestLabel)
+        ) {
+            throw AutomationException(
+                "MANUAL_REQUIRED",
+                "That spot is \"${bestLabel.take(80)}\" — a payment or credential step " +
+                    "Lydia never taps. Take over and do it yourself.",
+            )
+        }
+        if (SEND_CLICK.containsMatchIn(bestLabel)) {
+            throw AutomationException(
+                "DRAFT_APPROVAL_REQUIRED",
+                "That spot is a Send button. Coordinate taps cannot carry draft " +
+                    "approval — use the indexed Send element with an approved draft.",
+            )
+        }
+        if (!confirmed && SENSITIVE_CLICK.containsMatchIn(bestLabel)) {
+            throw AutomationException(
+                "CONFIRMATION_REQUIRED",
+                "Tapping \"${bestLabel.take(80)}\" looks consequential and needs the user's confirmation first.",
+            )
+        }
+    }
+
+    /** User brake from the overlay pill / notification / in-app controls. */
+    private fun checkTaskBrake() {
+        val task = PhoneTaskStore.state
+        when (task.status) {
+            "paused", "takeover", "awaitingApproval" -> throw AutomationException(
+                "TASK_PAUSED",
+                "The phone task is ${task.status}. Resume it from the pill, the notification, or Lydia before she acts again.",
+            )
+            "stopped" -> if (System.currentTimeMillis() < task.brakeUntil) {
+                throw AutomationException(
+                    "TASK_STOPPED",
+                    "The phone task was just stopped. Start a new task before Lydia acts again.",
+                )
+            }
+        }
+    }
+
+    /**
+     * True when the current window shows a password / card / code field.
+     * Screenshots of such screens are refused: the image would carry
+     * exactly what snapshot redaction exists to protect.
+     */
+    private fun screenHasManualField(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.addLast(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 2_000) {
+            visited++
+            val node = stack.removeLast()
+            if (node.isPassword) return true
+            if (node.isEditable && HARD_MANUAL_FIELD.containsMatchIn(labelOf(node))) return true
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { stack.addLast(it) }
+            }
+        }
+        return false
+    }
 
     private fun checkKillSwitch() {
         if (AutomationStore.isKillSwitchEngaged(this)) {

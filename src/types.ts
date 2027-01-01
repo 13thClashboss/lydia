@@ -61,6 +61,18 @@ export interface Settings {
   localVoiceSpeed: number;
   /** Live call engine: local (free, default), auto (Gemini if key, else local), gemini. */
   callMode: 'auto' | 'local' | 'gemini';
+  /**
+   * Wake-word sensitivity slider, 0-100. Default 70 hears a normal
+   * speaking voice ("Lydia" / "Hey Lydia"); 50 is the old fixed tuning
+   * that needed a loud voice, lower is stricter, higher more eager.
+   * Mirrored natively (WakeWordService prefs) via assistant.ts.
+   */
+  wakeWordSensitivity: number;
+  /**
+   * When a voiceprint is enrolled, only that voice may wake Lydia.
+   * Default on; no enrollment = any voice (gate has nothing to check).
+   */
+  wakeWordVoiceGate: boolean;
 }
 
 /** Lane providerId for the phone/browser's built-in voice (free, offline, no key). */
@@ -262,6 +274,8 @@ export function defaultSettings(): Settings {
     cloneId: '',
     localVoiceSpeed: 1,
     callMode: 'local',
+    wakeWordSensitivity: 70,
+    wakeWordVoiceGate: true,
   };
 }
 

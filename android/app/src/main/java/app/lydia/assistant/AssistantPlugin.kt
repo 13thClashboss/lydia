@@ -35,6 +35,29 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 
+/**
+ * Phase 2+3 bridge ("Assistant" plugin):
+ *
+ *  - Default-assistant role: isDefaultAssistant / requestAssistantRole
+ *    (RoleManager ROLE_ASSISTANT, settings-screen fallback).
+ *  - Voice calls: launchCall opens CallActivity (its own task, so the
+ *    call survives Recents removal); the assistant panel / dictation
+ *    live in AssistantPanelActivity / DictationPlugin.
+ *  - Wake word: startWakeWord (downloads the ~17.6 MB KWS model on first
+ *    use; forwards sensitivity / voiceGateEnabled to WakeWordService) /
+ *    stopWakeWord / pauseWakeWord / resumeWakeWord / wakeWordStatus /
+ *    setWakeWordSensitivity / setWakeWordVoiceGate (live slider + gate).
+ *  - Speaker enrollment/verification (Phase 3 voiceprint): enrollSpeaker
+ *    records ~3 s natively, computes a sherpa-onnx speaker embedding
+ *    (3D-Speaker ERes2Net, ~39.6 MB model downloaded on demand), stores
+ *    embedding + WAV in app-private storage; verifySpeaker records again
+ *    and cosine-compares. If the model can't download, the WAV is still
+ *    stored and the result says so honestly (enrolled=false) — no crash,
+ *    no fake voiceprint.
+ *
+ * Integrator: registerPlugin(AssistantPlugin.class) in MainActivity and
+ * declare the services/permissions — see /tmp/phase23-notes.md.
+ */
 @CapacitorPlugin(
     name = "Assistant",
     permissions = [
@@ -48,6 +71,36 @@ class AssistantPlugin : Plugin() {
 
     @Volatile private var speakerDownloading = false
     @Volatile private var speakerDownloadPercent = 0
+
+
+    @PluginMethod
+    fun getPendingAssist(call: PluginCall) {
+        val p = AssistantLaunch.consumePending()
+        val ret = JSObject()
+        if (p != null) {
+            ret.put("source", p.source)
+            p.keyword?.let { ret.put("keyword", it) }
+            ret.put("startLocalCall", p.startLocalCall)
+            ret.put("atMs", p.atMs)
+        }
+        call.resolve(ret)
+    }
+
+    override fun handleOnNewIntent(intent: Intent) {
+        super.handleOnNewIntent(intent)
+        if (intent.getBooleanExtra(AssistantLaunch.EXTRA_ASSIST, false)) {
+            val source = intent.getStringExtra(AssistantLaunch.EXTRA_SOURCE) ?: "assist"
+            val keyword = intent.getStringExtra(AssistantLaunch.EXTRA_KEYWORD)
+            val startLocalCall = intent.getBooleanExtra(AssistantLaunch.EXTRA_START_LOCAL_CALL, true)
+            AssistantLaunch.record(source, keyword, startLocalCall)
+            val data = JSObject()
+            data.put("source", source)
+            keyword?.let { data.put("keyword", it) }
+            data.put("startLocalCall", startLocalCall)
+            data.put("atMs", System.currentTimeMillis())
+            notifyListeners("assistLaunch", data)
+        }
+    }
 
     @PluginMethod
     fun launchCall(call: PluginCall) {
@@ -206,28 +259,40 @@ class AssistantPlugin : Plugin() {
     // Wake word
     // ------------------------------------------------------------------
 
-    private fun wakeStatus(): JSObject = JSObject()
-        .put("sensitivity", WakeWordService.sensitivity(context))
-        .put("running", WakeWordService.isRunning())
-        .put("paused", WakeWordService.isPaused())
-        .put("state", WakeWordService.state)
-        .put("modelDownloaded", WakeWordService.modelReady(context))
-        .put("modelSizeBytes", WakeWordService.MODEL_ARCHIVE_BYTES)
-        .put("downloading", WakeWordService.downloading)
-        .put("downloadPercent", WakeWordService.downloadPercent)
-        .put("lastError", WakeWordService.lastError ?: "")
-        .put("lastDetectedAtMs", WakeWordService.lastDetectedAtMs)
-        .put("lastKeyword", WakeWordService.lastKeyword ?: "")
-        .put(
-            "micPermission",
-            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        )
+    private fun wakeStatus(): JSObject {
+        // Persisted settings are the source of truth across process death;
+        // reload so status reports what native will actually use.
+        WakeWordService.loadPersistedSettings(context)
+        return JSObject()
+            .put("running", WakeWordService.isRunning())
+            .put("paused", WakeWordService.isPaused())
+            .put("state", WakeWordService.state)
+            .put("modelDownloaded", WakeWordService.modelReady(context))
+            .put("modelSizeBytes", WakeWordService.MODEL_ARCHIVE_BYTES)
+            .put("downloading", WakeWordService.downloading)
+            .put("downloadPercent", WakeWordService.downloadPercent)
+            .put("lastError", WakeWordService.lastError ?: "")
+            .put("lastDetectedAtMs", WakeWordService.lastDetectedAtMs)
+            .put("lastKeyword", WakeWordService.lastKeyword ?: "")
+            .put(
+                "micPermission",
+                context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            )
+            .put("sensitivity", WakeWordService.sensitivity)
+            .put("voiceGateEnabled", WakeWordService.voiceGateEnabled)
+            .put("pauseReason", WakeWordService.pauseReason)
+            .put("autoRearmAtMs", WakeWordService.autoRearmAtMs)
+            .put("lastGateResult", WakeWordService.lastGateResult)
+            .put("lastGateScore", WakeWordService.lastGateScore)
+            .put("lastGateAtMs", WakeWordService.lastGateAtMs)
+            .put("lastGateError", WakeWordService.lastGateError ?: "")
+    }
 
     @PluginMethod
     fun setSensitivity(call: PluginCall) {
         val value = call.getInt("value") ?: return call.reject("Missing sensitivity.")
-        context.getSharedPreferences("wake", 0).edit().putInt("sensitivity", value.coerceIn(0, 100)).apply()
+        WakeWordService.applySensitivity(context, value)
         call.resolve(wakeStatus())
     }
 
@@ -304,7 +369,12 @@ class AssistantPlugin : Plugin() {
                         )
                     }
                 }
-                WakeWordService.start(context)
+                WakeWordService.start(
+                    context,
+                    sensitivity = call.getInt("sensitivity"),
+                    voiceGateEnabled = call.getBoolean("voiceGateEnabled")
+                        ?: call.getBoolean("voiceGate"),
+                )
                 // Give the service a beat to flip state / fail honestly.
                 Thread.sleep(400)
                 val status = wakeStatus()
@@ -331,6 +401,32 @@ class AssistantPlugin : Plugin() {
     @PluginMethod
     fun pauseWakeWord(call: PluginCall) {
         WakeWordService.pause(context)
+        call.resolve(wakeStatus())
+    }
+
+    /** Live sensitivity slider (0-100): persists natively and recreates
+     *  the spotter in place when listening. Safe while stopped. */
+    @PluginMethod
+    fun setWakeWordSensitivity(call: PluginCall) {
+        val value = call.getInt("sensitivity")
+            ?: run {
+                call.reject("sensitivity (0-100) is required.")
+                return
+            }
+        WakeWordService.applySensitivity(context, value)
+        call.resolve(wakeStatus())
+    }
+
+    /** Live enrolled-voice gate toggle. Safe while stopped. */
+    @PluginMethod
+    fun setWakeWordVoiceGate(call: PluginCall) {
+        val enabled = call.getBoolean("enabled")
+            ?: call.getBoolean("voiceGateEnabled")
+            ?: run {
+                call.reject("enabled (true/false) is required.")
+                return
+            }
+        WakeWordService.applyVoiceGateEnabled(context, enabled)
         call.resolve(wakeStatus())
     }
 

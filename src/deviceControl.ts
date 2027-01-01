@@ -119,7 +119,11 @@ export type DeviceCommand =
   | { kind: 'alarm'; hour: number; minute: number; label?: string }
   | { kind: 'settings'; panel: string }
   | { kind: 'call'; target: string }
-  | { kind: 'text'; target: string; body: string };
+  | { kind: 'text'; target: string; body: string }
+  /** Accessibility screen read/act (automation.ts). snapshotId guards stale indexes. */
+  | { kind: 'screen'; action: string; index?: number; snapshotId?: number; text?: string; direction?: string }
+  | { kind: 'notifications' }
+  | { kind: 'replyNotification'; key: string; body: string };
 
 export interface ParsedCommand {
   command: DeviceCommand;
@@ -182,6 +186,24 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
   if (/^(?:open|launch|start|pick|choose)\s+(?:a\s+|an\s+|any\s+)?random\s+app$/i.test(text) ||
       /^surprise me(?:\s+with an app)?$/i.test(text))
     return { command: { kind: 'openRandomApp' }, needsConfirm: false };
+
+  // List apps / screen / notifications — information tools, instant.
+  if (/^(?:what|which)\s+apps?\s+(?:do\s+i\s+have|are\s+installed|is\s+installed)(?:\s+on\s+(?:my\s+)?phone)?$/i.test(text) ||
+      /^(?:list|show(?:\s+me)?)\s+(?:my\s+|the\s+|all\s+)?(?:installed\s+)?apps?$/i.test(text))
+    return { command: { kind: 'listApps' }, needsConfirm: false };
+  if (/^(?:what'?s|what\s+is)\s+on\s+(?:my\s+|the\s+)?screen$/i.test(text) ||
+      /^(?:read|describe|look\s+at|check)\s+(?:my\s+|the\s+)?screen$/i.test(text))
+    return { command: { kind: 'screen', action: 'snapshot' }, needsConfirm: false };
+  if (/^(?:what'?s\s+playing|what\s+song\s+is\s+(?:this|playing)|what\s+am\s+i\s+listening\s+to)$/i.test(text) ||
+      /^(?:read|check|show(?:\s+me)?)\s+(?:my\s+)?notifications?$/i.test(text) ||
+      /^(?:any|what)\s+notifications?(?:\s+do\s+i\s+have)?$/i.test(text))
+    return { command: { kind: 'notifications' }, needsConfirm: false };
+  m0 = lower.match(/^scroll\s+(down|up)$/);
+  if (m0) return { command: { kind: 'screen', action: 'scroll', direction: m0[1] }, needsConfirm: false };
+  if (/^(?:press|hit)\s+(?:the\s+)?back(?:\s+button)?$/.test(lower))
+    return { command: { kind: 'screen', action: 'back' }, needsConfirm: false };
+  if (/^(?:go\s+)?home$/.test(lower))
+    return { command: { kind: 'screen', action: 'home' }, needsConfirm: false };
 
   // Browser search (Phase 4 preview): opens default browser with results.
   m0 = text.match(/^(?:open\s+(?:my\s+|the\s+)?browser\s+and\s+)?(?:search|google|look up|lookup)\s+(?:for\s+|up\s+)?(.+)$/i) ||
@@ -259,6 +281,13 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
     return { command: { kind: 'media', action: 'mute' }, needsConfirm: false };
   if (/^unmute(?:\s+(?:the\s+)?(?:music|volume|sound))?$/.test(lower))
     return { command: { kind: 'media', action: 'unmute' }, needsConfirm: false };
+  if (/^turn\s+it\s+up$/.test(lower)) return { command: { kind: 'media', action: 'volumeUp' }, needsConfirm: false };
+  if (/^turn\s+it\s+down$/.test(lower)) return { command: { kind: 'media', action: 'volumeDown' }, needsConfirm: false };
+  m = lower.match(/^(?:set\s+)?(?:the\s+)?volume\s+(?:to\s+)?(max|maximum|full|half|min|minimum|zero)$/);
+  if (m) {
+    const percent = /max|full/.test(m[1]) ? 100 : m[1] === 'half' ? 50 : 0;
+    return { command: { kind: 'media', action: 'setVolume', percent }, needsConfirm: false };
+  }
   m = lower.match(/^(?:set\s+)?(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?$/);
   if (m) {
     const percent = Math.min(100, parseInt(m[1], 10));
@@ -287,12 +316,24 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
     return null;
   }
 
+  // Compound timer: "set a timer for 1 hour 30 minutes"
+  m = lower.match(/^(?:set\s+)?(?:a\s+)?timer\s+(?:for\s+)?([\w.-]+)\s*hours?\s+(?:and\s+)?([\w.-]+)\s*(?:minutes?|mins?)$/);
+  if (m) {
+    const h = parseAmount(m[1]); const mins = parseAmount(m[2]);
+    if (h != null && mins != null) {
+      const seconds = Math.round(h * 3600 + mins * 60);
+      if (seconds > 0 && seconds <= 24 * 3600)
+        return { command: { kind: 'timer', seconds }, needsConfirm: false };
+    }
+    return null;
+  }
+
   // Alarm: "set an alarm for 7:30 am", "wake me at 7", "alarm at 6:45 pm"
   m = lower.match(
-    /^(?:set\s+)?(?:an?\s+)?alarm\s+(?:for\s+|at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+(?:called|named)\s+(.+))?$/,
-  ) || lower.match(/^wake\s+me\s+(?:up\s+)?at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/);
+    /^(?:set\s+)?(?:an?\s+)?alarm\s+(?:for\s+|at\s+)?(\d{1,2}|[a-z]+)(?::(\d{2}))?\s*(am|pm)?(?:\s+(?:called|named)\s+(.+))?$/,
+  ) || lower.match(/^wake\s+me\s+(?:up\s+)?at\s+(\d{1,2}|[a-z]+)(?::(\d{2}))?\s*(am|pm)?$/);
   if (m) {
-    let hour = parseInt(m[1], 10);
+    let hour = /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : (parseAmount(m[1]) ?? NaN);
     const minute = m[2] ? parseInt(m[2], 10) : 0;
     const meridiem = m[3];
     if ((meridiem ? hour >= 1 && hour <= 12 : hour >= 0 && hour <= 23) && minute < 60) {
@@ -367,6 +408,26 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
   return null;
 }
 
+/**
+ * Compound commands: "open Spotify and play", "flashlight on then set a
+ * timer for 5 minutes", "pause and turn the volume down". Splits on
+ * then / and then / ; and parses each part; returns [] unless EVERY part
+ * parses (a half-understood compound must go to the model, not half-run).
+ * Callers that can run a list should prefer this over parseDeviceCommand.
+ */
+export function parseDeviceCommands(rawText: string): ParsedCommand[] {
+  const parts = clean(rawText)
+    .split(/\s*(?:;|\band then\b|\bthen\b)\s*/i)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (parts.length < 2) {
+    const single = parseDeviceCommand(rawText);
+    return single ? [single] : [];
+  }
+  const parsed = parts.map((part) => parseDeviceCommand(part));
+  return parsed.every(Boolean) ? (parsed as ParsedCommand[]) : [];
+}
+
 function formatDuration(seconds: number): string {
   if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
   if (seconds < 3600) {
@@ -381,6 +442,44 @@ function formatTime(hour: number, minute: number): string {
   const meridiem = hour >= 12 ? 'PM' : 'AM';
   const h12 = hour % 12 === 0 ? 12 : hour % 12;
   return `${h12}:${String(minute).padStart(2, '0')} ${meridiem}`;
+}
+
+/**
+ * Open an app, and if the native fuzzy match misses, figure it out from
+ * the installed list ourselves (token overlap) before giving up — the
+ * error then names the closest real apps instead of dead-ending.
+ */
+async function openAppWithFallback(name: string): Promise<string> {
+  try {
+    return (await Native.openApp({ name })).label;
+  } catch (firstError) {
+    const apps = await listInstalledApps();
+    if (!apps.length) throw firstError;
+    const want = name.toLowerCase().replace(/[^a-z0-9 ]+/g, '').split(/\s+/).filter(Boolean);
+    const scored = apps
+      .map((a) => {
+        const label = a.label.toLowerCase();
+        const tokens = label.replace(/[^a-z0-9 ]+/g, '').split(/\s+/).filter(Boolean);
+        let score = 0;
+        for (const w of want) {
+          if (tokens.includes(w)) score += 3;
+          else if (label.includes(w) || w.includes(label)) score += 2;
+          else if (tokens.some((t) => t.startsWith(w.slice(0, 4)) && w.length >= 4)) score += 1;
+        }
+        return { a, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((x, y) => y.score - x.score);
+    if (scored.length && scored[0].score >= 3) {
+      return (await Native.openApp({ name: scored[0].a.label })).label;
+    }
+    const close = scored.slice(0, 5).map((x) => x.a.label);
+    throw new Error(
+      close.length
+        ? `I could not find an app called "${name}". Closest installed: ${close.join(', ')}. Say one of those and I will open it.`
+        : `I could not find an app called "${name}" on this phone. Ask me to list your apps and I will show what is installed.`,
+    );
+  }
 }
 
 /** Run a matched command. Returns the confirmation line to show/speak. */
@@ -404,7 +503,7 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
       return describeUtility(request) + ' — requested.';
     }
     case 'openApp': {
-      const { label } = await Native.openApp({ name: command.name });
+      const label = await openAppWithFallback(command.name);
       return `Opening ${label}.`;
     }
     case 'openRandomApp': {
@@ -419,13 +518,30 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
     case 'playMusic': {
       const def = getDefaultMusicApp();
       if (def) {
-        const { label } = await Native.openApp({ name: def });
+        const label = await openAppWithFallback(def);
         await new Promise((r) => setTimeout(r, 1200));
         await Native.media({ action: 'play' });
         return `Opening ${label} and playing.`;
       }
-      await Native.media({ action: 'play' });
-      return 'Playing.';
+      try {
+        await Native.media({ action: 'play' });
+        return 'Playing.';
+      } catch {
+        // Nothing to resume and no default set: find a music app that IS
+        // installed and start it, instead of dead-ending. Preference order
+        // only breaks ties among installed apps; it never invents one.
+        const apps = await listInstalledApps();
+        const known = ['metrolist', 'spotify', 'youtube music', 'apple music', 'tidal', 'deezer', 'soundcloud', 'poweramp', 'musicolet', 'vlc'];
+        const found = known
+          .map((k) => apps.find((a) => a.label.toLowerCase() === k || a.label.toLowerCase().includes(k)))
+          .find(Boolean);
+        if (!found)
+          return 'No default music app is set and I could not find a music app installed. Tell me which app to use for music and I will remember it.';
+        const { label } = await Native.openApp({ name: found.label });
+        await new Promise((r) => setTimeout(r, 1200));
+        await Native.media({ action: 'play' }).catch(() => {});
+        return `Opening ${label} and playing. Say "my default music app is ${label}" and I will always use it.`;
+      }
     }
     case 'search': {
       const url = `https://www.google.com/search?q=${encodeURIComponent(command.query)}`;
@@ -438,12 +554,30 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
     }
     case 'listApps': {
       const apps = await listInstalledApps();
-      return apps.length
-        ? `Installed apps (${apps.length}): ${apps.map((a) => a.label).join(', ')}`
-        : 'No launchable apps found.';
+      if (!apps.length) return 'No launchable apps found.';
+      // Cap the list fed back to the model (a phone can have 300+ apps);
+      // alphabetical so a pick-any / find-one task still works.
+      const labels = apps.map((a) => a.label).sort((a, b) => a.localeCompare(b));
+      const shown = labels.slice(0, 160);
+      return `Installed apps (${apps.length}): ${shown.join(', ')}${labels.length > shown.length ? `, …and ${labels.length - shown.length} more` : ''}`;
+    }
+    case 'screen': {
+      // Dynamic import: automation.ts imports this file, so a static
+      // import back would be a cycle.
+      const { executeScreenTool } = await import('./automation');
+      return executeScreenTool(command);
+    }
+    case 'notifications': {
+      const { executeNotificationsTool } = await import('./automation');
+      return executeNotificationsTool();
+    }
+    case 'replyNotification': {
+      const { replyToNotification } = await import('./automation');
+      await replyToNotification(command.key, command.body, true);
+      return 'Reply sent.';
     }
     case 'openAppAndPlay': {
-      const { label } = await Native.openApp({ name: command.name });
+      const label = await openAppWithFallback(command.name);
       // Give the app a moment to start its media session, then press play.
       await new Promise((r) => setTimeout(r, 1200));
       await Native.media({ action: 'play' });
@@ -551,26 +685,66 @@ export function deviceToolPrompt(): string {
 [[TOOL:alarm hour=7 minute=30]]
 [[TOOL:settings panel=wifi]] (wifi, bluetooth, display, sound, battery, apps, accessibility, notifications, location, date, main)
 [[TOOL:call target=555-1234]] and [[TOOL:text target=555-1234 body=on my way]] (these ask the user to confirm first)
+[[TOOL:screen action=snapshot]] (read what is on the phone screen now: numbered elements you can act on)
+[[TOOL:screen action=click index=12 snapshotId=3]] (index + snapshotId from the LATEST screen snapshot; also longClick, focus, scroll direction=down, back, home, recents, notifications)
+[[TOOL:screen action=type index=5 snapshotId=3 text=hello there]] (type into an editable element; never into a password field — that is blocked)
+[[TOOL:notifications]] (read current notifications, including what music is playing)
+[[TOOL:reply_notification key=KEY_FROM_NOTIFICATIONS body=on my way]] (asks the user to confirm first)
+[[TOOL:utility request=open camera]] (utility requests: open camera, battery level, go home, open recents, open quick settings, directions to <place>, create a calendar event called <title>, draft an email to <address>)
+Screen recipes: to tap/type in an app, FIRST open_app it, then screen snapshot, then click/type an index from that snapshot, then snapshot again to see the result — repeat until done. If accessibility is off, the snapshot result tells you exactly what to ask the user to enable; relay that instead of refusing. For questions needing current web info use the browse tools (visible in-app browser); use [[TOOL:search]] only when the user wants results opened in their own browser app.
 Rules: when the user asks for a phone action, emit the matching tool marker instead of explaining or refusing — never claim you cannot control apps, music, or the browser. Never assume Spotify or any music app — use play_music or the user's stated default. Keep your visible reply to one short sentence; the app adds the result. You can use tools over multiple steps: after a tool runs, you get its result back and can call another tool or give your final answer. Figure requests out yourself instead of asking the user or refusing — if you need information (like which apps exist), get it with a tool. Only emit tools needed for the request. Note: restart/replay sends the previous-track key (most players restart the song); exact in-song seeking is not available yet.${def ? ` The user's default music app is ${def} — use it for music requests, never Spotify unless they ask.` : ' No default music app is set yet; if they name one, remember it.'}`;
 }
 export const DEVICE_TOOL_PROMPT = deviceToolPrompt();
 
-const TOOL_MARKER = /\[\[TOOL:([a-z_]+)((?:\s+[a-zA-Z]+=[^\]]*?)?)\]\]/g;
+// Tolerates what small/local models actually emit: any case, quoted values,
+// "open app" with a space, single brackets. Canonical form stays [[TOOL:…]].
+const TOOL_MARKER = /\[\[?TOOL:([a-zA-Z_ ]+?)((?:\s+[a-zA-Z]+=[^\]]*?)?)\]?\]/gi;
+
+const KNOWN_ARG_KEYS = [
+  'name', 'query', 'action', 'percent', 'mode', 'seconds', 'label', 'hour',
+  'minute', 'panel', 'target', 'body', 'index', 'snapshotId', 'text',
+  'direction', 'key', 'url', 'submit', 'request',
+];
 
 function parseToolArgs(raw: string): Record<string, string> {
   const args: Record<string, string> = {};
-  const re = /([a-zA-Z]+)=([^=]*?)(?=\s+[a-zA-Z]+=|$)/g;
+  // Split only on KNOWN keys, so a body/query containing "x=y" survives.
+  const re = new RegExp(
+    `(${KNOWN_ARG_KEYS.join('|')})=([\\s\\S]*?)(?=\\s+(?:${KNOWN_ARG_KEYS.join('|')})=|$)`,
+    'gi',
+  );
   let m: RegExpExecArray | null;
-  while ((m = re.exec(raw.trim())) !== null) args[m[1]] = m[2].trim();
+  while ((m = re.exec(raw.trim())) !== null) {
+    const key = KNOWN_ARG_KEYS.find((k) => k.toLowerCase() === m![1].toLowerCase()) ?? m[1];
+    args[key] = m[2].trim().replace(/^["']|["']$/g, '').trim();
+  }
   return args;
 }
+
+const normalizeToolName = (raw: string) =>
+  raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
 
 function toolToCommand(name: string, a: Record<string, string>): ParsedCommand | null {
   switch (name) {
     case 'utility': {
       const request = parseUtility(a.request ?? '');
-      return request ? { command: { kind:'utility', request }, needsConfirm:false } : null;
+      return request ? { command: { kind: 'utility', request }, needsConfirm: false } : null;
     }
+    case 'open':
+    case 'launch_app':
+      return a.name ? { command: { kind: 'openApp', name: a.name }, needsConfirm: false } : null;
+    case 'play':
+      return a.name
+        ? { command: { kind: 'openAppAndPlay', name: a.name }, needsConfirm: false }
+        : { command: { kind: 'playMusic' }, needsConfirm: false };
+    case 'pause':
+    case 'next':
+    case 'previous':
+    case 'restart':
+      return { command: { kind: 'media', action: name }, needsConfirm: false };
+    case 'screenshot':
+    case 'read_screen':
+      return { command: { kind: 'screen', action: 'snapshot' }, needsConfirm: false };
     case 'open_app':
       return a.name ? { command: { kind: 'openApp', name: a.name }, needsConfirm: false } : null;
     case 'open_random_app':
@@ -611,6 +785,33 @@ function toolToCommand(name: string, a: Record<string, string>): ParsedCommand |
     }
     case 'settings':
       return a.panel ? { command: { kind: 'settings', panel: a.panel }, needsConfirm: false } : null;
+    case 'screen': {
+      const ok = ['snapshot', 'click', 'longClick', 'type', 'clearText', 'focus', 'pressEnter', 'scroll', 'back', 'home', 'recents', 'notifications'];
+      const action = ok.find((x) => x.toLowerCase() === (a.action ?? 'snapshot').toLowerCase());
+      if (!action) return null;
+      const index = parseInt(a.index ?? '', 10);
+      const snapshotId = parseInt(a.snapshotId ?? '', 10);
+      const needsIndex = ['click', 'longClick', 'type', 'clearText', 'focus'].includes(action);
+      if (needsIndex && !(Number.isFinite(index) && index >= 0)) return null;
+      if (action === 'type' && a.text === undefined) return null;
+      return {
+        command: {
+          kind: 'screen', action,
+          index: Number.isFinite(index) ? index : undefined,
+          snapshotId: Number.isFinite(snapshotId) ? snapshotId : undefined,
+          text: a.text, direction: a.direction,
+        },
+        needsConfirm: false,
+      };
+    }
+    case 'notifications':
+    case 'list_notifications':
+      return { command: { kind: 'notifications' }, needsConfirm: false };
+    case 'reply_notification':
+      return a.key && a.body ? {
+        command: { kind: 'replyNotification', key: a.key, body: a.body }, needsConfirm: true,
+        confirmPrompt: `Send the reply "${a.body}" to that notification?`,
+      } : null;
     case 'call':
       return a.target ? {
         command: { kind: 'call', target: a.target }, needsConfirm: true,
@@ -630,7 +831,7 @@ function toolToCommand(name: string, a: Record<string, string>): ParsedCommand |
 export function extractToolCalls(text: string): { clean: string; calls: ParsedCommand[] } {
   const calls: ParsedCommand[] = [];
   const clean = text.replace(TOOL_MARKER, (_m, name, rawArgs) => {
-    const parsed = toolToCommand(String(name), parseToolArgs(String(rawArgs ?? '')));
+    const parsed = toolToCommand(normalizeToolName(String(name)), parseToolArgs(String(rawArgs ?? '')));
     if (parsed) calls.push(parsed);
     return '';
   }).replace(/\n{3,}/g, '\n\n').trim();
@@ -639,7 +840,11 @@ export function extractToolCalls(text: string): { clean: string; calls: ParsedCo
 
 /** Hide complete or partial tool markers while streaming. */
 export function stripToolMarkers(text: string): string {
-  return text.replace(TOOL_MARKER, '').replace(/\[\[TOOL:[^\]]*$/, '').trim();
+  return text
+    .replace(TOOL_MARKER, '')
+    .replace(/\[\[?TOOL:[^\]]*$/i, '')
+    .replace(/\[\[?T(?:O(?:O(?:L:?)?)?)?$/i, '')
+    .trim();
 }
 
 export interface LearnedSkill {
@@ -653,16 +858,38 @@ export interface LearnedSkill {
 
 const SKILLS_KEY = 'lydia-learned-skills';
 
+const FILLER_WORDS = new Set([
+  'please', 'hey', 'lydia', 'can', 'you', 'could', 'would', 'for', 'me',
+  'some', 'just', 'now', 'thanks', 'thank', 'the', 'a', 'an',
+]);
+
 export function normalizePhrase(text: string): string {
-  return clean(text).toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\s+/g, ' ').trim();
+  return clean(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]+/g, '')
+    .split(/\s+/)
+    .filter((w) => w && !FILLER_WORDS.has(w))
+    .join(' ')
+    .trim();
 }
 
 export function loadLearnedSkills(): LearnedSkill[] {
   try {
     const raw = JSON.parse(localStorage.getItem(SKILLS_KEY) ?? '[]');
     if (!Array.isArray(raw)) return [];
+    const kinds = new Set([
+      'openApp', 'openRandomApp', 'playMusic', 'setDefaultMusicApp', 'search',
+      'openBrowser', 'listApps', 'openAppAndPlay', 'media', 'flashlight',
+      'timer', 'alarm', 'settings',
+    ]);
     return raw.filter(
-      (s) => s && typeof s.phrase === 'string' && Array.isArray(s.commands) && s.commands.length > 0,
+      (s) =>
+        s &&
+        typeof s.phrase === 'string' &&
+        Array.isArray(s.commands) &&
+        s.commands.length > 0 &&
+        // Never replay call/text/screen/reply from storage, whatever wrote it.
+        s.commands.every((c: any) => c && kinds.has(c.kind)),
     );
   } catch {
     return [];
@@ -675,16 +902,43 @@ function saveLearnedSkills(skills: LearnedSkill[]) {
   } catch { /* storage full — skills are a bonus, never break chat */ }
 }
 
-/** Exact-phrasing match against learned skills (instant, no model). */
+/**
+ * Learned-skill match (instant, no model): exact after filler-stripping,
+ * else a near-identical token set (Jaccard >= 0.85, same first word —
+ * the verb). Questions and negations never fuzzy-match: "don't play
+ * music on Metrolist" must not replay "play music on Metrolist".
+ */
 export function matchLearnedSkill(text: string): LearnedSkill | null {
   const norm = normalizePhrase(text);
   if (!norm) return null;
-  return loadLearnedSkills().find((s) => normalizePhrase(s.phrase) === norm) ?? null;
+  if (text.includes('?') || /\b(don'?t|do not|never|stop|cancel|not)\b/i.test(text)) return null;
+  const skills = loadLearnedSkills();
+  const exact = skills.find((s) => normalizePhrase(s.phrase) === norm);
+  if (exact) return exact;
+  const tokens = new Set(norm.split(' '));
+  if (tokens.size < 2) return null;
+  let best: LearnedSkill | null = null;
+  let bestScore = 0;
+  for (const s of skills) {
+    const other = new Set(normalizePhrase(s.phrase).split(' ').filter(Boolean));
+    if (!other.size || [...other][0] !== [...tokens][0]) continue;
+    const inter = [...tokens].filter((t) => other.has(t)).length;
+    const score = inter / (tokens.size + other.size - inter);
+    if (score > bestScore) { bestScore = score; best = s; }
+  }
+  return bestScore >= 0.85 ? best : null;
 }
 
 /** Save phrasing -> commands as a skill. Call/text are never learned. */
 export function learnSkill(phrase: string, commands: DeviceCommand[]): LearnedSkill | null {
-  const safe = commands.filter((c) => c.kind !== 'call' && c.kind !== 'text' && c.kind !== 'listApps');
+  // Screen indexes go stale and notifications change — those solves must
+  // re-run the agent loop next time, never replay blindly.
+  const safe = commands.filter(
+    (c) =>
+      c.kind !== 'call' && c.kind !== 'text' && c.kind !== 'listApps' &&
+      c.kind !== 'screen' && c.kind !== 'notifications' &&
+      c.kind !== 'replyNotification',
+  );
   if (!phrase.trim() || safe.length === 0) return null;
   const skills = loadLearnedSkills();
   const norm = normalizePhrase(phrase);
@@ -731,5 +985,8 @@ export function describeCommand(c: DeviceCommand): string {
     case 'settings': return `Open ${c.panel} settings`;
     case 'call': return `Call ${c.target} (asks first)`;
     case 'text': return `Text ${c.target} (asks first)`;
+    case 'screen': return c.action === 'snapshot' ? 'Read the screen' : `Screen: ${c.action}${c.index != null ? ` element ${c.index}` : ''}`;
+    case 'notifications': return 'Read notifications';
+    case 'replyNotification': return 'Reply to a notification (asks first)';
   }
 }

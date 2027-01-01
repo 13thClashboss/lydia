@@ -56,8 +56,8 @@ export interface BrowserPanelProps {
 }
 
 const btn =
-  'h-9 min-w-9 px-2 grid place-items-center rounded-full border border-neutral-500/25 ' +
-  'text-neutral-200 text-sm hover:bg-neutral-500/10 active:bg-neutral-500/20 transition-colors ' +
+  'h-9 min-w-9 px-2 grid place-items-center rounded-full border border-white/15 ' +
+  'text-neutral-200 text-sm [@media(hover:hover)]:hover:bg-white/10 active:bg-white/20 transition-colors ' +
   'disabled:opacity-35 disabled:pointer-events-none';
 
 export function BrowserPanel({
@@ -244,10 +244,10 @@ export function BrowserPanel({
   return (
     <section
       aria-label="Browser"
-      className={`flex flex-col overflow-hidden rounded-3xl border border-neutral-500/25 bg-night-900/90 fade-up ${className}`}
+      className={`flex flex-col overflow-hidden rounded-3xl border border-white/15 bg-black/90 fade-up ${className}`}
     >
       {/* Chrome bar */}
-      <div className="flex items-center gap-1.5 px-2.5 py-2 border-b border-neutral-500/15">
+      <div className="flex items-center gap-1.5 px-2.5 py-2 border-b border-white/10">
         <button type="button" className={btn} onClick={back} disabled={!canBack} aria-label="Back">
           <ArrowLeftIcon size={17} />
         </button>
@@ -276,7 +276,7 @@ export function BrowserPanel({
             autoCapitalize="off"
             autoCorrect="off"
             spellCheck={false}
-            className="w-full h-9 rounded-full border border-neutral-500/25 bg-night-850/80 px-3.5 text-sm text-neutral-100 placeholder:text-neutral-500 outline-none focus:border-neutral-400/60"
+            className="w-full h-9 rounded-full border border-white/15 bg-neutral-900/80 px-3.5 text-sm text-neutral-100 placeholder:text-neutral-500 outline-none focus:border-white/50"
           />
         </form>
         <button type="button" className={btn} onClick={close} aria-label="Close browser">
@@ -285,7 +285,7 @@ export function BrowserPanel({
       </div>
 
       {/* Status + takeover banner */}
-      <div className="flex items-center gap-2 px-3.5 py-1.5 text-xs text-neutral-400 border-b border-neutral-500/10">
+      <div className="flex items-center gap-2 px-3.5 py-1.5 text-xs text-slate-400 border-b border-white/10">
         <EyeIcon size={14} className="shrink-0 text-neutral-300" />
         <span className="truncate">
           {native
@@ -298,7 +298,7 @@ export function BrowserPanel({
           <button
             type="button"
             onClick={pauseAgent}
-            className="ml-auto shrink-0 inline-flex items-center gap-1 rounded-full border border-neutral-500/25 px-2.5 py-1 text-xs font-semibold text-neutral-200 hover:bg-neutral-500/10"
+            className="ml-auto shrink-0 inline-flex items-center gap-1 rounded-full border border-white/15 px-2.5 py-1 text-xs font-semibold text-neutral-200 [@media(hover:hover)]:hover:bg-white/10"
           >
             <PauseIcon size={12} /> Take over
           </button>
@@ -315,7 +315,7 @@ export function BrowserPanel({
           <button
             type="button"
             onClick={resumeAgent}
-            className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-neutral-400 text-night-950 font-semibold px-3 py-1.5 text-sm hover:bg-neutral-300"
+            className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-white text-black font-semibold px-3 py-1.5 text-sm [@media(hover:hover)]:hover:bg-neutral-200"
           >
             <PlayIcon size={14} /> Resume agent
           </button>
@@ -333,7 +333,7 @@ export function BrowserPanel({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              className="rounded-full bg-neutral-600 hover:bg-neutral-500 active:bg-neutral-700 text-white text-sm font-semibold px-4 py-2 transition-colors"
+              className="rounded-full bg-white [@media(hover:hover)]:hover:bg-neutral-200 active:bg-neutral-300 text-black text-sm font-semibold px-4 py-2 transition-colors"
               onClick={() =>
                 void runNative(state.open ? 'Bring browser to front' : 'Open browser', () =>
                   // No url = bring the existing WebView forward without reloading.
@@ -379,7 +379,7 @@ export function BrowserPanel({
               href={webUrl}
               target="_blank"
               rel="noreferrer"
-              className="absolute bottom-2 right-2 rounded-full bg-night-900/85 text-neutral-200 text-xs font-semibold px-3 py-1.5 border border-neutral-500/30"
+              className="absolute bottom-2 right-2 rounded-full bg-black/85 text-neutral-100 text-xs font-semibold px-3 py-1.5 border border-white/25"
             >
               Open externally
             </a>
@@ -388,8 +388,8 @@ export function BrowserPanel({
       )}
 
       {/* Agent action log */}
-      <div className="border-t border-neutral-500/15">
-        <div className="px-3.5 pt-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-500">
+      <div className="border-t border-white/10">
+        <div className="px-3.5 pt-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
           Agent actions
         </div>
         <div ref={logRef} className="max-h-36 overflow-y-auto px-3.5 py-2 space-y-1" aria-live="polite">

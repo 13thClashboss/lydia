@@ -2,15 +2,32 @@
  * Smart task routing: fast, on-device heuristics (no API call, no cost) that
  * guess what kind of task a message is, so the app can pick the right brain:
  *  - chat       -> on-device model first (fast, private, unlimited)
+ *  - device     -> cloud first (the deterministic parser already missed this
+ *                  phrasing, so it needs a model that tool-calls reliably;
+ *                  on-device is still the fallback and gets the same tools)
+ *  - browser    -> cloud first (multi-step: search, read snapshot, click…)
+ *  - screen     -> cloud first (multi-step: snapshot, pick element, act…)
+ *  - search     -> cloud first (needs current information from the web)
  *  - coding     -> cloud chat chain first (small local models write weak code)
  *  - reasoning  -> cloud chat chain first (hard/long asks need a bigger brain)
  *  - image      -> image generation lane (Gemini), not a text model
  *  - voice      -> spoken reply through the voice-out chain
- * Order matters: image > coding > reasoning > voice > chat, so "draw me a
- * picture" said out loud routes to image AND still gets a spoken reply.
+ * Order matters: image > screen > browser > search > coding > device > reasoning >
+ * voice > chat, so "draw me a picture" said out loud routes to image AND
+ * still gets a spoken reply, and "look up this error online" browses instead
+ * of being treated as a coding question.
  */
 
-export type Intent = 'chat' | 'coding' | 'reasoning' | 'image' | 'voice' | 'search';
+export type Intent =
+  | 'chat'
+  | 'coding'
+  | 'reasoning'
+  | 'image'
+  | 'voice'
+  | 'device'
+  | 'browser'
+  | 'screen'
+  | 'search';
 
 export interface RouteDecision {
   intent: Intent;
@@ -28,6 +45,28 @@ const IMAGE_PATTERNS: RegExp[] = [
   /\bturn\s+this\s+into\s+(a|an)\s+(image|picture|drawing|cartoon|anime)\b/i,
 ];
 
+/** Acting on / reading what's already on the phone screen. */
+const SCREEN_PATTERNS: RegExp[] = [
+  /\b(what'?s|what is|read|describe|look at|check)\b[^.!?\n]{0,30}\b(on\s+)?(my\s+|the\s+)?screen\b/i,
+  /\b(tap|click|press|scroll|swipe|type)\b[^.!?\n]{0,50}\b(on\s+the\s+screen|in\s+(the\s+)?app|button|field|box)\b/i,
+  /^(tap|click|press)\s+(the\s+|on\s+)?[\w' -]{1,40}$/i,
+  /\b(read|check|show|any|what are)\b[^.!?\n]{0,30}\bnotifications?\b/i,
+  /\bwhat'?s playing\b/i,
+  /\b(go|press)\s+(back|home)\b/i,
+  /\bopen\s+(the\s+)?(notification|quick settings)/i,
+];
+
+/** Explicit web work: search / navigate / look something up online. */
+const BROWSER_PATTERNS: RegExp[] = [
+  /\b(search|google|look\s*up|browse|check)\b[^.!?\n]{0,60}\b(online|on\s+the\s+(web|internet)|in\s+(your|the)\s+browser)\b/i,
+  /^(search|google|look\s*up|browse)\s+(for\s+)?\S/i,
+  /\b(open|go\s+to|visit|navigate\s+to)\s+(https?:\/\/|www\.)\S+/i,
+  /\b(open|go\s+to|visit)\s+[\w-]+\.(com|net|org|io|dev|app|co|tv|me|info)\b/i,
+  /\b(in|using|with)\s+(your|the)\s+(built[- ]in\s+)?browser\b/i,
+  /\b(find|check|compare)\b[^.!?\n]{0,50}\b(prices?|deals?|reviews?|news|weather|score|release date)\b[^.!?\n]{0,30}\b(online|today|right now|currently|latest)\b/i,
+  /\b(latest|current|today'?s)\b[^.!?\n]{0,40}\b(news|price|weather|score|version|release)\b/i,
+];
+
 const CODING_PATTERNS: RegExp[] = [
   /```/, // pasted code fence
   /\b(write|fix|debug|refactor|optimize|optimise|review|explain|generate|create|build)\b[^.!?\n]{0,60}\b(code|function|script|program|app|website|webpage|bug|error|regex|query|component|class|algorithm)\b/i,
@@ -36,6 +75,21 @@ const CODING_PATTERNS: RegExp[] = [
   /\b(javascript|typescript|python|java|kotlin|swift|rust|golang|c\+\+|c#|php|ruby|html|css|sql|react|node\.?js|lua|bash|powershell)\b[^.!?\n]{0,40}\b(code|function|script|error|bug|program|app|how|write|fix)\b/i,
   /\b[\w-]+\.(js|ts|tsx|jsx|py|java|kt|swift|rs|go|cpp|c|h|cs|php|rb|html|css|sql|lua|sh|json|ya?ml)\b/i,
   /\b(why|what)\b[^.!?\n]{0,40}\b(error|exception|crash|bug)\b/i,
+];
+
+/** Phone actions the instant parser didn't already claim. */
+const DEVICE_PATTERNS: RegExp[] = [
+  /\b(open|launch|start|play|pause|resume|stop|skip|restart|replay)\b[^.!?\n]{0,40}\b(app|music|song|songs|track|playlist|album|video|podcast)\b/i,
+  /\b(flashlight|torch|volume|brightness|alarm|timer|remind me|wake me)\b/i,
+  /\b(call|text|message|dial)\s+\w/i,
+  /\bwhat\s+apps?\s+(do\s+i\s+have|are\s+installed|is\s+installed)\b/i,
+  /\blist\s+(my\s+|the\s+)?(installed\s+)?apps?\b/i,
+  /\b(open|launch)\s+(a\s+|an\s+|any\s+)?random\b/i,
+  /\bturn\s+(on|off|up|down)\b/i,
+  /^(open|launch|start|close)\s+\S+/i,
+  /^play\s+[A-Z]\w*/,
+  /\b(get|put)\b[^.!?\n]{0,40}\b(going|playing|started|on)\b/i,
+  /\bset\s+(a\s+|an\s+|the\s+)?(timer|alarm|volume|brightness)\b/i,
 ];
 
 const REASONING_PATTERNS: RegExp[] = [
@@ -47,10 +101,16 @@ export function classifyIntent(text: string, viaVoice = false): RouteDecision {
   const t = text.trim();
   if (IMAGE_PATTERNS.some((re) => re.test(t)))
     return { intent: 'image', reason: 'asks for a picture' };
+  if (SCREEN_PATTERNS.some((re) => re.test(t)))
+    return { intent: 'screen', reason: 'acts on the phone screen' };
+  if (BROWSER_PATTERNS.some((re) => re.test(t)))
+    return { intent: 'browser', reason: 'needs the web browser' };
   if (/\b(search (the )?(web|internet)|look up|latest news|current weather|find sources|browse (the )?web)\b/i.test(t))
     return { intent: 'search', reason: 'needs current information' };
   if (CODING_PATTERNS.some((re) => re.test(t)))
     return { intent: 'coding', reason: 'looks like coding' };
+  if (DEVICE_PATTERNS.some((re) => re.test(t)))
+    return { intent: 'device', reason: 'phone action' };
   const words = t.split(/\s+/).filter(Boolean).length;
   const questions = (t.match(/\?/g) ?? []).length;
   if (
@@ -64,6 +124,48 @@ export function classifyIntent(text: string, viaVoice = false): RouteDecision {
   return { intent: 'chat', reason: 'everyday chat' };
 }
 
-/** True when this intent should skip the small on-device model for a cloud brain. */
+/**
+ * True when this intent should skip the small on-device model for a cloud
+ * brain. Device/browser/screen asks that reach a model at all are the ones
+ * the instant parser missed, and they need reliable multi-step tool
+ * markers — the cloud chain goes first, on-device (with the exact same
+ * tool prompt) is the fallback, never a dead end.
+ */
 export const prefersCloud = (intent: Intent): boolean =>
-  intent === 'coding' || intent === 'reasoning' || intent === 'search';
+  intent === 'coding' ||
+  intent === 'reasoning' ||
+  intent === 'device' ||
+  intent === 'browser' ||
+  intent === 'screen' ||
+  intent === 'search';
+
+/** Intents whose replies are expected to carry tool markers. */
+export const needsTools = (intent: Intent): boolean =>
+  intent === 'device' || intent === 'browser' || intent === 'screen' || intent === 'search';
+
+/**
+ * A reply that refuses / claims inability instead of acting. Used to retry
+ * once with a correction instead of showing a can't-do dead end. Kept
+ * narrow: it must claim inability about acting/access, not merely contain
+ * "can't" ("can't wait to…", "I can't believe…").
+ */
+const REFUSAL_PATTERNS: RegExp[] = [
+  /\b(i|i'?m)\s+(can'?t|cannot|can not|am unable to|am not able to)\s+(directly\s+)?(open|control|access|browse|search|play|pause|tap|click|type|scroll|call|text|message|use|interact|perform|do that|help with that)\b/i,
+  /\b(as an ai|as a language model)\b[^.!?\n]{0,80}\b(can'?t|cannot|unable|don'?t have|no access)\b/i,
+  /\bi\s+(don'?t|do not)\s+have\s+(the\s+)?(ability|access|capability|permission)\b/i,
+  /\bi'?m\s+(just\s+)?(a\s+)?(text|chat|language)\s+(model|assistant)\b/i,
+  /\bno\s+(direct\s+)?access\s+to\s+(your|the)\s+(phone|device|apps?|browser|screen|internet)\b/i,
+  /\bunable\s+to\s+(open|control|access|browse|search|play|interact)\b/i,
+];
+
+export function looksLikeRefusal(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  // A tool marker means it acted, whatever the prose around it says.
+  if (/\[\[TOOL:/i.test(t)) return false;
+  return REFUSAL_PATTERNS.some((re) => re.test(t));
+}
+
+/** Corrective turn appended for the one automatic refusal retry. */
+export const REFUSAL_RECOVERY_PROMPT =
+  'That reply claimed you cannot do it — but you CAN: this app gives you real phone, screen and browser tools (the [[TOOL:…]] markers in your instructions), and they work on both the on-device and cloud models. Do not apologize or explain limitations. Figure the request out yourself: if you need information first (installed apps, screen contents, notifications, a web page), call that tool first, then continue from its result. Emit the matching tool marker now, with at most one short sentence before it. Only ask the user to confirm for call/text, passwords, or payment — everything else, just do it.';

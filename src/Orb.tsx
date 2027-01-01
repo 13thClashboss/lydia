@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { OrbState } from './types';
 
 /**
- * Jarvis-style orb: a sphere made of ~750 glowing dots (fibonacci sphere),
+ * Orb: a sphere made of ~750 white dots on black (fibonacci sphere),
  * rotating in 3D on canvas. No solid fill — depth drives dot size/alpha.
  * idle = slow breathing rotation, listening = ripples with mic level,
  * thinking = faster swirl, speaking = dots bounce outward with amplitude.
@@ -108,9 +108,9 @@ export default function Orb({
       // Soft halo behind the dots.
       const glowA = 0.075 + amp * 0.32;
       const glow = ctx.createRadialGradient(cx, cy, baseR * 0.2, cx, cy, w * 0.5);
-      glow.addColorStop(0, `rgba(255, 255, 255, ${glowA})`);
-      glow.addColorStop(0.6, `rgba(175, 175, 175, ${glowA * 0.4})`);
-      glow.addColorStop(1, 'rgba(175, 175, 175, 0)');
+      glow.addColorStop(0, `rgba(255, 255, 255, ${glowA * 0.55})`);
+      glow.addColorStop(0.6, `rgba(255, 255, 255, ${glowA * 0.18})`);
+      glow.addColorStop(1, 'rgba(255, 255, 255, 0)');
       ctx.fillStyle = glow;
       ctx.fillRect(0, 0, w, w);
 
@@ -154,6 +154,11 @@ export default function Orb({
         const twinkle = 0.85 + 0.15 * Math.sin(t * 2 + q.seed * 6.28);
         const alpha = (0.07 + depth ** 2) * twinkle;
         const radius = dotBase * (0.38 + depth * 1.15) * (1 + amp * 1.2);
+        // White dots only: back dots dim gray, front dots pure white.
+        const v = Math.round(70 + depth * 185);
+        const rC = v;
+        const gC = v;
+        const bC = v;
         ctx.beginPath();
         ctx.arc(q.sx, q.sy, radius, 0, Math.PI * 2);
         ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;

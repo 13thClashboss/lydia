@@ -360,17 +360,23 @@ export function classifyActTier(opts: ActOptions, node?: ScreenNode | null): 1 |
  */
 export function snapshotToPrompt(snapshot: ScreenSnapshot, maxLines = 120): string {
   const lines: string[] = [
-    `Screen of ${snapshot.packageName || 'unknown app'} (snapshot ${snapshot.snapshotId}` +
-      `${snapshot.truncated ? ', truncated' : ''}):`,
+    `Screen of ${snapshot.packageName || 'unknown app'} (snapshotId=${snapshot.snapshotId}` +
+      `${snapshot.truncated ? ', truncated' : ''}). Act with [[TOOL:screen action=click index=N snapshotId=${snapshot.snapshotId}]] using an index below, then snapshot again.`,
   ];
+  const seen = new Set<string>();
+  let chars = lines[0].length;
   for (const node of snapshot.nodes) {
-    if (lines.length > maxLines) {
+    if (lines.length > maxLines || chars > 7000) {
       lines.push('…more elements not shown; scroll or take another snapshot.');
       break;
     }
-    const label = node.password
+    const rawLabel = node.password
       ? '(password field)'
       : node.text || node.contentDescription || node.hint;
+    const label = rawLabel.length > 90 ? `${rawLabel.slice(0, 90)}…` : rawLabel;
+    const dedupeKey = `${node.className}|${label}|${node.clickable}|${node.editable}`;
+    if (label && seen.has(dedupeKey) && !node.clickable && !node.editable) continue;
+    seen.add(dedupeKey);
     const interesting =
       label || node.clickable || node.editable || node.scrollable || node.checkable;
     if (!interesting) continue;
@@ -384,11 +390,95 @@ export function snapshotToPrompt(snapshot: ScreenSnapshot, maxLines = 120): stri
     ]
       .filter(Boolean)
       .join(' ');
-    lines.push(
-      `[${node.index}] ${node.className}${label ? ` "${label}"` : ''}${flags ? ` ${flags}` : ''}`,
-    );
+    const line = `[${node.index}] ${node.className}${label ? ` "${label}"` : ''}${flags ? ` ${flags}` : ''}`;
+    chars += line.length + 1;
+    lines.push(line);
   }
   return lines.join('\n');
+}
+
+/* ---------------- Model screen tools ---------------- */
+
+/** Prompt fragment; deviceControl's tool prompt already includes these. */
+export function screenToolPrompt(): string {
+  return `Screen tools: [[TOOL:screen action=snapshot]] reads the current screen as numbered elements; [[TOOL:screen action=click index=N snapshotId=S]] / type / scroll direction=down / back / home act on it; [[TOOL:notifications]] reads notifications. Always snapshot first, act on indexes from the latest snapshot only, and snapshot again after acting. Password fields are blocked — ask the user to type those.`;
+}
+
+type ScreenToolCommand = Extract<DeviceCommand, { kind: 'screen' }>;
+
+/**
+ * Run one [[TOOL:screen …]] command and return model-ready text. Every
+ * failure explains the next step (enable accessibility, re-snapshot,
+ * confirm) instead of dead-ending the agent loop.
+ */
+export async function executeScreenTool(command: ScreenToolCommand): Promise<string> {
+  const status = await getAutomationStatus().catch(() => null);
+  if (!status) {
+    return 'Screen reading needs the Android app with the automation plugin. In this build it is unavailable — use the browser tools for web tasks, or open the app for the user with open_app.';
+  }
+  if (!status.accessibility.enabled || !status.accessibility.running) {
+    return 'Screen access is not enabled yet. Tell the user: open Settings in this app, turn on Accessibility for Lydia (Android Settings → Accessibility → Installed apps → Lydia), then ask again — after that I can read and tap the screen myself. Do not claim it is impossible.';
+  }
+  if (status.killSwitch) {
+    return 'The automation kill switch is on, so screen actions are paused. Tell the user to turn the kill switch off in Settings if they want me to act on the screen.';
+  }
+  try {
+    if (command.action === 'snapshot') {
+      return snapshotToPrompt(await snapshotScreen());
+    }
+    const direction =
+      command.direction === 'up' || command.direction === 'left' || command.direction === 'right'
+        ? command.direction
+        : 'down';
+    const result = await actOnScreen({
+      action: command.action as ScreenAction,
+      index: command.index,
+      snapshotId: command.snapshotId,
+      text: command.text,
+      direction,
+    });
+    // Fresh snapshot so the model sees the result and can take the next step.
+    await new Promise((r) => setTimeout(r, 450));
+    const snap = await snapshotScreen().catch(() => null);
+    return snap
+      ? `${result.detail || `Did ${command.action}.`}\n${snapshotToPrompt(snap)}`
+      : result.detail || `Did ${command.action}. Take a snapshot to see the result.`;
+  } catch (e) {
+    if (e instanceof AutomationError) {
+      if (e.code === 'CONFIRMATION_REQUIRED')
+        return `That tap needs the user's OK first (${e.message}). Ask them to confirm, and only retry after they say yes.`;
+      if (e.code === 'STALE_SNAPSHOT')
+        return 'That element index is stale — the screen changed. Take a fresh [[TOOL:screen action=snapshot]] and act on the new indexes.';
+      if (e.code === 'PASSWORD_FIELD')
+        return 'That is a password field, which is always blocked. Ask the user to type it themselves, then continue.';
+      if (e.code === 'NOT_ENABLED')
+        return 'Accessibility is not running. Tell the user to enable Lydia under Android Settings → Accessibility → Installed apps, then ask again.';
+    }
+    return `Screen action failed: ${e instanceof Error ? e.message : String(e)}. Take a fresh snapshot and try a different element, or tell the user what blocked it.`;
+  }
+}
+
+export function formatNotificationsForModel(list: PhoneNotification[]): string {
+  if (!list.length) return 'No current notifications.';
+  const lines = list.slice(0, 25).map((n) => {
+    const body = [n.title, n.text].filter(Boolean).join(': ');
+    return `- [${n.appLabel}] ${body.slice(0, 220)}${n.hasReplyAction ? ` (can reply: [[TOOL:reply_notification key=${n.key} body=…]])` : ''}`;
+  });
+  return `Notifications (${list.length}):\n${lines.join('\n')}`;
+}
+
+/** [[TOOL:notifications]] executor with the same never-dead-end errors. */
+export async function executeNotificationsTool(): Promise<string> {
+  const status = await getAutomationStatus().catch(() => null);
+  if (!status)
+    return 'Notification reading needs the Android app. It is unavailable in this build.';
+  if (!status.notifications.granted)
+    return 'Notification access is not granted yet. Tell the user: enable Lydia under Android Settings → Notifications → Device & app notifications (notification access), then ask again. Do not claim it is impossible.';
+  try {
+    return formatNotificationsForModel(await listNotifications({ limit: 25, activeOnly: true }));
+  } catch (e) {
+    return `Could not read notifications: ${e instanceof Error ? e.message : String(e)}.`;
+  }
 }
 
 /* ---------------- Notifications ---------------- */
@@ -472,11 +562,38 @@ export async function runRoutine(
  * run it (asking via `confirm` first for Tier 2) and return result lines.
  * Returns null when nothing matched, so normal chat handling continues.
  */
+const normalizeTrigger = (t: string) =>
+  t.toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\b(please|hey|lydia|can|you|just|now)\b/g, '').replace(/\s+/g, ' ').trim();
+
+/** Native exact match first, then filler-stripped / near-identical trigger. */
+export async function matchRoutineFuzzy(phrase: string): Promise<Routine | null> {
+  const exact = await matchRoutine(phrase);
+  if (exact) return exact;
+  if (!hasAutomation() || phrase.includes('?')) return null;
+  const norm = normalizeTrigger(phrase);
+  if (!norm) return null;
+  const routines = await listRoutines().catch(() => [] as Routine[]);
+  const tokens = new Set(norm.split(' '));
+  let best: Routine | null = null;
+  let bestScore = 0;
+  for (const r of routines) {
+    if (!r.enabled) continue;
+    const trigger = normalizeTrigger(r.trigger);
+    if (trigger === norm) return r;
+    const other = new Set(trigger.split(' ').filter(Boolean));
+    if (!other.size) continue;
+    const inter = [...tokens].filter((t) => other.has(t)).length;
+    const score = inter / (tokens.size + other.size - inter);
+    if (score > bestScore) { bestScore = score; best = r; }
+  }
+  return bestScore >= 0.85 ? best : null;
+}
+
 export async function tryRunRoutinePhrase(
   phrase: string,
   confirm?: (prompt: string) => Promise<boolean>,
 ): Promise<string[] | null> {
-  const routine = await matchRoutine(phrase);
+  const routine = await matchRoutineFuzzy(phrase);
   if (!routine) return null;
   let confirmed = false;
   if (routineNeedsConfirm(routine)) {

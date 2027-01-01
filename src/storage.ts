@@ -133,6 +133,12 @@ export function normalizeSettings(raw: unknown): Settings {
       s.callMode === 'auto' || s.callMode === 'local' || s.callMode === 'gemini'
         ? s.callMode
         : d.callMode,
+    // Wake-word slider/gate are newer — old saves get the defaults
+    // (70 = normal speaking volume, gate on once enrolled).
+    wakeWordSensitivity: Math.round(
+      Math.min(100, Math.max(0, asNumber(s.wakeWordSensitivity, d.wakeWordSensitivity))),
+    ),
+    wakeWordVoiceGate: asBool(s.wakeWordVoiceGate, d.wakeWordVoiceGate),
   };
 }
 
