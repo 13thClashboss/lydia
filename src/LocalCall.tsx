@@ -30,6 +30,7 @@ import {
 import { speakLocalDetailed, stopLocalSpeech } from './localTts';
 import { isNativeApp, localDownloaded, refreshLocalState } from './localModel';
 import { CallControls } from './CallControls';
+import { XIcon } from './icons';
 
 type CallStatus = 'listening' | 'thinking' | 'speaking' | 'error';
 
@@ -697,61 +698,52 @@ export default function LocalCall({
   };
 
   if (control) {
-    const recent = turns.slice(-3);
     return (
-      <div className="voice-screen voice-control fixed inset-0 z-50 flex flex-col justify-end items-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] bg-transparent">
+      <div className="voice-screen voice-control fixed inset-0 z-50 flex flex-col">
         <ControlEdgeGlow />
-        <div className="voice-control-sheet pointer-events-auto w-full max-w-md rounded-3xl px-4 pt-3 pb-1">
-          <p className="text-[11px] uppercase tracking-[.2em] text-neutral-300 text-center">
-            Control mode · {characterName}
+        <header className="voice-live-head">
+          <span className="voice-live-dot" aria-hidden="true" />
+          <h2 className="voice-live-title">Live with {characterName}</h2>
+          <button className="voice-live-x" onClick={finish} aria-label="End call">
+            <XIcon size={18} />
+          </button>
+        </header>
+        <div ref={transcriptRef} className="voice-live-scroll space-y-3" aria-label="Call transcript">
+          {turns.map((t, i) => (
+            <p key={i} className={t.role === 'user' ? 'voice-live-user' : 'voice-live-reply'}>
+              {t.text}
+            </p>
+          ))}
+          {partialAssistant && (
+            <p className="voice-live-reply opacity-80">{renderPartialAssistant()}</p>
+          )}
+          {partialUser && <p className="voice-live-user opacity-70">{partialUser}</p>}
+          {!partialUser && !partialAssistant && !speakingSentence && turns.length === 0 && (
+            <p className="voice-live-hint">
+              Listening. Talk freely — “nevermind” cancels, “instead…” changes the plan.
+            </p>
+          )}
+          {error && <p className="voice-live-error">{error}</p>}
+        </div>
+        <div className="voice-live-bottom">
+          <p className="voice-live-status" aria-live="polite">
+            {statusText}
           </p>
-          <div className="mt-1 flex items-center gap-3">
+          <div className="voice-live-bar">
             <button
               className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-neutral-400/70"
               onClick={interrupt}
               aria-label={status === 'speaking' ? 'Interrupt and talk' : `${characterName} orb`}
             >
-              <Orb state={orbState} level={0} size={92} />
+              <Orb state={orbState} level={0} size={64} />
             </button>
-            <div ref={transcriptRef} className="flex-1 min-w-0 max-h-32 overflow-y-auto space-y-1" aria-label="Call transcript">
-              {recent.map((t, i) => (
-                <p
-                  key={i}
-                  className={
-                    'text-[13.5px] leading-snug ' +
-                    (t.role === 'user' ? 'text-neutral-400 text-right' : 'text-neutral-100')
-                  }
-                >
-                  {t.text}
-                </p>
-              ))}
-              {!partialUser && !partialAssistant && !speakingSentence && recent.length === 0 && (
-                <p className="text-neutral-400 text-[13.5px] leading-snug">
-                  Listening. Say it like you're talking to a person — “nevermind” cancels, “instead…” changes the plan.
-                </p>
-              )}
-              {partialAssistant && (
-                <p className="text-[13.5px] leading-snug text-neutral-100 opacity-80">{renderPartialAssistant()}</p>
-              )}
-              {partialUser && (
-                <p className="text-[13.5px] leading-snug text-neutral-400 text-right">{partialUser}</p>
-              )}
-            </div>
+            <CallControls
+              muted={muted}
+              toggle={toggleMute}
+              finish={finish}
+              interrupt={status === 'speaking' || status === 'thinking' ? interrupt : undefined}
+            />
           </div>
-          <p className="mt-1 text-[13px] text-neutral-300 text-center" aria-live="polite">
-            {statusText}
-          </p>
-          {error && (
-            <p className="mt-2 rounded-2xl bg-neutral-500/15 border border-neutral-400/30 text-neutral-100 text-xs px-3 py-2 leading-relaxed">
-              {error}
-            </p>
-          )}
-          <CallControls
-            muted={muted}
-            toggle={toggleMute}
-            finish={finish}
-            interrupt={status === 'speaking' || status === 'thinking' ? interrupt : undefined}
-          />
         </div>
       </div>
     );
