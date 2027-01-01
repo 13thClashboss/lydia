@@ -10,6 +10,7 @@ import { ContactCandidate, runPhoneAgentLoop } from './phone';
 import { chatWithFallback } from './api';
 import { hasDeviceRecognition, startDeviceRecognition } from './deviceVoice';
 import { PHONE_LOOP_SYSTEM } from './phone/prompt';
+import { debugLog } from './debugLog';
 import { Chat, Message, Settings, uid } from './types';
 
 export type LocalToolsDeps = {
@@ -183,7 +184,8 @@ export function makeLocalTools(ctx: LocalToolsDeps) {
         );
         return r.text;
       },
-      onLog: (entry) =>
+      onLog: (entry) => {
+        debugLog('phone', `${entry.kind}: ${entry.text}`);
         pushBrowserLog(
           makeLog(
             entry.kind === 'error'
@@ -197,7 +199,8 @@ export function makeLocalTools(ctx: LocalToolsDeps) {
                     : 'info',
             entry.text,
           ),
-        ),
+        );
+      },
       confirm: (prompt) =>
         new Promise<boolean>((resolve) => {
           phoneConfirmRef.current = resolve;
