@@ -25,9 +25,10 @@ import kotlin.math.min
  *
  * Started only after the user accepts Android's screen-capture consent
  * dialog (DebugPlugin). Video only (no audio), H.264/MP4, scaled to at
- * most 720 px wide so files stay small. Saves to cacheDir/debug and
- * stops itself when the user taps Stop (in the panel or the
- * notification) or when Android revokes the projection.
+ * most 480 px wide so files stay small. The recording stops by itself
+ * near MAX_BYTES (4.8 MB) so the video stays small enough to share in
+ * chat. Saves to cacheDir/debug and stops when the user taps Stop (in
+ * the panel or the notification) or when Android revokes the projection.
  */
 class ScreenRecordService : Service() {
 
@@ -36,6 +37,8 @@ class ScreenRecordService : Service() {
     private var recorder: MediaRecorder? = null
     private var outputFile: File? = null
     private var recording = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var sizeCheck: Runnable? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -91,7 +94,7 @@ class ScreenRecordService : Service() {
             }, Handler(Looper.getMainLooper()))
 
             val dm = resources.displayMetrics
-            val scale = min(1f, 720f / dm.widthPixels.coerceAtLeast(1))
+            val scale = min(1f, MAX_WIDTH / dm.widthPixels.coerceAtLeast(1))
             val w = even((dm.widthPixels * scale).toInt()).coerceAtLeast(2)
             val h = even((dm.heightPixels * scale).toInt()).coerceAtLeast(2)
             val dpi = (dm.densityDpi * scale).toInt().coerceAtLeast(120)
@@ -108,8 +111,8 @@ class ScreenRecordService : Service() {
             rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             rec.setVideoSize(w, h)
-            rec.setVideoFrameRate(24)
-            rec.setVideoEncodingBitRate(2_500_000)
+            rec.setVideoFrameRate(10)
+            rec.setVideoEncodingBitRate(400_000)
             rec.setOutputFile(file.absolutePath)
             rec.prepare()
             recorder = rec
@@ -126,13 +129,38 @@ class ScreenRecordService : Service() {
             )
             rec.start()
             recording = true
+            scheduleSizeCheck(file)
         } catch (e: Exception) {
             stopNow()
         }
     }
 
+    /** Stop the recording when the file reaches MAX_BYTES. */
+    private fun scheduleSizeCheck(file: File) {
+        cancelSizeCheck()
+        val tick = object : Runnable {
+            override fun run() {
+                if (!recording) return
+                if (file.exists() && file.length() >= MAX_BYTES) {
+                    lastAutoStopped = true
+                    stopNow()
+                    return
+                }
+                mainHandler.postDelayed(this, 1000)
+            }
+        }
+        sizeCheck = tick
+        mainHandler.postDelayed(tick, 1000)
+    }
+
+    private fun cancelSizeCheck() {
+        sizeCheck?.let { mainHandler.removeCallbacks(it) }
+        sizeCheck = null
+    }
+
     /** Stop recording, release everything, and keep the file if it has data. */
     fun stopNow() {
+        cancelSizeCheck()
         val wasRecording = recording
         recording = false
         val rec = recorder
@@ -185,6 +213,8 @@ class ScreenRecordService : Service() {
     companion object {
         private const val CHANNEL_ID = "debug-recording"
         private const val NOTIFICATION_ID = 4788
+        const val MAX_WIDTH = 480f
+        const val MAX_BYTES = 4_800_000L
         const val ACTION_START = "app.lydia.assistant.action.DEBUG_REC_START"
         private const val EXTRA_RESULT_CODE = "resultCode"
         private const val EXTRA_RESULT_DATA = "resultData"
@@ -196,8 +226,14 @@ class ScreenRecordService : Service() {
         var lastPath: String? = null
             private set
 
+        /** True when the last recording stopped because it reached MAX_BYTES. */
+        @Volatile
+        var lastAutoStopped: Boolean = false
+            private set
+
         /** Start the recording service with the consent result from the system dialog. */
         fun start(context: Context, resultCode: Int, data: Intent) {
+            lastAutoStopped = false
             val app = context.applicationContext
             val intent = Intent(app, ScreenRecordService::class.java).apply {
                 action = ACTION_START

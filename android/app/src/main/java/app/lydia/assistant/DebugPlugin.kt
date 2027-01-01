@@ -103,7 +103,8 @@ class DebugPlugin : Plugin() {
         call.resolve(
             JSObject()
                 .put("recording", recording)
-                .put("name", ScreenRecordService.currentName() ?: ""),
+                .put("name", ScreenRecordService.currentName() ?: "")
+                .put("autoStopped", ScreenRecordService.lastAutoStopped),
         )
     }
 
