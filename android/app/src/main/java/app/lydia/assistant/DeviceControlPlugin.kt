@@ -413,6 +413,35 @@ class DeviceControlPlugin : Plugin() {
         }
     }
 
+    // Only explicit, user-facing Android intents. Calendar and email stay
+    // drafts until the user saves or sends in the receiving app.
+    @PluginMethod
+    fun utility(call: PluginCall) {
+        val value = call.getString("value").orEmpty().trim()
+        val intent = when (call.getString("action")) {
+            "battery" -> {
+                val battery = context.getSystemService(android.os.BatteryManager::class.java)
+                val level = battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                if (level !in 0..100) return call.reject("Battery level unavailable.")
+                return call.resolve(JSObject().put("message", "Battery at $level%." +
+                    if (battery.isCharging) " Charging." else ""))
+            }
+            "camera" -> Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            "directions" -> Intent(Intent.ACTION_VIEW, Uri.parse(
+                "https://www.google.com/maps/dir/?api=1&destination=" + Uri.encode(value)))
+            "calendar" -> Intent(Intent.ACTION_INSERT, android.provider.CalendarContract.Events.CONTENT_URI)
+                .putExtra(android.provider.CalendarContract.Events.TITLE, value)
+            "email" -> Intent(Intent.ACTION_SENDTO, Uri.fromParts("mailto", value, null))
+            else -> return call.reject("Unknown phone action.")
+        }
+        try {
+            activity.startActivity(intent)
+            call.resolve(JSObject())
+        } catch (e: RuntimeException) {
+            call.reject("Android could not open a compatible app.", e)
+        }
+    }
+
     @PluginMethod
     fun capabilities(call: PluginCall) {
         val audio = context.getSystemService(AudioManager::class.java)

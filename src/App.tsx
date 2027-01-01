@@ -1,3 +1,5 @@
+import { AttachmentPicker } from './AttachmentPicker';
+import type { Attachment } from './attachments';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import ReactMarkdown from 'react-markdown';
@@ -7,6 +9,8 @@ import LiveCall, { CallTurn } from './LiveCall';
 import LocalCall from './LocalCall';
 import { SettingsScreen, SettingsTab } from './Settings';
 import {
+  askGeminiAbout,
+  hasGeminiKey,
   chatWithFallback,
   generateImage,
   hasUsableChatProvider,
@@ -88,6 +92,7 @@ export default function App() {
   const [chats, setChats] = useState<Chat[]>(loadChats);
   const [memories, setMemories] = useState<Memory[]>(loadMemories);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [attachment, setAttachment] = useState<Attachment>();
   const [input, setInput] = useState('');
   const [orbState, setOrbState] = useState<OrbState>('idle');
   const [micLevel, setMicLevel] = useState(0);
@@ -124,8 +129,8 @@ export default function App() {
   memoriesRef.current = memories;
   // Latest navigation state for the Android back-button handler, which is
   // registered once and must never act on stale closures.
-  const navRef = useRef({ showSettings, showChats, inCall });
-  navRef.current = { showSettings, showChats, inCall };
+  const navRef = useRef({ showSettings, showChats, inCall, browserOpen, carModeOpen });
+  navRef.current = { showSettings, showChats, inCall, browserOpen, carModeOpen };
 
   const dismiss = useCallback(() => {
     abortRef.current?.abort();
@@ -159,13 +164,22 @@ export default function App() {
     let handle: { remove: () => Promise<void> } | undefined;
     let disposed = false;
     CapacitorApp.addListener('backButton', () => {
+      const dialog = document.querySelector<HTMLDialogElement>('dialog[open]');
+      if (dialog) {
+        if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close();
+        return;
+      }
       const nav = navRef.current;
       if (nav.inCall) {
         return; // ignore — call continues
+      } else if (nav.carModeOpen) {
+        setCarModeOpen(false);
       } else if (nav.showChats) {
         setShowChats(false);
       } else if (nav.showSettings) {
         setShowSettings(false);
+      } else if (nav.browserOpen) {
+        setBrowserOpen(false);
       } else {
         dismiss();
       }
@@ -289,6 +303,9 @@ export default function App() {
   const { canInstall, install } = useInstallPrompt();
 
   const newChat = useCallback(() => {
+    setPendingConfirm(null);
+    setAttachment(undefined);
+    setInput('');
     setActiveChatId(null);
     setShowChats(false);
   }, []);
@@ -358,14 +375,14 @@ export default function App() {
   }, []);
 
   const send = useCallback(
-    async (rawText: string, viaVoice = false) => {
+    async (rawText: string, viaVoice = false, file?: Attachment) => {
       const text = rawText.trim();
       if (!text || busy) return;
 
       // Jarvis device commands run locally, instantly, no model/quota —
       // and work even with no chat provider set up.
       const appendExchange = (assistantText: string, lane = 'Device control') => {
-        const userMsg: Message = { id: uid(), role: 'user', content: text, ts: Date.now() };
+        const userMsg: Message = { id: uid(), role: 'user', content: text, ts: Date.now(), lane: file ? lane : undefined };
         const assistantMsg: Message = {
           id: uid(), role: 'assistant', content: assistantText, ts: Date.now(), lane,
         };
@@ -410,6 +427,42 @@ export default function App() {
           await speak(reply);
         }
       };
+      if (file) {
+        if (pendingConfirm) {
+          setNotice('Confirm or cancel the phone action first.');
+          return;
+        }
+        const settings = settingsRef.current;
+        if (!hasGeminiKey(settings)) {
+          setNotice('Add a Gemini key in Settings → Providers. Nothing was uploaded.');
+          return;
+        }
+        const controller = new AbortController();
+        abortRef.current = controller;
+        stopSpeaking();
+        setBusy(true);
+        setOrbState('thinking');
+        let answer = '';
+        try {
+          const result = await askGeminiAbout(settings, file, text, chunk => {
+            answer += chunk;
+            setNotice(answer.slice(-180));
+          }, controller.signal);
+          if (!controller.signal.aborted) {
+            appendExchange(result, 'Gemini · attachment');
+            setNotice('');
+            setInput(current => current === rawText ? '' : current);
+            setAttachment(current => current === file ? undefined : current);
+          }
+        } catch (error: any) {
+          setNotice(controller.signal.aborted ? 'Stopped.' : error.message || 'Could not read attachment.');
+        } finally {
+          abortRef.current = null;
+          setBusy(false);
+          setOrbState('idle');
+        }
+        return;
+      }
       // A pending call/text confirmation: yes runs it, no cancels, anything
       // else replaces it and falls through as a fresh message.
       if (pendingConfirm) {
@@ -429,7 +482,8 @@ export default function App() {
       }
       // Routines: exact trigger phrase runs its commands instantly.
       if (hasDeviceControl()) {
-        const routineLines = await tryRunRoutinePhrase(text).catch(() => null);
+        const routineLines = await tryRunRoutinePhrase(text, async prompt => window.confirm(prompt))
+          .catch((error: Error) => [error.message || 'Routine failed.']);
         if (routineLines) {
           stopSpeaking(); setInput('');
           appendExchange(routineLines.join(' '), 'Routine');
@@ -583,7 +637,7 @@ export default function App() {
         // and call more tools (up to 4 steps) before its final answer.
         // It figures requests out itself (e.g. list_apps -> pick one ->
         // open_app) instead of relying on hardcoded phrasings.
-        const loopHistory = history.map((m) => ({ role: m.role, content: m.content }));
+        const loopHistory = history.filter(m => m.lane !== 'Gemini · attachment').map((m) => ({ role: m.role, content: m.content }));
         let result: Awaited<ReturnType<typeof chatWithFallback>> | null = null;
         let clean = '';
         let saved: string[] = [];
@@ -877,11 +931,14 @@ export default function App() {
 
   const deleteChat = (id: string) => {
     setChats((prev) => prev.filter((c) => c.id !== id));
-    if (activeChatId === id) setActiveChatId(null);
+    if (activeChatId === id) newChat();
   };
 
   const wipe = () => {
     wipeAll();
+    setPendingConfirm(null);
+    setAttachment(undefined);
+    setInput('');
     setSettings(loadSettings());
     setChats([]);
     setMemories([]);
@@ -891,6 +948,8 @@ export default function App() {
 
   const importBackup = (data: any): boolean => {
     if (!data || data.app !== 'lydia' || !data.settings) return false;
+    setAttachment(undefined);
+    setPendingConfirm(null);
     setSettings({ ...normalizeSettings(data.settings), onboarded: true });
     if (Array.isArray(data.memories)) setMemories(data.memories);
     return true;
@@ -1131,12 +1190,22 @@ export default function App() {
         </div>
       )}
 
+      {attachment && <div className="mx-4 mb-2 flex items-center gap-2 rounded-2xl bg-night-700 px-3 py-2 text-sm">
+        <div className="min-w-0 flex-1">
+          <p className="truncate">{attachment.name}</p>
+          <p className="text-xs text-sky-200">Send shares this with Gemini for one question.</p>
+        </div>
+        <button disabled={busy} className="p-2" aria-label="Remove attachment" onClick={() => setAttachment(undefined)}><XIcon size={18}/></button>
+      </div>}
       {/* Composer */}
-      <div className="px-3 pb-[max(0.8rem,env(safe-area-inset-bottom))] pt-1">
-        <div className="flex items-end gap-2 rounded-3xl bg-night-850 border border-blue-500/25 p-2">
+      <div className="px-2 pb-[max(0.8rem,env(safe-area-inset-bottom))] pt-1">
+        <div className="flex items-end gap-1 rounded-3xl bg-night-850 border border-blue-500/25 p-2">
+          <AttachmentPicker screen={panel && isNativeApp()} disabled={busy || recording || !!pendingConfirm}
+            notice={setNotice} attach={setAttachment} />
           <button
+            disabled={busy || !!attachment}
             className={
-              'w-11 h-11 shrink-0 grid place-items-center rounded-full transition-colors ' +
+              'disabled:opacity-40 w-11 h-11 shrink-0 grid place-items-center rounded-full transition-colors ' +
               (recording ? 'bg-red-500 text-white animate-pulse' : 'border border-blue-500/30 text-slate-200 hover:bg-blue-500/10 active:bg-blue-500/20')
             }
             onClick={() => (recording ? stopRecording() : startRecording())}
@@ -1149,12 +1218,12 @@ export default function App() {
             className="min-w-0 flex-1 bg-transparent outline-none resize-none max-h-32 py-2.5 px-1 text-[16px] placeholder:text-slate-500"
             rows={1}
             value={input}
-            placeholder={recording ? 'Listening…' : hasProvider || panel ? `Message ${settings.character.name}…` : 'Message or command…'}
+            placeholder={attachment ? 'Ask about this…' : recording ? 'Listening…' : hasProvider || panel ? `Message ${settings.character.name}…` : 'Message or command…'}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !recording) {
                 e.preventDefault();
-                send(input);
+                send(input, false, attachment);
               }
             }}
           />
@@ -1170,7 +1239,7 @@ export default function App() {
             <button
               className="w-11 h-11 shrink-0 grid place-items-center rounded-full bg-blue-600 hover:bg-blue-500 active:bg-blue-700 disabled:opacity-40 text-white transition-colors"
               disabled={recording || !input.trim()}
-              onClick={() => send(input)}
+              onClick={() => send(input, false, attachment)}
               aria-label="Send message"
             >
               <SendIcon size={20} />
@@ -1212,6 +1281,9 @@ export default function App() {
                   <button
                     className="flex-1 text-left min-w-0"
                     onClick={() => {
+                      setPendingConfirm(null);
+                      setAttachment(undefined);
+                      setInput('');
                       setActiveChatId(c.id);
                       setShowChats(false);
                     }}

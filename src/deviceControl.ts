@@ -1,3 +1,4 @@
+import { describeUtility, parseUtility, type Utility } from './utilityCommands';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
 /**
@@ -21,6 +22,7 @@ export interface DeviceCapabilities {
 }
 
 interface DeviceControlPlugin {
+  utility(request: Utility): Promise<{ message?: string }>;
   listApps(): Promise<{ apps: InstalledApp[] }>;
   openApp(opts: { name: string }): Promise<{ label: string; packageName: string }>;
   openRandomApp(): Promise<{ label: string; packageName: string }>;
@@ -102,6 +104,7 @@ export function setDefaultMusicApp(name: string) {
 /* ---------------- Command parsing ---------------- */
 
 export type DeviceCommand =
+  | { kind: 'utility'; request: Utility }
   | { kind: 'openApp'; name: string }
   | { kind: 'openRandomApp' }
   | { kind: 'playMusic' }
@@ -160,6 +163,9 @@ const SETTINGS_PANELS: Record<string, string> = {
 export function parseDeviceCommand(rawText: string): ParsedCommand | null {
   const text = clean(rawText);
   const lower = text.toLowerCase();
+  const request = parseUtility(text);
+  if (request && (!text.includes('?') || request.action === 'battery'))
+    return { command: { kind: 'utility', request }, needsConfirm: false };
   if (!text || text.includes('?')) return null;
 
   // Default music app statement: save it, don't open anything.
@@ -289,7 +295,7 @@ export function parseDeviceCommand(rawText: string): ParsedCommand | null {
     let hour = parseInt(m[1], 10);
     const minute = m[2] ? parseInt(m[2], 10) : 0;
     const meridiem = m[3];
-    if (hour >= 1 && hour <= 12 && minute < 60) {
+    if ((meridiem ? hour >= 1 && hour <= 12 : hour >= 0 && hour <= 23) && minute < 60) {
       if (meridiem === 'pm' && hour < 12) hour += 12;
       if (meridiem === 'am' && hour === 12) hour = 0;
       if (!meridiem && hour >= 1 && hour <= 11) {
@@ -383,6 +389,20 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
     return 'Device controls need the Android app — they don\'t work in the browser version.';
   }
   switch (command.kind) {
+    case 'utility': {
+      const { request } = command;
+      const { action } = request;
+      if (action === 'home' || action === 'notifications' || action === 'recents' || action === 'quickSettings') {
+        const { actOnScreen } = await import('./automation');
+        await actOnScreen({ action });
+      } else {
+        const result = await Native.utility(request);
+        if (result.message) return result.message;
+      }
+      if (action === 'calendar') return 'Calendar draft opened. Check the date and time before saving.';
+      if (action === 'email') return 'Email draft opened. Review it in your email app.';
+      return describeUtility(request) + ' — requested.';
+    }
     case 'openApp': {
       const { label } = await Native.openApp({ name: command.name });
       return `Opening ${label}.`;
@@ -482,6 +502,12 @@ export async function executeDeviceCommand(command: DeviceCommand): Promise<stri
 
 /** Example commands shown in Settings. */
 export const DEVICE_COMMAND_EXAMPLES: string[] = [
+  'Battery level',
+  'Open camera',
+  'Directions to Central Park',
+  'Create a calendar event called Team lunch',
+  'Draft an email to alex@example.com',
+  'Go home / Show recent apps / Open quick settings / Show notifications (Accessibility)',
   'Open Spotify',
   'Open a random app',
   'Play music (uses your default music app)',
@@ -685,6 +711,7 @@ export function deleteLearnedSkill(id: string) {
 
 export function describeCommand(c: DeviceCommand): string {
   switch (c.kind) {
+    case 'utility': return describeUtility(c.request);
     case 'openApp': return `Open ${c.name}`;
     case 'openRandomApp': return 'Open a random app';
     case 'playMusic': return 'Play music (default app)';

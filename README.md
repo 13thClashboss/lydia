@@ -146,9 +146,40 @@ returns and the conversation is in Lydia's chat history. Repeat after opening
 Lydia from the launcher. The launcher should still show the full app.
 The panel shares the existing chat provider and voice settings.
 
+### Galaxy S25+ controls and attachments
+
+On One UI, check Settings → Apps → Choose default apps → Digital assistant
+app, then Settings → Advanced features → Side button → Long press → Digital
+assistant. Labels vary by One UI version. These shortcuts depend on Android.
+
+- Try “Battery level”, “Open camera”, “Directions to Central Park”, “Create
+  a calendar event called Team lunch” or “Draft an email to alex@example.com”.
+  Calendar titles and email recipients are prefilled. Check the event time or
+  message before saving or sending. Directions open Google Maps or a browser.
+- With Lydia enabled under Accessibility → Installed apps, try “Go home”,
+  “Show recent apps”, “Open quick settings” and “Show notifications”.
+- In the panel, tap **+ → View screen text and controls**. Review the app name,
+  scroll, or choose a labeled control and confirm the tap. Android must expose
+  one underlying application. Locked, protected, split-screen or custom views
+  may be unavailable. Reopen the picker when the screen changes. The kill
+  switch under Device control pauses accessibility actions.
+- Edit screen text before attaching it. Remove personal details. Sending a
+  question with an attachment shares that material with Gemini using your key.
+  The question and response appear in chat history. Attach the source again
+  for a new question. Photos and PDFs support up to 8 MB and text up to 128 KB.
+- In a Gemini Live call, camera sharing sends up to one JPEG per second.
+  Stop sharing separately from muting. Desktop browsers with a display picker
+  can also share a screen. Provider availability, quotas and model support vary.
+
+The shared TypeScript modules in `src/utilityCommands.ts`, `src/attachments.ts`
+and `src/LiveVision.tsx` handle parsing, files and video. A future Windows
+adapter can implement supported utility commands without Android APIs.
+Accessibility and native intents remain Android-specific.
+
 For browser smoke tests run Vite on 127.0.0.1 port 5180, then run
-`python scripts/smoke.py` with Playwright and Chromium installed. The tests
-simulate speech and streamed replies. Use `gradle connectedDebugAndroidTest`
+`python scripts/smoke.py` and `python scripts/assistant_smoke.py` with Python
+Playwright and Chromium installed. The tests simulate speech, camera frames,
+streamed replies and Android bridge calls. Use `gradle connectedDebugAndroidTest`
 with an attached Android device for intent routing checks.
 
 ### Get the APK (no Android Studio needed)

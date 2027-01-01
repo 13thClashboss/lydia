@@ -1,3 +1,4 @@
+import { LiveVision } from './LiveVision';
 import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb';
 import { OrbState } from './types';
@@ -209,6 +210,7 @@ export default function LiveCall({
       ctxRef.current = ctx;
       await ctx.resume().catch(() => {});
 
+      if (cancelled || endedRef.current) return;
       const ws = new WebSocket(
         `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey.trim())}`,
       );
@@ -288,7 +290,11 @@ export default function LiveCall({
         );
       };
       ws.onclose = (event) => {
-        if (endedRef.current || cancelled) return;
+        if (endedRef.current || cancelled || ws !== wsRef.current) return;
+        if (readyRef.current && event.code === 1000) {
+          finish();
+          return;
+        }
         if (!readyRef.current || event.code !== 1000) {
           fail(
             'The live call ended unexpectedly. On the free tier this is often the daily live-session limit (about 20 sessions a day) — or the Gemini key needs checking in Settings → Providers. Regular chat and voice messages still work.',
@@ -338,7 +344,7 @@ export default function LiveCall({
       silent.connect(ctx.destination);
     };
 
-    start();
+    start().catch(() => fail("Audio setup failed. Check the microphone and retry."));
     return () => {
       cancelled = true;
       teardown();
@@ -367,12 +373,14 @@ export default function LiveCall({
             : 'Listening — go ahead and talk';
 
   return (
-    <div className="fixed inset-0 z-50 bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
       <p className="text-sm text-slate-400">Live call</p>
       <h2 className="text-2xl font-bold mt-1">{characterName}</h2>
-      <div className="mt-4">
-        <Orb state={orbState} level={muted ? 0 : micLevel} size={180} />
-      </div>
+      {readyRef.current && wsRef.current ? (
+        <LiveVision socket={wsRef.current}>
+          <Orb state={orbState} level={muted ? 0 : micLevel} size={128} />
+        </LiveVision>
+      ) : <Orb state={orbState} level={0} size={128} />}
       <p className="mt-2 text-slate-300 text-center" aria-live="polite">
         {statusText}
       </p>
@@ -443,7 +451,7 @@ export default function LiveCall({
           <PhoneOffIcon size={27} />
         </button>
       </div>
-      <p className="mt-3 text-xs text-slate-500">Free tier: about 20 live sessions a day.</p>
+      <p className="mt-3 text-xs text-slate-500">Muting the mic leaves video sharing on.</p>
     </div>
   );
 }

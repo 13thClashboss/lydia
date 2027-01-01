@@ -2914,6 +2914,11 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
 
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
         <h3 className="font-bold">Screen control, notifications, routines</h3>
+        <p className={hintCls}>
+          On Galaxy phones, go to Settings → Advanced features → Side button → Long press → Digital assistant.
+          For screen controls, enable Lydia under Accessibility → Installed apps. Hold the side button over
+          another app, tap +, then choose View screen text and controls.
+        </p>
         {auto?.disclosure && <p className={hintCls}>{auto.disclosure}</p>}
         <div className="flex flex-wrap gap-2">
           <button className={btnGhost} onClick={() => openAccessibilitySettings().catch((e:any)=>toast(e?.message??'Failed'))}>

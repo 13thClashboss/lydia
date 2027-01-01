@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.view.Display
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.io.ByteArrayOutputStream
@@ -110,12 +111,31 @@ class LydiaAccessibilityService : AccessibilityService() {
      * emitted (children of invisible containers are still walked). Indexes
      * are stable until the next snapshot and are what [act] takes.
      */
+    private var panelWindow: Int? = null
+    private var panelDeadline = 0L
+
+    private fun underlyingRoot(): AccessibilityNodeInfo {
+        val locked = getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
+        if (locked) throw AutomationException("NO_WINDOW", "Unlock your phone first.")
+        val apps = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+        // Never guess between multiple background tasks or read a system overlay.
+        if (apps.firstOrNull()?.root?.packageName?.toString() == packageName) {
+            val other = apps.drop(1).singleOrNull()?.root
+            if (other != null && other.packageName != null && other.packageName.toString() != packageName)
+                return other
+        }
+        throw AutomationException("NO_WINDOW", "Open one app full screen, then invoke Lydia over it. Some apps hide their content.")
+    }
+
     @Synchronized
-    fun snapshot(maxNodes: Int): JSONObject {
+    fun snapshot(maxNodes: Int, behindPanel: Boolean = false): JSONObject {
         checkKillSwitch()
-        val root = rootInActiveWindow
+        val root = (if (behindPanel) underlyingRoot() else rootInActiveWindow)
             ?: throw AutomationException("NO_WINDOW", "No active window to read. Unlock the phone and open an app first.")
         clearSnapshot()
+        panelWindow = if (behindPanel) root.windowId else null
+        panelDeadline = android.os.SystemClock.elapsedRealtime() + 60_000
         currentSnapshotId = ++snapshotSeq
         val cap = maxNodes.coerceIn(10, 600)
         val nodes = JSONArray()
@@ -129,6 +149,7 @@ class LydiaAccessibilityService : AccessibilityService() {
         while (stack.isNotEmpty() && visited < 5_000) {
             visited++
             val (node, depth) = stack.removeLast()
+            if (behindPanel && (node.isPassword || node.isEditable)) continue
             if (node.isVisibleToUser) {
                 if (nextIndex >= cap) {
                     truncated = true
@@ -178,7 +199,7 @@ class LydiaAccessibilityService : AccessibilityService() {
             .put("password", password)
         // Never leak password contents, even masked-looking ones.
         json.put("text", if (password) "" else truncate(node.text?.toString()))
-        json.put("contentDescription", truncate(node.contentDescription?.toString()))
+        json.put("contentDescription", if (password) "" else truncate(node.contentDescription?.toString()))
         // getHintText() is API 26+; guard it so older minSdk builds pass lint.
         json.put(
             "hint",
@@ -216,6 +237,7 @@ class LydiaAccessibilityService : AccessibilityService() {
             snapshotNodes.values.forEach { runCatching { it.recycle() } }
         }
         snapshotNodes.clear()
+        panelWindow = null
     }
 
     /* ---------------- Actions ---------------- */
@@ -249,9 +271,28 @@ class LydiaAccessibilityService : AccessibilityService() {
                     "That snapshot is out of date — take a fresh snapshot before acting.",
                 )
             }
+            // A panel action must still refer to the exact app, node and
+            // label the user reviewed. Never send a coordinate gesture through Lydia.
+            if (panelWindow != null && index != null) {
+                if (android.os.SystemClock.elapsedRealtime() > panelDeadline ||
+                    snapshotId != currentSnapshotId || underlyingRoot().windowId != panelWindow)
+                    throw AutomationException("STALE_SNAPSHOT", "The app changed. Open Screen again.")
+                val node = nodeAt(index)
+                if (node.windowId != panelWindow || !node.isVisibleToUser || !node.isEnabled ||
+                    node.isPassword || node.isEditable)
+                    throw AutomationException("STALE_SNAPSHOT", "That control is no longer available.")
+                val label = node.text?.toString()?.takeIf { it.isNotBlank() }
+                    ?: node.contentDescription?.toString()
+                val id = panelAction(action, confirmed, text, label, node.isClickable, node.isScrollable, direction)
+                if (!node.performAction(id)) throw AutomationException("ACTION_FAILED", "The app refused this action.")
+                clearSnapshot()
+                callback(action, null)
+                return
+            }
             when (action) {
                 "back" -> global(GLOBAL_ACTION_BACK, "back", callback)
                 "home" -> global(GLOBAL_ACTION_HOME, "home", callback)
+                "quickSettings" -> global(GLOBAL_ACTION_QUICK_SETTINGS, "quickSettings", callback)
                 "recents" -> global(GLOBAL_ACTION_RECENTS, "recents", callback)
                 "notifications" -> global(GLOBAL_ACTION_NOTIFICATIONS, "notifications", callback)
                 "click" -> clickNode(nodeAt(index), confirmed, longPress = false, callback)

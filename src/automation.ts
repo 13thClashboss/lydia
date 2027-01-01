@@ -106,6 +106,7 @@ export type ScreenAction =
   | 'scroll'
   | 'back'
   | 'home'
+  | 'quickSettings'
   | 'recents'
   | 'notifications'
   | 'tapAt'
@@ -203,7 +204,7 @@ interface AutomationNativePlugin {
   setKillSwitch(opts: { engaged: boolean }): Promise<{ engaged: boolean }>;
   getCarMode(): Promise<{ enabled: boolean }>;
   setCarMode(opts: { enabled: boolean }): Promise<{ enabled: boolean }>;
-  snapshot(opts: { maxNodes?: number }): Promise<ScreenSnapshot>;
+  snapshot(opts: { maxNodes?: number; behindPanel?: boolean }): Promise<ScreenSnapshot>;
   act(opts: ActOptions): Promise<{ ok: boolean; action: string; detail: string }>;
   screenshot(opts: { quality?: number; maxDimension?: number }): Promise<Screenshot>;
   listNotifications(opts: {
@@ -323,6 +324,9 @@ export async function getCarMode(): Promise<boolean> {
 export const setCarMode = (enabled: boolean) => call(() => Native.setCarMode({ enabled }));
 
 /* ---------------- Screen snapshot / act / screenshot ---------------- */
+
+export const snapshotUnderPanel = () =>
+  call(() => Native.snapshot({ maxNodes: 300, behindPanel: true }));
 
 export const snapshotScreen = (maxNodes = 300) =>
   call(() => Native.snapshot({ maxNodes }));

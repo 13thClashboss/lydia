@@ -238,7 +238,10 @@ class AutomationPlugin : Plugin() {
     fun snapshot(call: PluginCall) {
         val service = serviceOrReject(call) ?: return
         try {
-            val result = service.snapshot(call.getInt("maxNodes") ?: 300)
+            val behind = call.getBoolean("behindPanel") == true
+            if (behind && activity !is AssistantPanelActivity)
+                return call.reject("Use the assistant panel over another app.", "NO_WINDOW")
+            val result = service.snapshot(call.getInt("maxNodes") ?: 300, behind)
             call.resolve(JSObject.fromJSONObject(result))
         } catch (e: AutomationException) {
             call.reject(e.message ?: "Snapshot failed.", e.code)
