@@ -72,6 +72,10 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Debug panel: screen recording (user consents first via the Android prompt) -->
+        <service android:name=".ScreenRecordService" android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
 
         <!-- Phase 2: default assistant -->
         <service android:name=".AssistantService" android:exported="true"
@@ -144,6 +148,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- Keep the CPU awake during a voice call with the screen off -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Wake-word detection while locked posts a full-screen-intent alert
