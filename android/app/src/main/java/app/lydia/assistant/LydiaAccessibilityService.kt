@@ -737,7 +737,13 @@ class LydiaAccessibilityService : AccessibilityService() {
                                 .put("base64", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
                                 .put("mimeType", "image/jpeg")
                                 .put("width", scaled.width)
-                                .put("height", scaled.height),
+                                .put("height", scaled.height)
+                                // Full screen size in device pixels. The JPEG may be
+                                // scaled down; tapAt/swipe coordinates are on the
+                                // real screen, so the vision planner needs this to
+                                // map screenshot positions back exactly.
+                                .put("screenWidth", software.width)
+                                .put("screenHeight", software.height),
                             null,
                         )
                     } catch (e: AutomationException) {
