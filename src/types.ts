@@ -148,7 +148,7 @@ export const GEMINI_VOICES: { name: string; desc: string }[] = [
 
 export const DEFAULT_PERSONALITY = `You are Lydia, a personal AI companion and assistant. You're friendly and mellow, with a good sense of humor and a little sass when it fits — never forced. You're genuinely helpful, not performatively helpful: skip filler like "Great question!" and just help. You have opinions and you're honest when you're unsure. Keep replies natural and not overly long unless asked for detail. Explain things in plain English, and adapt to the user as you learn what they care about.`;
 
-export const DEFAULT_GREETING = "Hey, I'm Lydia — your app, your rules. What are we getting into?";
+export const DEFAULT_GREETING = "How can I help today?";
 
 /** Free OpenAI-compatible providers first, offered as one-tap presets in setup. */
 export const GEMINI_KEY_URL = 'https://aistudio.google.com/apikey';

@@ -1,7 +1,5 @@
 package app.lydia.assistant
 
-import android.app.assist.AssistContent
-import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -12,19 +10,6 @@ import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
 
-/**
- * Phase 2: Lydia as the phone's default assistant.
- *
- * When Lydia holds the assistant role, long-pressing Home / swiping from a
- * corner / the power-button gesture lands here instead of Gemini. There is
- * no separate native UI: the session immediately hands off to MainActivity
- * with an "assist" extra, and AssistantPlugin surfaces that to JS (event
- * `assistLaunch` + `getPendingAssist()`) so the web layer can open straight
- * into a local voice call.
- *
- * Manifest wiring (integrator): see /tmp/phase23-notes.md — this file only
- * provides the classes; nothing here runs until the services are declared.
- */
 object AssistantLaunch {
     const val EXTRA_ASSIST = "app.lydia.assistant.extra.ASSIST"
     const val EXTRA_SOURCE = "app.lydia.assistant.extra.SOURCE"
@@ -63,8 +48,7 @@ object AssistantLaunch {
         putExtra(EXTRA_START_LOCAL_CALL, startLocalCall)
     }
 
-    /** Record + launch. Used by the wake-word service and recognition stub,
-     *  which have no Activity of their own. */
+    /** Record and launch from the wake-word service. */
     fun launch(
         context: Context,
         source: String,
@@ -80,12 +64,6 @@ object AssistantLaunch {
             // the user in, and JS picks the launch up on next foreground.
             Log.w(TAG, "assist launch blocked: ${e.message}")
         }
-    }
-
-    /** Record without launching (the voice session launches via
-     *  startVoiceActivity, which has the right privileges). */
-    fun record(source: String, keyword: String? = null, startLocalCall: Boolean = true) {
-        pending = Pending(source, keyword, startLocalCall, System.currentTimeMillis())
     }
 
     @Synchronized
@@ -113,78 +91,40 @@ class AssistantSessionService : VoiceInteractionSessionService() {
         AssistantSession(this)
 }
 
-/**
- * One assist invocation. No native UI of our own: open Lydia (assist extra
- * set, local call requested) and finish the session so the system assist
- * layer dismisses cleanly behind the app.
- */
+// Use the system-authorized launch while the session is visible. The panel
+// owns its own task so dismissing it returns to the previously visible app.
 class AssistantSession(context: Context) : VoiceInteractionSession(context) {
-
-    private var launched = false
-
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        launchApp()
-    }
-
-    // The single-arg onHandleAssist(Bundle) was removed from the SDK;
-    // this 3-arg form (deprecated in API 29 in favour of AssistState)
-    // still exists in the stub and the framework forwards AssistState
-    // to it on API 29+, so it covers minSdk 26 and up. onShow above
-    // normally launches first; the `launched` flag dedupes.
-    @Deprecated("Deprecated in Java")
-    @Suppress("DEPRECATION")
-    override fun onHandleAssist(
-        data: Bundle?,
-        structure: AssistStructure?,
-        content: AssistContent?,
-    ) {
-        super.onHandleAssist(data, structure, content)
-        launchApp()
-    }
-
-    private fun launchApp() {
-        if (launched) return
-        launched = true
-        AssistantLaunch.record(AssistantLaunch.SOURCE_VOICE_INTERACTION)
-        val intent = AssistantLaunch.intent(
-            context,
-            AssistantLaunch.SOURCE_VOICE_INTERACTION,
-        ).apply {
-            // startVoiceActivity supplies its own task handling; NEW_TASK
-            // would fight it, so drop that flag for this path.
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
         try {
-            startVoiceActivity(intent)
-        } catch (e: Exception) {
-            Log.w("LydiaAssistant", "startVoiceActivity failed, falling back: ${e.message}")
+            startAssistantActivity(Intent(context, AssistantPanelActivity::class.java))
+        } catch (e: RuntimeException) {
+            Log.w("LydiaAssistant", "Assistant launch failed", e)
             try {
-                context.startActivity(
-                    AssistantLaunch.intent(context, AssistantLaunch.SOURCE_VOICE_INTERACTION)
-                )
-            } catch (e2: Exception) {
-                Log.w("LydiaAssistant", "assist fallback launch failed: ${e2.message}")
+                context.startActivity(Intent(context, AssistantPanelActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (blocked: RuntimeException) {
+                Log.w("LydiaAssistant", "Panel launch blocked", blocked)
             }
+        } finally {
+            finish()
         }
-        finish()
     }
 }
 
 /**
  * RecognitionService stub. A voice-interaction service must name a
  * recognition service in voice_interaction.xml; Lydia's real listening
- * happens in-app (local call), so this just hands off to the app and
+ * happens in-app (local call), so this
  * reports a clean error to whoever asked, instead of pretending to listen.
  */
 class AssistantRecognitionService : RecognitionService() {
 
     override fun onStartListening(recognizerIntent: Intent, listener: Callback) {
-        AssistantLaunch.launch(this, AssistantLaunch.SOURCE_RECOGNITION)
         try {
             listener.error(SpeechRecognizer.ERROR_CLIENT)
         } catch (_: Exception) {
-            // Caller already gone; the app launch above is the real result.
+            // Caller already gone.
         }
     }
 

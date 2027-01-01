@@ -76,12 +76,14 @@ class AssistantPlugin : Plugin() {
 
     override fun load() {
         super.load()
+        if (activity is AssistantPanelActivity) return
         activity?.intent?.let { captureAssist(it) }
         AssistantLaunch.consumePending()?.let { recordPending(it) }
     }
 
     override fun handleOnNewIntent(intent: Intent) {
         super.handleOnNewIntent(intent)
+        if (activity is AssistantPanelActivity) return
         captureAssist(intent)
         AssistantLaunch.consumePending()?.let { recordPending(it) }
     }

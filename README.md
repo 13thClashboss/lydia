@@ -133,6 +133,24 @@ the app's private storage. GPU backend first, CPU fallback. The web/PWA
 version shows the same screen with an explanation (browsers can't run these
 models).
 
+### Assistant shortcut
+
+In Lydia, open Settings → Device control → Make Lydia default assistant.
+Choose Lydia in Android. If the power button still opens the power menu,
+select **Digital assistant** in the phone's long-press or side-button settings.
+Some phones only provide a corner swipe or a Home gesture.
+
+On an unlocked phone, invoke the assistant over another app. Type or tap the
+mic, then close with Back, the X, or a tap outside. Verify the original app
+returns and the conversation is in Lydia's chat history. Repeat after opening
+Lydia from the launcher. The launcher should still show the full app.
+The panel shares the existing chat provider and voice settings.
+
+For browser smoke tests run Vite on 127.0.0.1 port 5180, then run
+`python scripts/smoke.py` with Playwright and Chromium installed. The tests
+simulate speech and streamed replies. Use `gradle connectedDebugAndroidTest`
+with an attached Android device for intent routing checks.
+
 ### Get the APK (no Android Studio needed)
 
 GitHub Actions builds it: repo → **Actions** → **Build Lydia Android APK** →

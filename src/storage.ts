@@ -16,6 +16,7 @@ import {
 const isOldPersonalizedPersonality = (text: string) =>
   text.includes('hands-on fixer') && text.includes('GUI-first guidance');
 const isOldPersonalizedGreeting = (text: string) =>
+  text === "Hey, I'm Lydia — your app, your rules. What are we getting into?" ||
   /^Hey \w+\. I'm Lydia — your app, your rules\./.test(text);
 
 const KEYS = {

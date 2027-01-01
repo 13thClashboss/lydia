@@ -197,7 +197,11 @@ export default function LocalCall({
   };
 
   const listenOnce = async (): Promise<string | null> => {
-    const rec = startDeviceRecognition();
+    const rec = startDeviceRecognition((message) => {
+      endedRef.current = true;
+      setError(message);
+      setStatus('error');
+    });
     if (!rec) return null;
     recognitionRef.current = rec;
     const text = await rec.result;
@@ -206,6 +210,7 @@ export default function LocalCall({
   };
 
   useEffect(() => {
+    endedRef.current = false;
     let cancelled = false;
     const loop = async () => {
       if (!hasDeviceRecognition()) {
@@ -223,7 +228,7 @@ export default function LocalCall({
         setStatus('listening');
         const heard = await listenOnce();
         if (cancelled || endedRef.current) return;
-        if (!heard) {
+        if (mutedRef.current || !heard) {
           // Nothing heard (silence/timeout) — just listen again.
           await new Promise((r) => setTimeout(r, 300));
           continue;

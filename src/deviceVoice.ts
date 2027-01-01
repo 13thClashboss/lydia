@@ -158,7 +158,12 @@ function recognitionCtor(): RecognitionCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
-export const hasDeviceRecognition = () => recognitionCtor() !== null;
+const dictation = registerPlugin<{
+  listen(): Promise<{ text: string }>;
+  stop(): Promise<void>;
+}>('Dictation');
+
+export const hasDeviceRecognition = () => isNative() || recognitionCtor() !== null;
 
 export interface DeviceRecognition {
   /** Resolves with the transcript, or null if nothing was heard / it failed. */
@@ -167,7 +172,16 @@ export interface DeviceRecognition {
 }
 
 /** Listen once with the device's built-in speech recognition (free, no key). */
-export function startDeviceRecognition(): DeviceRecognition | null {
+export function startDeviceRecognition(onError?: (message: string) => void): DeviceRecognition | null {
+  if (isNative()) {
+    return {
+      result: dictation.listen().then(({ text }) => text.trim() || null).catch((e) => {
+        onError?.(e.message || 'Speech recognition unavailable.');
+        return null;
+      }),
+      stop: () => { void dictation.stop().catch(() => {}); },
+    };
+  }
   const Ctor = recognitionCtor();
   if (!Ctor) return null;
   const rec = new Ctor();

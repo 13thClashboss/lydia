@@ -283,7 +283,15 @@ export function SettingsScreen({
         </button>
         <h2 className="text-lg font-bold">Settings</h2>
       </div>
-      <div className="flex gap-2 px-4 py-3 overflow-x-auto">
+      <select
+        aria-label="Settings section"
+        className="sm:hidden mx-4 my-3 rounded-xl bg-night-800 px-3 py-3 text-base"
+        value={tab}
+        onChange={(event) => setTab(event.target.value as Tab)}
+      >
+        {tabs.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+      </select>
+      <div className="hidden sm:flex gap-2 px-4 py-3 overflow-x-auto">
         {tabs.map((t) => (
           <button
             key={t.id}
@@ -2860,8 +2868,7 @@ function AssistantAutomationSection({ onOpenCarMode }: { onOpenCarMode?: () => v
       <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
         <h3 className="font-bold">Default assistant &amp; wake word</h3>
         <p className={hintCls}>
-          Make Lydia your default assistant so hold-power / corner-swipe opens her, even
-          from the lock screen. Wake word listens on-device for "Hey Lydia" (small model
+          Set Lydia as your default assistant to open a compact panel. In Android gesture settings, assign a long press of the power button to the digital assistant if supported. Wake word listens on-device for "Hey Lydia" (small model
           downloads once, ~18 MB) — a persistent notification shows while it listens.
         </p>
         <div className="flex flex-wrap gap-2">

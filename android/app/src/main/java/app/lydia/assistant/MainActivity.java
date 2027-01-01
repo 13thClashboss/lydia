@@ -10,6 +10,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(LocalModelPlugin.class);
         registerPlugin(DeviceTtsPlugin.class);
+        registerPlugin(DictationPlugin.class);
         registerPlugin(LocalTtsPlugin.class);
         registerPlugin(DeviceControlPlugin.class);
         registerPlugin(AssistantPlugin.class);

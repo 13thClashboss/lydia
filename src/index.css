@@ -73,3 +73,49 @@ body {
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: rgba(96, 165, 250, 0.35); border-radius: 999px; }
+
+.chat-shell > header button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.chat-shell > header button:active { background: #203456; }
+.chat-shell > header p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chat-shell textarea { field-sizing: content; }
+.chat-shell div:has(> textarea:focus) { border-color: #5797ef; }
+.conversation { min-height: 0; overflow-wrap: anywhere; }
+@media (max-width: 380px) {
+  .chat-shell > header { gap: 2px; padding-inline: 8px; }
+}
+
+.assistant-panel body { background: transparent; }
+.assistant-panel #root {
+  display: flex;
+  align-items: flex-end;
+  padding: 10px;
+}
+.panel-scrim {
+  position: fixed;
+  inset: 0;
+  background: linear-gradient(transparent, rgb(2 6 16 / 46%));
+}
+.assistant-panel .chat-shell {
+  height: auto;
+  max-height: min(72dvh, 560px);
+  max-width: 36rem;
+  background: linear-gradient(145deg, #142440, #080e1e 75%);
+  border: 1px solid #31496d;
+  border-radius: 28px;
+  box-shadow: 0 16px 42px #0005;
+  overflow-y: auto;
+}
+.assistant-panel .conversation { flex: 0 1 auto; }
+.assistant-panel .chat-shell > :not(.conversation) { flex-shrink: 0; }
+@media (max-height: 400px) {
+  .assistant-panel .chat-shell { max-height: calc(100dvh - 20px); }
+}
