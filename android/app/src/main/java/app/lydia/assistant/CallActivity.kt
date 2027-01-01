@@ -19,7 +19,6 @@ class CallActivity : MainActivity() {
     companion object {
         @Volatile var current: CallActivity? = null
             private set
-
         @JvmStatic
         fun intent(context: Context, engine: String) = Intent(context, CallActivity::class.java)
             .putExtra("engine", engine)
@@ -35,12 +34,11 @@ class CallActivity : MainActivity() {
         current = this
         WakeWordService.endHandoff()
         val engine = if (intent.getStringExtra("engine") == "gemini") "gemini" else "local"
-        // Control mode: the call runs as a compact, transparent voice layer
-        // over whatever app is on screen, with the native edge glow.
-        config = CapConfig.Builder(this).setStartPath("/?call=$engine&control=1").setBackgroundColor("#00000000").create()
+        // Control mode runs inside the app (opaque, normal theme) with the
+        // native edge glow around it — the app stays in the foreground
+        // instead of becoming a transparent layer over the home screen.
+        config = CapConfig.Builder(this).setStartPath("/?call=$engine&control=1").setBackgroundColor("#000000").create()
         super.onCreate(state)
-        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
-        bridge?.webView?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         if (Build.VERSION.SDK_INT >= 27) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
