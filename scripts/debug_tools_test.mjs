@@ -126,13 +126,16 @@ await check('Debug logger starts at app launch and logs are trimmed of secrets',
   assert.match(log, /pagehide/);
 });
 
-await check('Debug panel opens from the chat header and handles Back', () => {
-  const app = read('src/App.tsx');
-  assert.match(app, /import DebugPanel from '\.\/DebugPanel'/);
-  assert.match(app, /onClick=\{\(\) => setShowDebug\(true\)\}/);
-  assert.match(app, /aria-label="Debug tools"/);
-  assert.match(app, /\{showDebug && <DebugPanel onClose=\{\(\) => setShowDebug\(false\)\} \/>\}/);
-  assert.match(app, /nav\.showDebug/);
+await check('Debug panel opens from a floating launcher and closes on Android Back', () => {
+  const main = read('src/main.tsx');
+  assert.match(main, /import \{ DebugLauncher \} from '\.\/DebugPanel'/);
+  assert.match(main, /<DebugLauncher \/>/);
+  const panel = read('src/DebugPanel.tsx');
+  assert.match(panel, /export function DebugLauncher/);
+  assert.match(panel, /aria-label="Debug tools"/);
+  // Rendered in a <dialog open>: App.tsx's Back handler closes open dialogs.
+  assert.match(panel, /<dialog\s+open\s+onClose=\{onClose\}/);
+  assert.match(panel, /params\.get\('panel'\) === '1' \|\| params\.has\('call'\)/);
 });
 
 await check('Debug panel offers logs, recording, screenshots, share and delete', () => {
