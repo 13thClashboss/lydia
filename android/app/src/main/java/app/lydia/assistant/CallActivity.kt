@@ -19,6 +19,8 @@ class CallActivity : MainActivity() {
     companion object {
         @Volatile var current: CallActivity? = null
             private set
+
+        @JvmStatic
         fun intent(context: Context, engine: String) = Intent(context, CallActivity::class.java)
             .putExtra("engine", engine)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
