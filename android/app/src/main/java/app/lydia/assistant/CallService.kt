@@ -226,9 +226,12 @@ class CallService : Service() {
     private fun buildNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm != null) ensureChannel(nm)
+        // Return to the call's own task when CallActivity is alive (the
+        // merged main-branch call UI); the launcher task is a different
+        // WebView and would not show the live call.
         val openIntent = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java).apply {
+            CallActivity.current?.intent ?: Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,

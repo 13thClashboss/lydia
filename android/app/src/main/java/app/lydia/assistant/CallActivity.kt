@@ -1,21 +1,20 @@
 package app.lydia.assistant
 
 import android.Manifest
-import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
-import android.os.IBinder
 import android.view.WindowManager
-import androidx.core.app.NotificationCompat
 import com.getcapacitor.CapConfig
 
 /** The call WebView has its own task. Removing the launcher task must not
- * destroy the WebSocket, the speech recognizer or the transcript. */
+ * destroy the WebSocket, the speech recognizer or the transcript.
+ * The foreground service is CallService in CallService.kt (with the
+ * LydiaCall plugin); beginService() starts it with no action, which it
+ * treats as ACTION_START. */
 class CallActivity : MainActivity() {
     companion object {
         @Volatile var current: CallActivity? = null
@@ -109,31 +108,5 @@ class CallActivity : MainActivity() {
             stopService(Intent(this, CallService::class.java))
         }
         super.onDestroy()
-    }
-}
-
-class CallService : Service() {
-    override fun onBind(intent: Intent?): IBinder? = null
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val owner = CallActivity.current
-        if (intent?.action == "hangup" || owner == null) {
-            owner?.hangUp()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        val id = "lydia-calls"
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(id, "Voice calls", NotificationManager.IMPORTANCE_LOW))
-        val pending = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val open = PendingIntent.getActivity(this, 870, owner.intent, pending)
-        val stop = PendingIntent.getService(this, 871, Intent(this, CallService::class.java).setAction("hangup"), pending)
-        val notification = NotificationCompat.Builder(this, id)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Lydia call in progress").setContentText("Tap to return to the call")
-            .setOngoing(true).setUsesChronometer(true).setOnlyAlertOnce(true)
-            .setContentIntent(open).addAction(0, "Hang up", stop).build()
-        if (Build.VERSION.SDK_INT >= 30) startForeground(4716, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        else startForeground(4716, notification)
-        return START_NOT_STICKY
     }
 }
