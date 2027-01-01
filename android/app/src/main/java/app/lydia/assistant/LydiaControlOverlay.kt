@@ -27,6 +27,11 @@ import android.view.WindowManager
  * Control mode session (wake word, power-button assist, or a live call) and
  * removed when it ends. Requires the "draw over other apps" permission;
  * without it the call still works and only the glow is skipped.
+ *
+ * Performance: paints, gradients, the sweep matrix and the rect are created
+ * once (or when the view size changes) and reused every frame. Redrawing the
+ * full-screen overlay is the expensive part, so it runs at 20 fps — plenty
+ * for a slow glow — and stops when the window is hidden.
  */
 object ControlOverlay {
     private var glow: GlowView? = null
@@ -93,6 +98,11 @@ private class GlowView(context: Context) : View(context) {
     private val handler = Handler(Looper.getMainLooper())
     private var running = false
 
+    private val density = resources.displayMetrics.density
+    private val corner = 34f * density
+    // Hug the screen edge closely so the glow sits right at the border.
+    private val inset = 3f * density
+
     // Blue -> cyan -> indigo -> violet -> orchid, then back to blue so the
     // sweep is seamless all the way around the screen.
     private val sweepColors = intArrayOf(
@@ -110,14 +120,46 @@ private class GlowView(context: Context) : View(context) {
         Color.parseColor("#C9A6FF"),
         Color.parseColor("#BFE3FF"),
     )
+    private val sheenColors = intArrayOf(
+        Color.argb(210, 255, 255, 255),
+        Color.argb(70, 210, 230, 255),
+        Color.argb(0, 255, 255, 255),
+        Color.argb(50, 200, 190, 255),
+    )
+    private val sheenStops = floatArrayOf(0f, 0.25f, 0.6f, 1f)
+    private val widths = floatArrayOf(84f * density, 60f * density, 42f * density, 28f * density, 18f * density)
+    private val alphas = intArrayOf(18, 34, 58, 96, 150)
+
+    private val sweepPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 5.5f * density
+    }
+    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f * density
+    }
+    private val sweepMatrix = Matrix()
+    private val rect = RectF()
+
+    private var sweep: SweepGradient? = null
+    private var rim: LinearGradient? = null
+    private var sheen: LinearGradient? = null
+    private var cachedW = 0f
+    private var cachedH = 0f
 
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
-            phase = (phase + 0.8f) % 360f
-            pulse = (pulse + 0.06f) % (Math.PI * 2.0).toFloat()
+            if (!isShown) {
+                handler.postDelayed(this, 250L)
+                return
+            }
+            // 50 ms = 20 fps: still smooth for a slow glow, less GPU work.
+            phase = (phase + 1.2f) % 360f
+            pulse = (pulse + 0.09f) % (Math.PI * 2.0).toFloat()
             invalidate()
-            handler.postDelayed(this, 33L)
+            handler.postDelayed(this, 50L)
         }
     }
 
@@ -137,58 +179,37 @@ private class GlowView(context: Context) : View(context) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val d = resources.displayMetrics.density
-        val corner = 34f * d
-        // Hug the screen edge closely so the glow sits right at the border.
-        val inset = 3f * d
-        val rect = RectF(inset, inset, w - inset, h - inset)
+
+        // Gradients depend only on view size; build once and reuse.
+        if (w != cachedW || h != cachedH || sweep == null) {
+            cachedW = w
+            cachedH = h
+            rect.set(inset, inset, w - inset, h - inset)
+            sweep = SweepGradient(w / 2f, h / 2f, sweepColors, sweepStops)
+            sweepPaint.shader = sweep
+            rim = LinearGradient(0f, 0f, w, h, rimColors, null, Shader.TileMode.CLAMP)
+            rimPaint.shader = rim
+            sheen = LinearGradient(0f, 0f, 0f, h, sheenColors, sheenStops, Shader.TileMode.CLAMP)
+            sheenPaint.shader = sheen
+        }
 
         // Slowly rotating blue/purple sweep = every edge blends into the next.
-        val sweep = SweepGradient(w / 2f, h / 2f, sweepColors, sweepStops)
-        sweep.setLocalMatrix(Matrix().apply { postRotate(phase, w / 2f, h / 2f) })
+        sweepMatrix.setRotate(phase, w / 2f, h / 2f)
+        sweep?.setLocalMatrix(sweepMatrix)
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            shader = sweep
-        }
-        // Soft outer halo, wide at the edge and fading inward.
-        val widths = floatArrayOf(84f * d, 60f * d, 42f * d, 28f * d, 18f * d)
-        val alphas = intArrayOf(18, 34, 58, 96, 150)
         val breathe = 0.88f + 0.12f * ((Math.sin(pulse.toDouble()) + 1.0) / 2.0).toFloat()
+        // Soft outer halo, wide at the edge and fading inward.
         for (i in widths.indices) {
-            paint.strokeWidth = widths[i]
-            paint.alpha = (alphas[i] * breathe).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(rect, corner, corner, paint)
+            sweepPaint.strokeWidth = widths[i]
+            sweepPaint.alpha = (alphas[i] * breathe).toInt().coerceIn(0, 255)
+            canvas.drawRoundRect(rect, corner, corner, sweepPaint)
         }
 
         // Bright glass rim: a thin white-blue-violet highlight on the edge.
-        val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 5.5f * d
-            shader = LinearGradient(
-                0f, 0f, w, h,
-                rimColors, null, Shader.TileMode.CLAMP,
-            )
-            alpha = (225 * breathe).toInt().coerceIn(0, 255)
-        }
-        canvas.drawRoundRect(rect, corner, corner, rim)
+        rimPaint.alpha = (225 * breathe).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(rect, corner, corner, rimPaint)
 
         // Glossy top-light sheen across the rim (strongest at the top edge).
-        val sheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2.5f * d
-            shader = LinearGradient(
-                0f, 0f, 0f, h,
-                intArrayOf(
-                    Color.argb(210, 255, 255, 255),
-                    Color.argb(70, 210, 230, 255),
-                    Color.argb(0, 255, 255, 255),
-                    Color.argb(50, 200, 190, 255),
-                ),
-                floatArrayOf(0f, 0.25f, 0.6f, 1f),
-                Shader.TileMode.CLAMP,
-            )
-        }
-        canvas.drawRoundRect(rect, corner, corner, sheen)
+        canvas.drawRoundRect(rect, corner, corner, sheenPaint)
     }
 }

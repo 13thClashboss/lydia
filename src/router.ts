@@ -137,6 +137,19 @@ export function isCompoundPhoneTask(raw: string): boolean {
   )
     return false;
 
+  // Acting inside a named app / its marketplace screen: "search cars on
+  // facebook marketplace", "look up cars on marketplace", "check
+  // messages in whatsapp". A bare open ("open facebook") or open-and-play
+  // ("open spotify and play") has no in-app verb and stays on the instant
+  // parser. Web/browser asks and questions were already excluded above.
+  if (
+    /\b(?:facebook|messenger|marketplace|instagram|whatsapp|tiktok|snapchat|amazon|youtube|gmail|outlook|reddit|linkedin|play\s+store|settings)\b/i.test(
+      t,
+    ) &&
+    new RegExp(`\\b${IN_APP_VERB}\\b`, 'i').test(t)
+  )
+    return true;
+
   // "Control my phone and <task>" / "use my phone to <task>": explicit
   // phone control plus a substantive task after it. The lookahead
   // keeps "use my phone number …" out; a bare "control my phone?"

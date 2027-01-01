@@ -7,6 +7,8 @@ import { browseToolPrompt } from './browserAgent';
 import { speechQueue } from './voiceFlow';
 import { extractPhoneCalls, runPhoneAgentLoop } from './phone/agentLoop';
 import { hasPhoneControl } from './phone/native';
+import { PHONE_LOOP_SYSTEM } from './phone/prompt';
+import { isCompoundPhoneTask } from './router';
 
 export const toolsPrompt = () => hasDeviceControl() ? `${deviceToolPrompt()}
 ${browseToolPrompt()}
@@ -95,6 +97,42 @@ export async function runAgent(req: Request) {
     return 'Action completed. Request a fresh screen if needed.';
   };
 
+  // Multi-step in-app task ("open facebook marketplace and lookup cars"):
+  // run the phone loop straight away. Letting the chat model plan first made
+  // it emit one basic device tool (open_app) and stop, mixing the two loops.
+  if (hasPhoneControl() && hasDeviceControl() && isCompoundPhoneTask(original)) {
+    const phoneResult = await runPhoneAgentLoop({
+      goal: original,
+      askModel: async (prompt) =>
+        (
+          await chatWithFallback(
+            req.settings,
+            PHONE_LOOP_SYSTEM,
+            [{ role: 'user', content: prompt }],
+            () => {},
+            () => {},
+            req.signal,
+            { preferCloud: true },
+          )
+        ).text,
+      confirm: async (prompt) => !document.hidden && window.confirm(prompt),
+      signal: req.signal,
+    });
+    const text =
+      visibleAnswer(phoneResult.text) ||
+      (phoneResult.status === 'done'
+        ? 'Done.'
+        : `Phone control stopped (${phoneResult.status}) after ${phoneResult.steps} steps.`);
+    req.show(text);
+    return {
+      text,
+      laneLabel: 'Phone control',
+      usedFallback: false,
+      answeredBy: 'cloud' as const,
+      saved,
+    };
+  }
+
   for (let step = 0; step < 8; step++) {
     req.signal.throwIfAborted();
     let streamed = '';
@@ -152,19 +190,23 @@ export async function runAgent(req: Request) {
         results.push('Failed: ' + (e.message ?? 'Action unavailable.'));
       }
     };
-    for (const [name,value] of special) await invoke(name + value + step, () => inspect(name, value));
-    for (const c of device.calls) {
-      const prompt = c.confirmPrompt || 'Proceed with this action?';
-      if (c.needsConfirm && req.pending) {
-        req.pending(c.command, prompt);
-        return finish([clean, prompt].filter(Boolean).join(' '));
+    // A reply that carries a phone marker belongs to the phone loop alone:
+    // never also run generic device/browse/screen tools from the same reply.
+    if (phone.calls.length === 0) {
+      for (const [name,value] of special) await invoke(name + value + step, () => inspect(name, value));
+      for (const c of device.calls) {
+        const prompt = c.confirmPrompt || 'Proceed with this action?';
+        if (c.needsConfirm && req.pending) {
+          req.pending(c.command, prompt);
+          return finish([clean, prompt].filter(Boolean).join(' '));
+        }
+        await invoke(JSON.stringify(c.command), async () => {
+          if (c.needsConfirm && !approve(prompt)) return 'Cancelled.';
+          const output = await executeDeviceCommand(c.command);
+          if (step === 0 && count === 1 && !c.needsConfirm && c.command.kind !== 'listApps') learned = [c.command];
+          return output;
+        });
       }
-      await invoke(JSON.stringify(c.command), async () => {
-        if (c.needsConfirm && !approve(prompt)) return 'Cancelled.';
-        const output = await executeDeviceCommand(c.command);
-        if (step === 0 && count === 1 && !c.needsConfirm && c.command.kind !== 'listApps') learned = [c.command];
-        return output;
-      });
     }
     if (phone.calls.length > 0) {
       if (phoneLoopRan) {
@@ -178,7 +220,7 @@ export async function runAgent(req: Request) {
               (
                 await chatWithFallback(
                   req.settings,
-                  req.system,
+                  PHONE_LOOP_SYSTEM,
                   [{ role: 'user', content: prompt }],
                   () => {},
                   () => {},
@@ -197,7 +239,7 @@ export async function runAgent(req: Request) {
         }
       }
     }
-    for (const action of browse.calls) await invoke(JSON.stringify(action) + step, async () => {
+    if (phone.calls.length === 0) for (const action of browse.calls) await invoke(JSON.stringify(action) + step, async () => {
       if (!browserApproved && !approve("Allow Lydia to navigate and share page content with the configured models for this request?")) return "Cancelled.";
       browserApproved = true;
       if (action.action === 'click' || action.action === 'type') {
