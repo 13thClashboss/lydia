@@ -117,11 +117,12 @@ class AssistantSessionService : VoiceInteractionSessionService() {
 class AssistantSession(context: Context) : VoiceInteractionSession(context) {
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        val locked = context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
+        // Control mode: every voice invocation (wake word, power-button
+        // hold / default assistant) opens the always-listening call with
+        // the edge glow, so follow-ups need no wake word again.
         val target = when {
             CallActivity.current != null -> CallActivity.current!!.intent
-            locked || args?.getBoolean("wake") == true -> CallActivity.intent(context, "local")
-            else -> Intent(context, VoicePanelActivity::class.java)
+            else -> CallActivity.intent(context, "local")
         }
         try {
             startAssistantActivity(target)
