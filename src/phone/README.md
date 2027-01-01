@@ -15,8 +15,19 @@ switch. Shizuku virtual display is a detected-but-not-wired scaffold
   withheld), verify fingerprint.
 - `messaging.ts` — contacts resolution (ambiguous = ask, never guess),
   draft approval wait (overlay / in-app / voice readback race).
+- `loopHardening.ts` — budgets (30 actions / 180 s default), empty-tree
+  detection for vision fallback, dialog detection (permission, update,
+  popup/ad, login wall), the stuck-recovery ladder (wait → vision →
+  re-read → scroll → back → ask), screen-size estimate, and the task
+  checkpoint store.
+- `vision.ts` — vision planner for the loop: reads saved settings and
+  asks the Gemini chat lane for the next step with a screenshot attached
+  (undefined when no Gemini key is set).
 - `agentLoop.ts` — `runPhoneAgentLoop`, `phoneToolPrompt()`,
-  `extractPhoneCalls` / `stripPhoneMarkers` for streaming.
+  `extractPhoneCalls` / `stripPhoneMarkers` for streaming. Actions:
+  click, doubleClick, longClick, tapAt, swipe, type, clearText,
+  pressEnter, scroll, back, home, recents, vision, openApp, wait,
+  snapshot, draft, sendDraft, askUser, manual, done, fail.
 - `PhoneControlSettings.tsx` — self-contained settings section.
 - Native: `PhoneControlPlugin.kt`, `PhoneTaskService.kt` (task state,
   draft store, controller, foreground service), `TaskOverlay.kt`
@@ -79,6 +90,26 @@ const result = await runPhoneAgentLoop({
   automation until turned off in Settings.
 - Contacts resolution returns scored candidates; near-ties between
   different people are `ambiguous` and must be user-chosen.
+
+## Loop hardening (SkyDive-style)
+
+- Budget: 30 actions / 180 s per task by default (`maxActions`, `maxMs`).
+- Vision fallback: when the tree is empty/useless or the model emits
+  `action=vision`, the loop sends a screenshot (with image size and an
+  estimated screen size for `tapAt` mapping) to the vision planner.
+  `vision.ts` uses the Gemini chat lane when a Gemini key is saved; it
+  reads settings itself, so every entry point gets the same fallback.
+  Without a vision model the loop stays tree-only. An explicit
+  `askModelVision` option overrides the default planner.
+- Dialogs: ad/rate popups and update prompts with a Later/Not now
+  button are dismissed deterministically; permission prompts are tapped
+  only when the goal asks for that access (still confirm-tier) — else
+  the loop hands over; login walls hand over (passwords stay manual).
+- Recovery: an unverified step or a repeated dead action runs a
+  different strategy each time (wait, vision, re-read, scroll, back)
+  and hands over before looping forever.
+- Checkpoint: progress is saved after each step (`lydia.phone.checkpoint.v1`)
+  and cleared on terminal states; pass `resumeFrom` to continue.
 
 ## Honest limits
 
