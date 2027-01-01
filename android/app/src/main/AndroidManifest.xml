@@ -58,7 +58,7 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
             android:taskAffinity="app.lydia.assistant.voicepanel" android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize" android:excludeFromRecents="true" android:exported="false" />
-        <activity android:name=".CallActivity" android:theme="@style/AppTheme.Transparent"
+        <activity android:name=".CallActivity" android:theme="@style/AppTheme.Call"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
             android:taskAffinity="app.lydia.assistant.call" android:launchMode="singleTask"
             android:excludeFromRecents="true" android:exported="false" />

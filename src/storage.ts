@@ -150,7 +150,40 @@ export const loadChats = (): Chat[] => {
   const chats = load<unknown>(KEYS.chats, () => []);
   return Array.isArray(chats) ? (chats as Chat[]) : [];
 };
-export const saveChats = (c: Chat[]) => save(KEYS.chats, c);
+
+// Streaming replies patch the chat many times a second. Writing the whole
+// chat list to localStorage on every patch stalls the main thread as the
+// history grows, so the UI uses a short trailing debounce and flushes on
+// page hide / app pause.
+let chatsTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingChats: Chat[] | null = null;
+
+export const saveChats = (c: Chat[]) => {
+  pendingChats = null;
+  if (chatsTimer) {
+    clearTimeout(chatsTimer);
+    chatsTimer = null;
+  }
+  save(KEYS.chats, c);
+};
+
+export function saveChatsDebounced(c: Chat[]) {
+  pendingChats = c;
+  if (chatsTimer) return;
+  chatsTimer = setTimeout(flushChatsSave, 400);
+}
+
+export function flushChatsSave() {
+  if (chatsTimer) {
+    clearTimeout(chatsTimer);
+    chatsTimer = null;
+  }
+  if (pendingChats) {
+    const c = pendingChats;
+    pendingChats = null;
+    save(KEYS.chats, c);
+  }
+}
 
 export const loadMemories = (): Memory[] => {
   const memories = load<unknown>(KEYS.memories, () => []);
@@ -166,5 +199,10 @@ export const loadMemories = (): Memory[] => {
 export const saveMemories = (m: Memory[]) => save(KEYS.memories, m);
 
 export function wipeAll() {
+  pendingChats = null;
+  if (chatsTimer) {
+    clearTimeout(chatsTimer);
+    chatsTimer = null;
+  }
   Object.values(KEYS).forEach((k) => localStorage.removeItem(k));
 }
