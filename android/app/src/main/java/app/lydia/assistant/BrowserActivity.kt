@@ -349,7 +349,8 @@ class BrowserActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
+            // No databaseEnabled: deprecated in API 35 (WebSQL removed,
+            // setting is a no-op) and a removal candidate at compileSdk 37.
             loadWithOverviewMode = true
             useWideViewPort = true
             builtInZoomControls = true
@@ -359,8 +360,9 @@ class BrowserActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = true
             allowFileAccess = false
             allowContentAccess = false
-            allowFileAccessFromFileURLs = false
-            allowUniversalAccessFromFileURLs = false
+            // No allowFileAccessFromFileURLs/allowUniversalAccessFromFileURLs:
+            // deprecated in API 30, default false at this targetSdk, and
+            // removal candidates at compileSdk 37.
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
         }
@@ -544,7 +546,10 @@ class BrowserActivity : AppCompatActivity() {
             try {
                 val w = webView.width
                 val h = webView.height
-                if (w <= 0 || h <= 0) return@runOnUiThread callback(null, 0, 0)
+                if (w <= 0 || h <= 0) {
+                    callback(null, 0, 0)
+                    return@runOnUiThread
+                }
                 val scale = if (w > 1080) 1080f / w else 1f
                 val bitmap = Bitmap.createBitmap(
                     (w * scale).toInt().coerceAtLeast(1),

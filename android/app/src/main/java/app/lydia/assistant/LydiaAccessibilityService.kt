@@ -179,7 +179,15 @@ class LydiaAccessibilityService : AccessibilityService() {
         // Never leak password contents, even masked-looking ones.
         json.put("text", if (password) "" else truncate(node.text?.toString()))
         json.put("contentDescription", truncate(node.contentDescription?.toString()))
-        json.put("hint", if (password) "" else truncate(node.hintText?.toString()))
+        // getHintText() is API 26+; guard it so older minSdk builds pass lint.
+        json.put(
+            "hint",
+            if (password || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                ""
+            } else {
+                truncate(node.hintText?.toString())
+            },
+        )
         val actions = JSONArray()
         node.actionList?.forEach { action ->
             actionName(action.id)?.let { actions.put(it) }
@@ -195,7 +203,6 @@ class LydiaAccessibilityService : AccessibilityService() {
         AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> "scrollBackward"
         AccessibilityNodeInfo.ACTION_SET_TEXT -> "setText"
         AccessibilityNodeInfo.ACTION_FOCUS -> "focus"
-        AccessibilityNodeInfo.ACTION_CLEAR_TEXT -> "clearText"
         else -> null
     }
 
@@ -260,9 +267,9 @@ class LydiaAccessibilityService : AccessibilityService() {
                 "clearText" -> {
                     val node = nodeAt(index)
                     if (node.isPassword) throw passwordError()
-                    if (!node.performAction(AccessibilityNodeInfo.ACTION_CLEAR_TEXT) &&
-                        !setText(node, "")
-                    ) {
+                    // There is no ACTION_CLEAR_TEXT constant in the SDK;
+                    // ACTION_SET_TEXT with empty text is the clear operation.
+                    if (!setText(node, "")) {
                         throw AutomationException("ACTION_FAILED", "That field could not be cleared.")
                     }
                     callback("cleared", null)
@@ -450,6 +457,10 @@ class LydiaAccessibilityService : AccessibilityService() {
         detail: String,
         callback: (String?, AutomationException?) -> Unit,
     ) {
+        // GestureDescription/dispatchGesture are API 24+.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            throw AutomationException("UNSUPPORTED", "Gestures need Android 7 or newer.")
+        }
         val path = Path()
         path.moveTo(points.first().first.toFloat(), points.first().second.toFloat())
         points.drop(1).forEach { path.lineTo(it.first.toFloat(), it.second.toFloat()) }
@@ -507,9 +518,12 @@ class LydiaAccessibilityService : AccessibilityService() {
                             result.hardwareBuffer,
                             result.colorSpace,
                         ) ?: throw AutomationException("ACTION_FAILED", "Screenshot came back empty.")
-                        val bitmap = hardware.copy(Bitmap.Config.ARGB_8888, false)
+                        // Bitmap.copy() is a platform type and can return null.
+                        val bitmap: Bitmap? = hardware.copy(Bitmap.Config.ARGB_8888, false)
                         result.hardwareBuffer.close()
-                        val scaled = scaleDown(bitmap, maxDimension.coerceIn(320, 2_560))
+                        val software = bitmap
+                            ?: throw AutomationException("ACTION_FAILED", "Screenshot came back empty.")
+                        val scaled = scaleDown(software, maxDimension.coerceIn(320, 2_560))
                         val out = ByteArrayOutputStream()
                         scaled.compress(
                             Bitmap.CompressFormat.JPEG,

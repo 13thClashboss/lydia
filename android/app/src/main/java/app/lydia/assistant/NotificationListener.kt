@@ -196,7 +196,13 @@ class NotificationListener : NotificationListenerService() {
             "NO_REPLY_ACTION",
             "That notification does not offer a reply action.",
         )
-        val remoteInputs = action.remoteInputs
+        // getRemoteInputs() is a platform type and can return null even
+        // though the action was selected for having reply inputs.
+        val remoteInputs = action.remoteInputs?.takeIf { it.isNotEmpty() }
+            ?: throw AutomationException(
+                "NO_REPLY_ACTION",
+                "That notification does not offer a reply action.",
+            )
         val intent = Intent()
         val results = Bundle()
         remoteInputs.forEach { input -> results.putCharSequence(input.resultKey, text) }

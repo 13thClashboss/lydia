@@ -241,7 +241,7 @@ class AutomationPlugin : Plugin() {
             val result = service.snapshot(call.getInt("maxNodes") ?: 300)
             call.resolve(JSObject.fromJSONObject(result))
         } catch (e: AutomationException) {
-            call.reject(e.message, e.code)
+            call.reject(e.message ?: "Snapshot failed.", e.code)
         } catch (e: Exception) {
             call.reject(e.message ?: "Snapshot failed.", "ACTION_FAILED")
         }
@@ -267,7 +267,7 @@ class AutomationPlugin : Plugin() {
             confirmed = call.getBoolean("confirmed") ?: false,
         ) { detail, error ->
             if (error != null) {
-                call.reject(error.message, error.code)
+                call.reject(error.message ?: "Action failed.", error.code)
             } else {
                 call.resolve(JSObject().put("ok", true).put("action", action).put("detail", detail ?: ""))
             }
@@ -282,7 +282,7 @@ class AutomationPlugin : Plugin() {
             maxDimension = call.getInt("maxDimension") ?: 1280,
         ) { result, error ->
             when {
-                error != null -> call.reject(error.message, error.code)
+                error != null -> call.reject(error.message ?: "Screenshot failed.", error.code)
                 result != null -> runCatching { call.resolve(JSObject.fromJSONObject(result)) }
                     .onFailure { call.reject("Screenshot failed.", "ACTION_FAILED") }
                 else -> call.reject("Screenshot failed.", "ACTION_FAILED")
@@ -334,7 +334,7 @@ class AutomationPlugin : Plugin() {
             listener.reply(key, text)
             call.resolve(JSObject().put("ok", true))
         } catch (e: AutomationException) {
-            call.reject(e.message, e.code)
+            call.reject(e.message ?: "Reply failed.", e.code)
         }
     }
 

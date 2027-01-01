@@ -1,5 +1,7 @@
 package app.lydia.assistant
 
+import android.app.assist.AssistContent
+import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -125,9 +127,19 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context) {
         launchApp()
     }
 
+    // The single-arg onHandleAssist(Bundle) was removed from the SDK;
+    // this 3-arg form (deprecated in API 29 in favour of AssistState)
+    // still exists in the stub and the framework forwards AssistState
+    // to it on API 29+, so it covers minSdk 26 and up. onShow above
+    // normally launches first; the `launched` flag dedupes.
     @Deprecated("Deprecated in Java")
-    override fun onHandleAssist(data: Bundle?) {
-        super.onHandleAssist(data)
+    @Suppress("DEPRECATION")
+    override fun onHandleAssist(
+        data: Bundle?,
+        structure: AssistStructure?,
+        content: AssistContent?,
+    ) {
+        super.onHandleAssist(data, structure, content)
         launchApp()
     }
 
