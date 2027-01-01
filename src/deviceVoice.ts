@@ -1,4 +1,5 @@
-import { cleanDictation } from './voiceFlow';
+import { cleanDictation, cleanupTranscript } from './voiceFlow';
+import { refreshWhisperReady, startWhisperRecognition, whisperReadySync } from './whisper';
 /**
  * Free on-device voice: system text-to-speech, system speech recognition,
  * and a cache for Gemini voice previews so re-testing a voice costs no quota.
@@ -161,58 +162,9 @@ export function stopDeviceSpeech() {
 
 /* ---------------- Transcript cleanup (Wispr-style voice-in) ---------------- */
 
-/**
- * Clean a raw recognizer transcript the way Wispr Flow does by default:
- * filler words dropped, spacing around punctuation fixed, sentences
- * capitalized, "i" -> "I", spoken punctuation at the end ("... period",
- * "... question mark", "new line") turned into the real thing, and a
- * final transcript gets its closing period. Partials (final=false) get
- * everything except the closing period, so live text doesn't gain and
- * lose a "." as you keep talking.
- */
-export function cleanupTranscript(raw: string, final = false): string {
-  let text = (raw ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  // Spoken punctuation / line breaks (only where they can't be real words:
-  // at the very end, or standing alone).
-  text = text
-    .replace(/\s+(?:new paragraph)\s*$/i, '\n\n')
-    .replace(/\s+(?:new line)\s*$/i, '\n')
-    .replace(/\s+(?:question mark)\s*$/i, '?')
-    .replace(/\s+(?:exclamation (?:point|mark))\s*$/i, '!')
-    .replace(/\s+(?:full stop|period)\s*$/i, '.')
-    .replace(/\s+(?:comma)\s*$/i, ',');
-  // Filler words.
-  text = text.replace(/(^|\s)(?:um+|uh+|erm+|hmm+)(?=[\s,.!?]|$)/gi, '$1');
-  // Spacing around punctuation + doubled punctuation.
-  text = text
-    .replace(/\s+([,.!?;:])/g, '$1')
-    .replace(/([,.!?;:])([A-Za-z])/g, '$1 $2')
-    .replace(/\.{2,}/g, '…')
-    .replace(/([!?])[!?]+/g, '$1')
-    .replace(/,{2,}/g, ',')
-    .replace(/\s+/g, ' ')
-    .replace(/ ([,.!?;:])/g, '$1')
-    .trim();
-  // "i" and its contractions.
-  text = text
-    .replace(/\bim\b/g, "I'm")
-    .replace(/\bive\b/g, "I've")
-    .replace(/\bi'm\b/g, "I'm")
-    .replace(/\bi've\b/g, "I've")
-    .replace(/\bi'll\b/g, "I'll")
-    .replace(/\bi'd\b/g, "I'd")
-    .replace(/\bi\b/g, 'I');
-  // Capitalize the first letter and after sentence terminators.
-  text = text.replace(/(^|[.!?…]\s+|\n\s*)([a-z])/g, (_m, pre, ch) => pre + ch.toUpperCase());
-  if (final) {
-    // A trailing comma from spoken punctuation reads as a period at the end.
-    text = text.replace(/,$/, '.');
-    const words = text.split(/\s+/).filter(Boolean).length;
-    if (words >= 2 && /[A-Za-z0-9]$/.test(text)) text += '.';
-  }
-  return text.trim();
-}
+// cleanupTranscript lives in voiceFlow.ts so every voice surface (device STT,
+// Whisper, chat dictation, calls, Control mode) shares one Wispr-style pass.
+export { cleanupTranscript } from './voiceFlow';
 
 /* ---------------- Sentence streaming (text/voice sync) ---------------- */
 
@@ -475,7 +427,19 @@ export function startDeviceRecognition(
     typeof optsOrOnError === 'function'
       ? { onError: optsOrOnError, onPartial: partial }
       : optsOrOnError;
-  if (isNative()) return startNativeRecognition(opts);
+  if (isNative()) {
+    // Built-in Whisper voice-in first: on-device, private, Wispr-cleaned.
+    // While the one-time model download is still running (or if it was
+    // deleted), fall back to the system recognizer so voice keeps working.
+    if (whisperReadySync()) {
+      const whisper = startWhisperRecognition(opts);
+      if (whisper) return whisper;
+    } else {
+      // Model may have finished downloading since launch: refresh for next time.
+      void refreshWhisperReady().catch(() => {});
+    }
+    return startNativeRecognition(opts);
+  }
   const Ctor = recognitionCtor();
   if (!Ctor) return null;
   const rec = new Ctor();
