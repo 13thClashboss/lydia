@@ -4,6 +4,7 @@ import { OrbState, Settings } from './types';
 import { CallTurn } from './LiveCall';
 import { chatWithFallback, synthesizeSpeech } from './api';
 import { classifyIntent, prefersCloud } from './router';
+import { executeDeviceCommand, hasDeviceControl, parseDeviceCommand } from './deviceControl';
 import {
   hasDeviceRecognition,
   speakDevice,
@@ -106,6 +107,23 @@ export default function LocalCall({
     setStatus('thinking');
     setPartialAssistant('');
     const s = settingsRef.current;
+    // Jarvis device commands run locally in calls too — no model, instant.
+    // Call/text commands are not run from a call (they need on-screen
+    // confirmation), so those fall through to the brain.
+    const deviceCmd = hasDeviceControl() ? parseDeviceCommand(userText) : null;
+    if (deviceCmd && !deviceCmd.needsConfirm) {
+      let reply: string;
+      try {
+        reply = await executeDeviceCommand(deviceCmd.command);
+      } catch (e: any) {
+        reply = e?.message ?? 'That device command failed.';
+      }
+      if (endedRef.current || generationRef.current !== generation) return;
+      addTurn({ role: 'assistant', text: reply });
+      setStatus('speaking');
+      await speakReply(reply, generation);
+      return;
+    }
     // On-device brain first when it's downloaded — that's the free path.
     let localFirst = s.localFirst;
     if (isNativeApp()) {

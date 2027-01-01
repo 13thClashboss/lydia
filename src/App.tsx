@@ -16,6 +16,14 @@ import {
   transcribeAudio,
 } from './api';
 import { classifyIntent, prefersCloud } from './router';
+import {
+  DeviceCommand,
+  executeDeviceCommand,
+  getPendingSharedText,
+  hasDeviceControl,
+  onSharedText,
+  parseDeviceCommand,
+} from './deviceControl';
 import { speakDevice, startDeviceRecognition, stopDeviceSpeech, unlockSpeech, DeviceRecognition } from './deviceVoice';
 import { useInstallPrompt } from './pwa';
 import { ensureLocalReady, isNativeApp } from './localModel';
@@ -78,6 +86,7 @@ export default function App() {
   const [showChats, setShowChats] = useState(false);
   const [recording, setRecording] = useState(false);
   const [inCall, setInCall] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<{ command: DeviceCommand; prompt: string } | null>(null);
   const [callEngine, setCallEngine] = useState<'gemini' | 'local'>('local');
 
   const abortRef = useRef<AbortController | null>(null);
@@ -167,6 +176,20 @@ export default function App() {
 
   // Voice fallback heads-ups ("Gemini free limit hit — switched to device voice").
   useEffect(() => onVoiceNotice((msg) => setNotice(msg)), []);
+
+  // Share target: text/links shared to Lydia from other apps land in the
+  // composer, ready to send or edit. Never auto-sent.
+  useEffect(() => {
+    if (!hasDeviceControl()) return;
+    const receive = (text: string) => {
+      if (!text.trim()) return;
+      setShowSettings(false);
+      setInput((prev) => (prev.trim() ? `${prev}\n${text}` : text));
+      setNotice('Shared text added below — send it when ready.');
+    };
+    getPendingSharedText().then(receive).catch(() => {});
+    return onSharedText(receive);
+  }, []);
 
   // Android app: warm up the on-device brain so the first reply is instant.
   useEffect(() => {
@@ -272,6 +295,79 @@ export default function App() {
     async (rawText: string, viaVoice = false) => {
       const text = rawText.trim();
       if (!text || busy) return;
+
+      // Jarvis device commands run locally, instantly, no model/quota —
+      // and work even with no chat provider set up.
+      const appendExchange = (assistantText: string, lane = 'Device control') => {
+        const userMsg: Message = { id: uid(), role: 'user', content: text, ts: Date.now() };
+        const assistantMsg: Message = {
+          id: uid(), role: 'assistant', content: assistantText, ts: Date.now(), lane,
+        };
+        if (activeChatId && chats.some((c) => c.id === activeChatId)) {
+          setChats((prev) =>
+            prev.map((c) =>
+              c.id === activeChatId
+                ? { ...c, messages: [...c.messages, userMsg, assistantMsg], updatedAt: Date.now() }
+                : c,
+            ),
+          );
+        } else {
+          const chat: Chat = {
+            id: uid(), title: text.slice(0, 48),
+            messages: [userMsg, assistantMsg], updatedAt: Date.now(),
+          };
+          setChats((prev) => [chat, ...prev]);
+          setActiveChatId(chat.id);
+        }
+      };
+      const runDeviceCommand = async (command: DeviceCommand) => {
+        stopSpeaking();
+        setInput('');
+        let reply: string;
+        try {
+          reply = await executeDeviceCommand(command);
+        } catch (e: any) {
+          reply = e?.message ?? 'That device command failed.';
+        }
+        appendExchange(reply);
+        const s = settingsRef.current;
+        if (s.replyStyle === 'always' || (viaVoice && s.replyStyle !== 'never')) {
+          await speak(reply);
+        }
+      };
+      // A pending call/text confirmation: yes runs it, no cancels, anything
+      // else replaces it and falls through as a fresh message.
+      if (pendingConfirm) {
+        if (/^(yes|yeah|yep|do it|confirm|ok|okay|sure)[.!]?$/i.test(text)) {
+          const { command } = pendingConfirm;
+          setPendingConfirm(null);
+          await runDeviceCommand(command);
+          return;
+        }
+        if (/^(no|nope|cancel|never ?mind|stop)[.!]?$/i.test(text)) {
+          setPendingConfirm(null);
+          setInput('');
+          appendExchange('Cancelled — nothing sent.');
+          return;
+        }
+        setPendingConfirm(null);
+      }
+      const deviceCmd = hasDeviceControl() ? parseDeviceCommand(text) : null;
+      if (deviceCmd) {
+        if (deviceCmd.needsConfirm) {
+          setPendingConfirm({ command: deviceCmd.command, prompt: deviceCmd.confirmPrompt ?? 'Do it?' });
+          setInput('');
+          appendExchange(deviceCmd.confirmPrompt ?? 'Do it?');
+          const s = settingsRef.current;
+          if (s.replyStyle === 'always' || (viaVoice && s.replyStyle !== 'never')) {
+            await speak(deviceCmd.confirmPrompt ?? 'Do it?');
+          }
+          return;
+        }
+        await runDeviceCommand(deviceCmd.command);
+        return;
+      }
+
       const isImageAsk =
         settingsRef.current.smartRouting !== false &&
         classifyIntent(text, viaVoice).intent === 'image';
@@ -437,7 +533,7 @@ export default function App() {
         }
       }
     },
-    [activeChatId, busy, chats, speak, stopSpeaking],
+    [activeChatId, busy, chats, pendingConfirm, speak, stopSpeaking],
   );
 
   /* ---------- Voice input ---------- */
@@ -820,6 +916,24 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {pendingConfirm && (
+        <div className="mx-4 mb-2 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-amber-100 text-sm px-4 py-3 fade-up flex items-center gap-3">
+          <span className="flex-1">{pendingConfirm.prompt}</span>
+          <button
+            className="shrink-0 rounded-full bg-blue-600 hover:bg-blue-500 text-white font-semibold px-4 py-2"
+            onClick={() => send('yes')}
+          >
+            Yes
+          </button>
+          <button
+            className="shrink-0 rounded-full border border-amber-300/50 px-4 py-2 font-semibold"
+            onClick={() => send('no')}
+          >
+            No
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div className="mx-4 mb-2 rounded-2xl bg-blue-500/15 border border-blue-400/30 text-sky-100 text-sm px-4 py-2.5 fade-up">

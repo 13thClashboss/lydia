@@ -75,6 +75,15 @@ import {
   speakLocalDetailed,
   stopLocalSpeech,
 } from './localTts';
+import {
+  DEVICE_COMMAND_EXAMPLES,
+  DeviceCapabilities,
+  InstalledApp,
+  executeDeviceCommand,
+  getDeviceCapabilities,
+  hasDeviceControl,
+  listInstalledApps,
+} from './deviceControl';
 
 const inputCls =
   'w-full rounded-xl bg-night-900 border border-blue-500/25 px-3 py-2.5 text-[15px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-400/70';
@@ -209,7 +218,7 @@ class TabErrorBoundary extends Component<
 
 /* ---------------- Settings ---------------- */
 
-export type SettingsTab = 'providers' | 'local' | 'roles' | 'character' | 'memory' | 'data';
+export type SettingsTab = 'providers' | 'local' | 'roles' | 'device' | 'character' | 'memory' | 'data';
 type Tab = SettingsTab;
 
 export function SettingsScreen({
@@ -236,6 +245,7 @@ export function SettingsScreen({
     { id: 'providers', label: 'Providers', icon: <PlugIcon size={15} /> },
     { id: 'local', label: 'On-device model', icon: <CpuIcon size={15} /> },
     { id: 'roles', label: 'Models & Voice', icon: <SlidersIcon size={15} /> },
+    { id: 'device', label: 'Device control', icon: <SmartphoneIcon size={15} /> },
     { id: 'character', label: 'Character', icon: <UserIcon size={15} /> },
     { id: 'memory', label: 'Memory', icon: <BrainIcon size={15} /> },
     { id: 'data', label: 'Your Data', icon: <DatabaseIcon size={15} /> },
@@ -275,6 +285,7 @@ export function SettingsScreen({
             {tab === 'providers' && <ProvidersTab settings={settings} onChange={onChange} />}
             {tab === 'local' && <LocalModelTab settings={settings} onChange={onChange} />}
             {tab === 'roles' && <RolesTab settings={settings} onChange={onChange} />}
+            {tab === 'device' && <DeviceControlTab />}
             {tab === 'character' && <CharacterTab settings={settings} onChange={onChange} />}
             {tab === 'memory' && <MemoryTab memories={memories} onMemories={onMemories} />}
             {tab === 'data' && (
@@ -2782,6 +2793,181 @@ function LocalModelTab({
         questions, and okay at small code snippets. For heavy coding or deep reasoning,
         the cloud backup lanes still win — that's why both exist.
       </p>
+    </div>
+  );
+}
+
+/* ---------------- Device control (Jarvis tools) ---------------- */
+
+function DeviceControlTab() {
+  const toast = useToast();
+  const native = hasDeviceControl();
+  const [caps, setCaps] = useState<DeviceCapabilities | null>(null);
+  const [apps, setApps] = useState<InstalledApp[]>([]);
+  const [showApps, setShowApps] = useState(false);
+  const [appFilter, setAppFilter] = useState('');
+
+  const refresh = useCallback(async () => {
+    setCaps(await getDeviceCapabilities());
+  }, []);
+
+  useEffect(() => {
+    if (!native) return;
+    refresh();
+    listInstalledApps().then(setApps);
+  }, [native, refresh]);
+
+  const run = async (label: string, fn: () => Promise<string>) => {
+    try {
+      toast(await fn());
+    } catch (e: any) {
+      toast(e?.message ?? `${label} failed.`);
+    }
+    refresh();
+  };
+
+  if (!native) {
+    return (
+      <div className="space-y-4">
+        <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+          <h3 className="font-bold flex items-center gap-2">
+            <SmartphoneIcon size={18} className="text-sky-300" /> Control your phone by asking
+          </h3>
+          <p className={hintCls}>
+            In the Android app, Lydia can open apps, control music and volume, toggle the
+            flashlight, set timers and alarms, and open Settings panels — instantly, on
+            the phone, with no model call and no quota. Calls and texts ask first and open
+            your dialer/messages app for you to confirm.
+          </p>
+          <p className={hintCls}>
+            You're using the web version right now, and browsers can't control the phone.
+            Install the Android app to unlock this.
+          </p>
+          <ul className="space-y-1.5">
+            {DEVICE_COMMAND_EXAMPLES.map((ex) => (
+              <li key={ex} className="rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200">
+                "{ex}"
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+    );
+  }
+
+  const filteredApps = apps.filter((a) =>
+    a.label.toLowerCase().includes(appFilter.trim().toLowerCase()),
+  );
+
+  return (
+    <div className="space-y-4">
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold flex items-center gap-2">
+          <SmartphoneIcon size={18} className="text-sky-300" /> Control your phone by asking
+        </h3>
+        <p className={hintCls}>
+          Say or type these in chat or a local call — they run instantly on the phone, no
+          model call, no quota, works offline. Anything that isn't a clear command still
+          goes to the brain as normal chat.
+        </p>
+        <ul className="space-y-1.5">
+          {DEVICE_COMMAND_EXAMPLES.map((ex) => (
+            <li key={ex} className="rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200">
+              "{ex}"
+            </li>
+          ))}
+        </ul>
+        <p className={hintCls}>
+          Calls and texts always ask first, then open your dialer or messages app
+          pre-filled — you tap call/send yourself. Lydia never calls or sends on her own.
+          You can also share text or links to Lydia from other apps; they land in the
+          chat composer, never auto-sent.
+        </p>
+      </section>
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Try it now</h3>
+        <div className="flex flex-wrap gap-2">
+          <button
+            className={btnGhost}
+            onClick={() => run('Flashlight', () => executeDeviceCommand({ kind: 'flashlight', mode: 'toggle' }))}
+          >
+            Flashlight {caps?.flashlightOn ? 'off' : 'on'}
+          </button>
+          <button
+            className={btnGhost}
+            onClick={() => run('Play/pause', () => executeDeviceCommand({ kind: 'media', action: 'playPause' }))}
+          >
+            Play / pause music
+          </button>
+          <button
+            className={btnGhost}
+            onClick={() => run('Next track', () => executeDeviceCommand({ kind: 'media', action: 'next' }))}
+          >
+            Next song
+          </button>
+          <button
+            className={btnGhost}
+            onClick={() => run('Volume up', () => executeDeviceCommand({ kind: 'media', action: 'volumeUp' }))}
+          >
+            Volume up
+          </button>
+          <button
+            className={btnGhost}
+            onClick={() => run('Volume down', () => executeDeviceCommand({ kind: 'media', action: 'volumeDown' }))}
+          >
+            Volume down
+          </button>
+        </div>
+        {caps && (
+          <p className={hintCls}>
+            {caps.appCount} launchable apps found · volume {caps.volumePercent}% ·
+            flashlight {caps.hasFlashlight ? (caps.flashlightOn ? 'on' : 'off') : 'not available'}
+          </p>
+        )}
+      </section>
+
+      <section className="rounded-2xl bg-night-850 border border-blue-500/20 p-4 space-y-3">
+        <h3 className="font-bold">Permissions</h3>
+        <p className={hintCls}>
+          Device control needs no scary permissions. Timers and alarms go through your
+          clock app for review. Opening apps uses the normal app list. The only
+          permission involved is the standard one that lets Lydia ask the clock app to
+          set a timer or alarm.
+        </p>
+        <button className={btnGhost} onClick={() => setShowApps((v) => !v)}>
+          {showApps ? 'Hide apps Lydia can open' : `Show apps Lydia can open (${apps.length})`}
+        </button>
+        {showApps && (
+          <div className="space-y-2">
+            <input
+              className={inputCls}
+              placeholder="Filter apps…"
+              value={appFilter}
+              onChange={(e) => setAppFilter(e.target.value)}
+            />
+            <ul className="max-h-80 overflow-y-auto space-y-1">
+              {filteredApps.map((a) => (
+                <li key={a.packageName}>
+                  <button
+                    className="w-full text-left rounded-xl bg-night-900 border border-blue-500/15 px-3 py-2 text-sm text-slate-200 hover:bg-blue-500/10"
+                    onClick={() =>
+                      run(`Open ${a.label}`, () =>
+                        executeDeviceCommand({ kind: 'openApp', name: a.label }),
+                      )
+                    }
+                  >
+                    {a.label}
+                  </button>
+                </li>
+              ))}
+              {filteredApps.length === 0 && (
+                <li className={hintCls}>No apps match that filter.</li>
+              )}
+            </ul>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
