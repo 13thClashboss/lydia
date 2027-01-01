@@ -54,6 +54,15 @@ function friendlyError(status: number, body: string, providerName = 'The provide
   return `Request failed (${status}).${detail || ' ' + body.slice(0, 160)}`;
 }
 
+/** Retry-After header as ms (seconds or HTTP-date), capped so a retry stays snappy. */
+function retryAfterMs(res: Response): number | undefined {
+  const raw = res.headers.get('retry-after');
+  if (!raw) return undefined;
+  const secs = Number(raw);
+  const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(raw) - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 3000) : undefined;
+}
+
 /**
  * fetch() that turns network-level failures (no HTTP response at all) into a
  * plain-English explanation instead of a bare "Failed to fetch".
@@ -64,13 +73,15 @@ async function apiFetch(url: string, init: RequestInit, providerName: string): P
   } catch (e: any) {
     if (e?.name === 'AbortError') throw e;
     const localFile = typeof location !== 'undefined' && location.protocol === 'file:';
-    throw new Error(
+    const err: any = new Error(
       `Couldn't reach ${providerName} at all — no answer came back. ` +
         (localFile
           ? 'This copy of the app was opened as a local file, which some providers and browsers block. Opening the hosted/installed version of the app usually fixes this. '
           : '') +
         'Other possible causes: no internet connection, a VPN/firewall/ad-blocker interfering, or (for a local provider) the address being wrong or that program not running.',
     );
+    err.code = 'NETWORK'; // transient: worth one retry before falling back
+    throw err;
   }
 }
 
@@ -121,7 +132,11 @@ async function readSse(
     }
     if (done) break;
   }
-  if (!full.trim()) throw new Error('The provider returned an empty response.');
+  if (!full.trim()) {
+    const err: any = new Error('The provider returned an empty response.');
+    err.code = 'EMPTY'; // transient: worth one retry before falling back
+    throw err;
+  }
   return full;
 }
 
@@ -169,6 +184,7 @@ async function geminiChat(
   if (!res.ok) {
     const err: any = new Error(friendlyError(res.status, await res.text().catch(() => ''), provider.name));
     err.status = res.status;
+    err.retryAfterMs = retryAfterMs(res);
     throw err;
   }
   return readSse(
@@ -209,9 +225,23 @@ async function openAiChat(
   if (!res.ok) {
     const err: any = new Error(friendlyError(res.status, await res.text().catch(() => ''), provider.name));
     err.status = res.status;
+    err.retryAfterMs = retryAfterMs(res);
     throw err;
   }
   return readSse(res, (json) => json?.choices?.[0]?.delta?.content ?? '', onChunk);
+}
+
+/** Why one configured cloud lane did not answer (after its retry, if any). */
+export interface CloudFailure {
+  laneLabel: string;
+  /** HTTP status when the provider answered with an error. */
+  status?: number;
+  /** Short plain-English reason, safe for a one-line label/notice. */
+  reason: string;
+  /** Full friendly error text for detail views. */
+  detail: string;
+  /** Attempts made on this lane (0 = skipped as unconfigured, 2 = retried). */
+  attempts: number;
 }
 
 export interface ChatResult {
@@ -221,6 +251,62 @@ export interface ChatResult {
   usedFallback: boolean;
   /** Which side actually answered — drives the "Routed:" label. */
   answeredBy: 'local' | 'cloud';
+  /**
+   * Every cloud lane that failed before this answer, with why. Present when
+   * a backup lane (or the on-device model) answered after cloud failures —
+   * this is what replaces a bare "cloud unavailable".
+   */
+  cloudFailures?: CloudFailure[];
+}
+
+/** One-line summary of cloud failures, e.g. "Groq: rate limit (429); Gemini: no answer (network)". */
+export function cloudFailureSummary(failures: CloudFailure[]): string {
+  return failures
+    .map((f) => `${f.laneLabel.split(' · ')[0]}: ${f.reason}`)
+    .join('; ');
+}
+
+function shortCloudReason(e: any): string {
+  const status = e?.status as number | undefined;
+  if (status === 429) return 'rate limit (429)';
+  if (status === 401 || status === 403) return `key rejected (${status})`;
+  if (status === 404) return 'model not found (404)';
+  if (status === 400) return 'request rejected (400)';
+  if (status !== undefined && status >= 500) return `server error (${status})`;
+  if (status !== undefined) return `request failed (${status})`;
+  if (e?.code === 'EMPTY') return 'empty reply';
+  if (e?.code === 'NETWORK') return 'no answer (network)';
+  if (e?.code === 'NO_KEY') return 'no API key saved';
+  if (e?.code === 'NO_BASE') return 'no provider address saved';
+  return 'no answer (network)';
+}
+
+/**
+ * Failures a quick retry can plausibly fix: rate limit, server error,
+ * timeout, network drop, empty reply. Auth/model/request errors
+ * (400/401/403/404/…) will fail identically seconds later, so those lanes
+ * are not retried — the next lane gets its turn sooner.
+ */
+function isTransientCloudFailure(e: any): boolean {
+  const status = e?.status as number | undefined;
+  if (status !== undefined) return status === 408 || status === 429 || status >= 500;
+  return true; // no HTTP answer at all: network drop or empty stream
+}
+
+/** Abortable pause between a lane's attempts. */
+function retryPause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason ?? new Error('Stopped'));
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new Error('Stopped'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /* ---------------- Best model per task + lane cooldowns ---------------- */
@@ -265,10 +351,13 @@ export function orderLanesForIntent(lanes: Lane[], intent: Intent): Lane[] {
 
 /**
  * Lanes that just failed hard (429 quota / 401-403 key / 404 model) are
- * skipped for a while instead of being hammered on every agent-loop step.
+ * deprioritized for a while instead of leading every agent-loop step.
  * Keyed by provider+model+key fingerprint, so fixing the key/model in
- * Settings clears it immediately. If every lane is cooling, all are tried
- * anyway — a cooldown must never become a dead end.
+ * Settings clears it immediately. Cooling lanes are moved to the END of
+ * the chain, never dropped: every configured cloud lane is tried (with
+ * its retry) before the on-device model answers a cloud-preferred ask.
+ * Dropping them is how a phone action used to land on the small local
+ * model while a usable cloud lane sat untried.
  */
 const laneCooldowns = new Map<string, number>();
 const laneKey = (provider: Provider, model: string) =>
@@ -282,12 +371,15 @@ function markLaneCooldown(provider: Provider, model: string, status?: number) {
 
 function usableLanes(settings: Settings, lanes: Lane[]): Lane[] {
   const now = Date.now();
-  const warm = lanes.filter((lane) => {
+  const warm: Lane[] = [];
+  const cooling: Lane[] = [];
+  for (const lane of lanes) {
     const provider = settings.providers.find((x) => x.id === lane.providerId);
-    if (!provider) return false;
-    return (laneCooldowns.get(laneKey(provider, lane.model)) ?? 0) <= now;
-  });
-  return warm.length ? warm : lanes;
+    if (!provider) continue;
+    const until = laneCooldowns.get(laneKey(provider, lane.model)) ?? 0;
+    (until <= now ? warm : cooling).push(lane);
+  }
+  return [...warm, ...cooling];
 }
 
 /**
@@ -359,7 +451,12 @@ export interface ChatOptions {
 
 /**
  * Try each lane in the chat fallback chain until one answers.
- * A lane that fails before producing any text falls through to the next.
+ * A lane that fails before producing any text gets one retry on a
+ * transient failure (429/5xx/network/empty), then falls through to the
+ * next lane; ALL configured cloud lanes are tried before the on-device
+ * model answers a cloud-preferred ask. A lane that streamed partial text
+ * is never restarted. Cloud failures ride back on ChatResult.cloudFailures
+ * (and in onLaneSwitch notices) so a local answer can say why.
  * Local and cloud get the identical system prompt (all tools either way);
  * routing only decides who goes first and which configured lane leads.
  */
@@ -402,18 +499,34 @@ export async function chatWithFallback(
     }
     const holdback = new RefusalHoldback(onChunk, actionable);
     let lastError: Error | null = null;
+    const cloudFailures: CloudFailure[] = [];
+    // Any streamed piece from the current attempt — even one still held
+    // back by the refusal check — means a partial answer exists. A retry,
+    // next lane, or local restart would duplicate/garble it, so partial
+    // streams are never restarted; the error surfaces instead.
+    let attemptStreamed = false;
+    const trackedPush = (piece: string) => {
+      if (piece) attemptStreamed = true;
+      holdback.push(piece);
+    };
     // Smart routing: coding / hard / tool-multi-step asks skip the small
     // on-device model and go to the cloud chain first; local is last resort.
     const localFirst = localAvailable && !(preferCloud && lanes.length > 0);
     const tryLocal = async (isFallback: boolean): Promise<ChatResult> => {
+      attemptStreamed = false;
       try {
-        const text = await chatLocal(settings.localTier, system, callTurns, holdback.push, signal);
+        const text = await chatLocal(settings.localTier, system, callTurns, trackedPush, signal);
         if (!text.trim()) throw new Error('The on-device model sent back an empty reply.');
-        return { text, laneLabel: tierLabel(settings.localTier), usedFallback: isFallback, answeredBy: 'local' };
+        return {
+          text, laneLabel: tierLabel(settings.localTier), usedFallback: isFallback,
+          answeredBy: 'local',
+          ...(cloudFailures.length ? { cloudFailures: [...cloudFailures] } : {}),
+        };
       } catch (e: any) {
         if (signal.aborted) throw e;
         const err: any = e instanceof Error ? e : new Error(String(e));
-        if (holdback.emitted) err.partial = true; // partial answer shown; never restart elsewhere
+        if (attemptStreamed || holdback.emitted) err.partial = true;
+        if (cloudFailures.length) err.cloudFailures = [...cloudFailures];
         throw err;
       }
     };
@@ -427,44 +540,116 @@ export async function chatWithFallback(
         if (lanes.length === 0) throw lastError;
         const next = lanes[0];
         const nextProvider = settings.providers.find((p) => p.id === next.providerId);
-        onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model}`);
+        onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model} (on-device failed)`);
       }
     }
+    // Every configured cloud lane gets its turn — and one retry on a
+    // transient failure — before the on-device model is allowed to answer
+    // a cloud-preferred ask. Failures are collected with reasons so the
+    // fallback can say WHY, not just "cloud unavailable".
     for (let i = 0; i < lanes.length; i++) {
       const lane = lanes[i];
       const provider = settings.providers.find((p) => p.id === lane.providerId)!;
       const label = `${provider.name} · ${lane.model}`;
-      if (!cleanKey(provider) && provider.type === 'gemini') {
-        lastError = new Error('No Gemini API key saved yet. Open Settings → Providers and paste your key.');
-        continue;
-      }
-      try {
-        const text =
-          provider.type === 'gemini'
-            ? await geminiChat(provider, lane.model, system, callTurns, holdback.push, signal)
-            : await openAiChat(provider, lane.model, system, callTurns, holdback.push, signal);
-        if (!text.trim()) throw new Error('The model sent back an empty reply.');
-        const result: ChatResult = {
-          text, laneLabel: label,
-          usedFallback: i > 0 || lastError !== null, answeredBy: 'cloud',
-        };
-        return { result, refused: holdback.finish(text) };
-      } catch (e: any) {
-        if (signal.aborted) throw e;
-        lastError = e instanceof Error ? e : new Error(String(e));
-        markLaneCooldown(provider, lane.model, (e as any)?.status);
-        if (holdback.emitted) throw lastError; // partial answer shown; don't restart elsewhere
+      const unconfigured: any =
+        provider.type === 'gemini' && !cleanKey(provider)
+          ? Object.assign(
+              new Error('No Gemini API key saved yet. Open Settings → Providers and paste your key.'),
+              { code: 'NO_KEY' },
+            )
+          : provider.type !== 'gemini' && !cleanBase(provider)
+            ? Object.assign(
+                new Error(`No provider address saved for ${provider.name}. Open Settings → Providers and add its base URL.`),
+                { code: 'NO_BASE' },
+              )
+            : null;
+      if (unconfigured) {
+        lastError = unconfigured;
+        cloudFailures.push({
+          laneLabel: label, reason: shortCloudReason(unconfigured),
+          detail: unconfigured.message, attempts: 0,
+        });
         if (i < lanes.length - 1) {
           const next = lanes[i + 1];
           const nextProvider = settings.providers.find((p) => p.id === next.providerId);
-          onLaneSwitch(`${nextProvider?.name ?? 'backup'} · ${next.model}`);
+          onLaneSwitch(
+            `${nextProvider?.name ?? 'backup'} · ${next.model} (${provider.name}: ${shortCloudReason(unconfigured)})`,
+          );
+        }
+        continue;
+      }
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        attemptStreamed = false;
+        try {
+          const text =
+            provider.type === 'gemini'
+              ? await geminiChat(provider, lane.model, system, callTurns, trackedPush, signal)
+              : await openAiChat(provider, lane.model, system, callTurns, trackedPush, signal);
+          if (!text.trim()) {
+            const err: any = new Error('The model sent back an empty reply.');
+            err.code = 'EMPTY';
+            throw err;
+          }
+          const result: ChatResult = {
+            text, laneLabel: label,
+            usedFallback: i > 0 || cloudFailures.length > 0 || lastError !== null,
+            answeredBy: 'cloud',
+            ...(cloudFailures.length ? { cloudFailures: [...cloudFailures] } : {}),
+          };
+          return { result, refused: holdback.finish(text) };
+        } catch (e: any) {
+          if (signal.aborted) throw e;
+          const err: any = e instanceof Error ? e : new Error(String(e));
+          lastError = err;
+          if (attemptStreamed || holdback.emitted) {
+            // Partial answer already streamed; never restart it elsewhere.
+            err.partial = true;
+            if (cloudFailures.length) err.cloudFailures = [...cloudFailures];
+            throw err;
+          }
+          if (attempt === 1 && isTransientCloudFailure(err)) {
+            onLaneSwitch(`${label} again (${shortCloudReason(err)} — retrying)`);
+            await retryPause(
+              err.retryAfterMs ?? (err.status === 429 ? 1500 : err.status >= 500 ? 800 : 500),
+              signal,
+            );
+            continue;
+          }
+          // Lane exhausted (non-transient, or retry also failed): record
+          // why, cool it down for later steps, move to the next lane.
+          markLaneCooldown(provider, lane.model, err.status);
+          cloudFailures.push({
+            laneLabel: label, status: err.status, reason: shortCloudReason(err),
+            detail: err.message, attempts: attempt,
+          });
+          if (i < lanes.length - 1) {
+            const next = lanes[i + 1];
+            const nextProvider = settings.providers.find((p) => p.id === next.providerId);
+            onLaneSwitch(
+              `${nextProvider?.name ?? 'backup'} · ${next.model} (${provider.name}: ${shortCloudReason(err)})`,
+            );
+          }
+          break; // lane exhausted — next lane's turn
         }
       }
     }
     if (localAvailable && !localFirst) {
-      onLaneSwitch(tierLabel(settings.localTier));
+      onLaneSwitch(
+        cloudFailures.length
+          ? `${tierLabel(settings.localTier)} (cloud failed: ${cloudFailureSummary(cloudFailures)})`
+          : tierLabel(settings.localTier),
+      );
       const result = await tryLocal(true);
       return { result, refused: holdback.finish(result.text) };
+    }
+    if (cloudFailures.length) {
+      const err: any = new Error(
+        `${localFirst ? 'The on-device model and every cloud lane failed' : 'No cloud lane answered'} — ` +
+          `${cloudFailureSummary(cloudFailures)}. Check keys and models in Settings → Providers.`,
+      );
+      err.cloudFailures = [...cloudFailures];
+      err.status = (lastError as any)?.status;
+      throw err;
     }
     throw lastError ?? new Error('Every provider in the fallback chain failed.');
   };
@@ -498,13 +683,27 @@ export async function chatWithFallback(
     // and its text (held back until now) gets flushed by finish() only
     // when not a refusal; flush a second refusal so the user sees an answer.
     if (second.refused) onChunk(second.result.text);
-    return { ...second.result, usedFallback: true };
+    const mergedFailures = [
+      ...(first.result.cloudFailures ?? []),
+      ...(second.result.cloudFailures ?? []),
+    ];
+    return {
+      ...second.result, usedFallback: true,
+      ...(mergedFailures.length ? { cloudFailures: mergedFailures } : {}),
+    };
   } catch (e: any) {
     if (signal.aborted) throw e;
     // Retry infrastructure failed: show the original reply rather than an
     // error replacing an answer the model did give.
     onChunk(first.result.text);
-    return first.result;
+    const mergedFailures = [
+      ...(first.result.cloudFailures ?? []),
+      ...((e?.cloudFailures as CloudFailure[] | undefined) ?? []),
+    ];
+    return {
+      ...first.result,
+      ...(mergedFailures.length ? { cloudFailures: mergedFailures } : {}),
+    };
   }
 }
 

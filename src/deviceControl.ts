@@ -692,37 +692,759 @@ export function deviceToolPrompt(): string {
 [[TOOL:reply_notification key=KEY_FROM_NOTIFICATIONS body=on my way]] (asks the user to confirm first)
 [[TOOL:utility request=open camera]] (utility requests: open camera, battery level, go home, open recents, open quick settings, directions to <place>, create a calendar event called <title>, draft an email to <address>)
 Screen recipes: to tap/type in an app, FIRST open_app it, then screen snapshot, then click/type an index from that snapshot, then snapshot again to see the result — repeat until done. If accessibility is off, the snapshot result tells you exactly what to ask the user to enable; relay that instead of refusing. For questions needing current web info use the browse tools (visible in-app browser); use [[TOOL:search]] only when the user wants results opened in their own browser app.
-Rules: when the user asks for a phone action, emit the matching tool marker instead of explaining or refusing — never claim you cannot control apps, music, or the browser. Never assume Spotify or any music app — use play_music or the user's stated default. Keep your visible reply to one short sentence; the app adds the result. You can use tools over multiple steps: after a tool runs, you get its result back and can call another tool or give your final answer. Figure requests out yourself instead of asking the user or refusing — if you need information (like which apps exist), get it with a tool. Only emit tools needed for the request. Note: restart/replay sends the previous-track key (most players restart the song); exact in-song seeking is not available yet.${def ? ` The user's default music app is ${def} — use it for music requests, never Spotify unless they ask.` : ' No default music app is set yet; if they name one, remember it.'}`;
+Rules: use the exact [[TOOL:…]] marker form only — never <tool_call> wrappers, JSON, or a name prefix. When the user asks for a phone action, emit the matching tool marker instead of explaining or refusing — never claim you cannot control apps, music, or the browser. Never assume Spotify or any music app — use play_music or the user's stated default. Keep your visible reply to one short sentence; the app adds the result. You can use tools over multiple steps: after a tool runs, you get its result back and can call another tool or give your final answer. Figure requests out yourself instead of asking the user or refusing — if you need information (like which apps exist), get it with a tool. Only emit tools needed for the request. Note: restart/replay sends the previous-track key (most players restart the song); exact in-song seeking is not available yet.${def ? ` The user's default music app is ${def} — use it for music requests, never Spotify unless they ask.` : ' No default music app is set yet; if they name one, remember it.'}`;
 }
 export const DEVICE_TOOL_PROMPT = deviceToolPrompt();
 
-// Tolerates what small/local models actually emit: any case, quoted values,
-// "open app" with a space, single brackets. Canonical form stays [[TOOL:…]].
-const TOOL_MARKER = /\[\[?TOOL:([a-zA-Z_ ]+?)((?:\s+[a-zA-Z]+=[^\]]*?)?)\]?\]/gi;
+// Tolerates what small/local models actually emit instead of the canonical
+// [[TOOL:…]] marker: single brackets, bare TOOL:…, wrapper tokens
+// (<|tool_call:start|>, <tool_call>, call:tool_call:start|>, …), a stray
+// "name" prefix before the marker, name=<tool> forms, and JSON tool calls
+// ({"tool":"phone","action":"openApp","name":"Facebook"} and friends).
+// One shared scanner lives here; browserAgent.ts and phone/agentLoop.ts
+// reuse it so every surface recognises, executes, and strips the same
+// variants. Canonical form stays [[TOOL:…]] in the prompts.
 
-const KNOWN_ARG_KEYS = [
-  'name', 'query', 'action', 'percent', 'mode', 'seconds', 'label', 'hour',
-  'minute', 'panel', 'target', 'body', 'index', 'snapshotId', 'text',
-  'direction', 'key', 'url', 'submit', 'request',
-];
+export interface ToolMarkupCall {
+  /** Normalised tool name, e.g. open_app, phone, browse. '' = markup with no usable name (strip only). */
+  name: string;
+  args: Record<string, string>;
+  raw: string;
+  start: number;
+  end: number;
+}
 
-function parseToolArgs(raw: string): Record<string, string> {
+const KNOWN_TOOL_NAMES = new Set([
+  'utility', 'open', 'launch_app', 'play', 'pause', 'next', 'previous',
+  'restart', 'screenshot', 'read_screen', 'open_app', 'open_random_app',
+  'play_music', 'search', 'list_apps', 'open_browser', 'open_app_and_play',
+  'media', 'volume', 'flashlight', 'timer', 'alarm', 'settings', 'screen',
+  'notifications', 'list_notifications', 'reply_notification', 'call',
+  'text', 'phone', 'browse', 'routines', 'routine', 'tap', 'scroll',
+]);
+
+const ARG_KEY_ALIASES: Record<string, string> = {
+  name: 'name', app: 'name', query: 'query', action: 'action',
+  percent: 'percent', mode: 'mode', seconds: 'seconds', label: 'label',
+  hour: 'hour', minute: 'minute', panel: 'panel', target: 'target',
+  body: 'body', index: 'index', snapshotid: 'snapshotId', text: 'text',
+  direction: 'direction', key: 'key', url: 'url', submit: 'submit',
+  request: 'request', recipient: 'recipient', channel: 'channel',
+  draftid: 'draftId', ms: 'ms', id: 'id',
+};
+const ARG_KEY_RE = new RegExp(
+  `\\s+(?:${Object.keys(ARG_KEY_ALIASES).join('|')})\\s*[:=]`,
+  'i',
+);
+// Values that are always one token; everything else may contain spaces and
+// runs until the next known key or the end of the marker.
+const SINGLE_TOKEN_KEYS = new Set([
+  'action', 'percent', 'mode', 'seconds', 'hour', 'minute', 'panel',
+  'index', 'snapshotId', 'direction', 'key', 'url', 'submit', 'ms', 'id',
+  'channel',
+]);
+const FREE_TEXT_KEYS = new Set([
+  'name', 'query', 'target', 'body', 'text', 'recipient', 'label', 'request',
+]);
+
+export function normalizeToolName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^TOOL\s*:\s*/i, '')
+    .replace(/^(?:functions?)[._]/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+}
+
+const canonicalArgKey = (raw: string): string | null =>
+  ARG_KEY_ALIASES[raw.toLowerCase().replace(/[_-]/g, '')] ?? null;
+
+/** Index just past the matching close bracket, or -1 if unterminated. */
+function balancedEnd(text: string, start: number, open: string, close: string): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function unquote(value: string): string {
+  return value
+    .replace(/\\n/g, '\n')
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, "'")
+    .replace(/\\\\/g, '\\');
+}
+
+/**
+ * Parse `key=value` / `key: value` pairs. Splits only on KNOWN keys, so a
+ * body/query containing "x=y" survives. Returns how much of `raw` was
+ * consumed, so bare markers don't swallow trailing prose after a
+ * single-token arg ("TOOL:media action=pause All done.").
+ */
+function parseMarkupArgs(
+  raw: string,
+  bare: boolean,
+): { args: Record<string, string>; consumed: number } {
   const args: Record<string, string> = {};
-  // Split only on KNOWN keys, so a body/query containing "x=y" survives.
-  const re = new RegExp(
-    `(${KNOWN_ARG_KEYS.join('|')})=([\\s\\S]*?)(?=\\s+(?:${KNOWN_ARG_KEYS.join('|')})=|$)`,
-    'gi',
-  );
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw.trim())) !== null) {
-    const key = KNOWN_ARG_KEYS.find((k) => k.toLowerCase() === m![1].toLowerCase()) ?? m[1];
-    args[key] = m[2].trim().replace(/^["']|["']$/g, '').trim();
+  let pos = 0;
+  let consumed = 0;
+  while (pos < raw.length) {
+    const sep = raw.slice(pos).match(/^[\s,;]+/);
+    if (sep) pos += sep[0].length;
+    const keyMatch = raw.slice(pos).match(/^([A-Za-z][A-Za-z0-9_-]*)\s*[:=]\s*/);
+    if (!keyMatch) break;
+    const key = canonicalArgKey(keyMatch[1]);
+    if (!key) break;
+    pos += keyMatch[0].length;
+    const rest = raw.slice(pos);
+    let value: string;
+    let valueEnd: number;
+    const quote = rest[0] === '"' || rest[0] === "'" ? rest[0] : null;
+    if (quote) {
+      let i = 1;
+      while (i < rest.length && rest[i] !== quote) {
+        if (rest[i] === '\\') i += 1;
+        i += 1;
+      }
+      value = unquote(rest.slice(1, i));
+      valueEnd = pos + Math.min(i + 1, rest.length);
+    } else if (rest[0] === '{' || rest[0] === '[') {
+      const end = balancedEnd(rest, 0, rest[0], rest[0] === '{' ? '}' : ']');
+      const slice = end === -1 ? rest : rest.slice(0, end);
+      value = slice.trim();
+      valueEnd = pos + slice.length;
+    } else {
+      const boundary = rest.search(ARG_KEY_RE);
+      const segment = boundary === -1 ? rest : rest.slice(0, boundary);
+      if (SINGLE_TOKEN_KEYS.has(key)) {
+        const token = segment.match(/^[^\s,;\]]+/)?.[0] ?? '';
+        value = token.replace(/[.!?)]+$/, '');
+        valueEnd = pos + value.length;
+      } else {
+        let cut = segment.length;
+        if (bare) {
+          // "name=Facebook. Opening it now." — the sentence after a bare
+          // marker is prose, not part of the value.
+          const sentence = segment.search(/[.!?]\s+(?=[A-Z"“(])/);
+          if (sentence !== -1) cut = sentence;
+        }
+        const trimmed = segment.slice(0, cut).replace(/[\s,;.]+$/, '').replace(/\]+$/, '');
+        value = trimmed.trim();
+        valueEnd = pos + segment.slice(0, cut).replace(/[\s,;.]+$/, '').length;
+      }
+    }
+    args[key] = value;
+    pos = valueEnd;
+    consumed = valueEnd;
+  }
+  return { args, consumed };
+}
+
+/* ---------------- JSON tool calls ---------------- */
+
+function scalarArgs(obj: Record<string, unknown>): Record<string, string> {
+  const args: Record<string, string> = {};
+  for (const [rawKey, value] of Object.entries(obj)) {
+    const key = canonicalArgKey(rawKey);
+    if (!key || value == null) continue;
+    args[key] =
+      typeof value === 'string' ? value
+      : typeof value === 'number' || typeof value === 'boolean' ? String(value)
+      : JSON.stringify(value);
   }
   return args;
 }
 
-const normalizeToolName = (raw: string) =>
-  raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+type Span = { start: number; end: number; raw: string };
+const makeCall = (name: string, args: Record<string, string>, span: Span): ToolMarkupCall =>
+  ({ name, args, ...span });
+
+/**
+ * Interpret a parsed JSON value as tool call(s). Explicit tool/name/
+ * function fields count anywhere; a bare {"action":"openApp","name":…}
+ * only counts when standalone (whole reply / fenced / wrapper-enclosed),
+ * so ordinary JSON answers are never executed.
+ */
+function jsonToCalls(value: unknown, span: Span, standalone: boolean): ToolMarkupCall[] | null {
+  if (Array.isArray(value)) {
+    const calls = value.flatMap((item) => jsonToCalls(item, span, standalone) ?? []);
+    return calls.length ? calls : null;
+  }
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  const list = obj.tool_calls ?? obj.toolCalls;
+  if (Array.isArray(list)) {
+    const calls = list.flatMap((item) => jsonToCalls(item, span, standalone) ?? []);
+    return calls.length ? calls : null;
+  }
+  const nested = obj.tool_call ?? obj.toolCall ?? obj.function_call ?? obj.functionCall;
+  if (nested && typeof nested === 'object') return jsonToCalls(nested, span, standalone);
+  // {"phone": {"action": "openApp", "name": "Facebook"}}
+  const keys = Object.keys(obj);
+  if (keys.length === 1 && KNOWN_TOOL_NAMES.has(normalizeToolName(keys[0])) &&
+      obj[keys[0]] && typeof obj[keys[0]] === 'object') {
+    const inner = obj[keys[0]] as Record<string, unknown>;
+    return [makeCall(normalizeToolName(keys[0]), scalarArgs(inner), span)];
+  }
+  const explicit =
+    (typeof obj.tool === 'string' && obj.tool) ||
+    (typeof obj.tool_name === 'string' && obj.tool_name) ||
+    (typeof obj.toolName === 'string' && obj.toolName) ||
+    (typeof obj.function === 'string' && obj.function) ||
+    (typeof nested === 'string' && nested) ||
+    null;
+  const nameIsTool =
+    typeof obj.name === 'string' && KNOWN_TOOL_NAMES.has(normalizeToolName(obj.name));
+  const toolRaw = explicit || (nameIsTool ? (obj.name as string) : null);
+  let argObj: Record<string, unknown> = {};
+  const rawArgs = obj.arguments ?? obj.args ?? obj.parameters ?? obj.params ?? obj.input;
+  if (typeof rawArgs === 'string') {
+    try { argObj = JSON.parse(rawArgs) as Record<string, unknown>; } catch { argObj = {}; }
+  } else if (rawArgs && typeof rawArgs === 'object') {
+    argObj = rawArgs as Record<string, unknown>;
+  }
+  const args = { ...scalarArgs(obj), ...scalarArgs(argObj) };
+  if (nameIsTool && explicit == null) delete args.name;
+  if (toolRaw) return [makeCall(normalizeToolName(toolRaw), args, span)];
+  if (standalone && typeof obj.action === 'string') {
+    const action = obj.action.replace(/[_-]/g, '').toLowerCase();
+    if (action === 'openapp' && typeof obj.name === 'string')
+      return [makeCall('phone', args, span)];
+    if ((action === 'draft' || action === 'senddraft') && (obj.recipient || obj.draftId || obj.draft_id))
+      return [makeCall('phone', args, span)];
+    if ((action === 'search' && obj.query) || (action === 'navigate' && obj.url))
+      return [makeCall('browse', args, span)];
+  }
+  return null;
+}
+
+/** Salvage a truncated JSON tool call (stream cut off / model stopped). */
+function salvageJsonCall(fragment: string, span: Span): ToolMarkupCall | null {
+  if (!/"(?:tool|tool_call|tool_calls|function|tool_name|name)"\s*:/.test(fragment))
+    return null;
+  let tool = '';
+  const args: Record<string, string> = {};
+  const pairRe = /"([A-Za-z][A-Za-z0-9_-]*)"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|(-?\d+(?:\.\d+)?|true|false))/g;
+  let m: RegExpExecArray | null;
+  while ((m = pairRe.exec(fragment)) !== null) {
+    const [, rawKey, strValue, scalar] = m;
+    const value = strValue !== undefined ? unquote(strValue) : scalar;
+    const lower = rawKey.toLowerCase();
+    if (['tool', 'function', 'tool_name', 'toolname'].includes(lower)) {
+      if (!tool) tool = normalizeToolName(value);
+      continue;
+    }
+    if (lower === 'name' && !tool && KNOWN_TOOL_NAMES.has(normalizeToolName(value))) {
+      tool = normalizeToolName(value);
+      continue;
+    }
+    const key = canonicalArgKey(rawKey);
+    if (key) args[key] = value;
+  }
+  // Markup either way: strip it even when nothing is executable.
+  return makeCall(KNOWN_TOOL_NAMES.has(tool) ? tool : '', args, span);
+}
+
+/* ---------------- Wrapper tokens ---------------- */
+
+// <|tool_call:start|>, <|anything|>, <tool_call>, </tool_call>,
+// <tool_call|>, call:tool_call:start|>, tool_call:end|> …
+const WRAPPER_SRC =
+  '<\\|[^<>\\n]*?\\|>|<\\/?\\|?tool_?call\\b[^<>\\n]*?>|call\\s*:\\s*tool_?call(?::(?:start|end))?\\s*(?:\\|>)?|tool_?call(?::(?:start|end))\\s*(?:\\|>)?';
+const WRAPPER_AT = new RegExp(`^(?:${WRAPPER_SRC})`, 'i');
+const WRAPPER_GLOBAL = new RegExp(`(?:${WRAPPER_SRC})`, 'gi');
+
+const stripStandaloneWrappers = (text: string): string =>
+  text.replace(WRAPPER_GLOBAL, '');
+
+/** Consume trailing closers ( ]], </tool_call>, <|tool_call:end|>, … ). */
+function consumeClosers(text: string, pos: number): number {
+  let p = pos;
+  for (;;) {
+    const m = text.slice(p).match(new RegExp(`^\\s*(?:\\]\\]|${WRAPPER_SRC})`, 'i'));
+    if (!m) return p;
+    p += m[0].length;
+  }
+}
+
+/* ---------------- Marker parsing ---------------- */
+
+interface ParsedMarker { name: string; args: Record<string, string>; end: number }
+
+const POSITIONAL_NAME_TOOLS = new Set(['open_app', 'open_app_and_play', 'open', 'launch_app', 'play']);
+const PHONE_ACTIONS = new Set([
+  'click', 'longclick', 'type', 'cleartext', 'scroll', 'back', 'home',
+  'openapp', 'wait', 'snapshot', 'draft', 'senddraft', 'askuser', 'manual', 'done',
+]);
+const BROWSE_ACTIONS = new Set([
+  'open', 'navigate', 'goto', 'visit', 'search', 'click', 'type', 'scroll',
+  'back', 'forward', 'reload', 'snapshot', 'read', 'close', 'wait', 'done',
+]);
+
+function positionalArgs(name: string, rest: string): Record<string, string> | null {
+  const trimmed = rest.trim().replace(/[.!?]+$/, '');
+  if (!trimmed) return null;
+  if (POSITIONAL_NAME_TOOLS.has(name)) return { name: trimmed };
+  if (name === 'search') return { query: trimmed };
+  if (name === 'media') return { action: trimmed.split(/\s+/)[0] };
+  if (name === 'flashlight') return { mode: trimmed.split(/\s+/)[0].toLowerCase() };
+  if (name === 'settings') return { panel: trimmed.split(/\s+/)[0].toLowerCase() };
+  if (name === 'phone' || name === 'browse') {
+    const [first, ...tail] = trimmed.split(/\s+/);
+    const actionKey = first.replace(/[_-]/g, '').toLowerCase();
+    const known = name === 'phone' ? PHONE_ACTIONS : BROWSE_ACTIONS;
+    if (!known.has(actionKey)) return null;
+    const args: Record<string, string> = { action: first };
+    const remainder = tail.join(' ');
+    if (remainder) {
+      if (actionKey === 'openapp') args.name = remainder;
+      else if (actionKey === 'search') args.query = remainder;
+      else if (actionKey === 'navigate' || actionKey === 'goto' || actionKey === 'visit') args.url = remainder;
+      else args.text = remainder;
+    }
+    return args;
+  }
+  return null;
+}
+
+/**
+ * End offset for a bare marker's args region: a trailing fragment that
+ * could still grow into the next arg ("action=openApp n") is markup too,
+ * while real prose after a single-token arg ("action=pause All done.")
+ * is left alone.
+ */
+function bareArgsEnd(region: string, consumed: number): number {
+  const tail = region.slice(consumed);
+  return /^\s*(?:[A-Za-z][A-Za-z0-9_-]*\s*[:=]?\s*)?$/.test(tail)
+    ? region.length
+    : consumed;
+}
+
+/** Parse a TOOL: marker (bracketed or bare) starting at `pos`. */
+function parseToolMarkerAt(text: string, pos: number): ParsedMarker | null {
+  const head = text.slice(pos).match(/^(\[\[?)?\s*TOOL\s*:\s*/i);
+  if (!head) return null;
+  const bracketed = Boolean(head[1]);
+  let p = pos + head[0].length;
+  const firstWord = text.slice(p).match(/^[A-Za-z][A-Za-z0-9_-]*/)?.[0];
+  if (!firstWord) return { name: '', args: {}, end: consumeClosers(text, p) };
+  // Multi-word tool names: "open app", "open app and play", "list apps"…
+  let name = normalizeToolName(firstWord);
+  let nameEnd = p + firstWord.length;
+  for (let words = 1; words < 4; words += 1) {
+    const next = text.slice(nameEnd).match(/^[ -]([A-Za-z][A-Za-z0-9_-]*)/);
+    if (!next) break;
+    const candidate = `${name}_${normalizeToolName(next[1])}`;
+    if (!KNOWN_TOOL_NAMES.has(candidate)) break;
+    name = candidate;
+    nameEnd += next[0].length;
+  }
+  p = nameEnd;
+  const afterName = text.slice(p).match(/^\s*/)?.[0].length ?? 0;
+  const argsStart = p + afterName;
+
+  // TOOL:phone {"action":"openApp","name":"Facebook"}
+  if (text[argsStart] === '{') {
+    const end = balancedEnd(text, argsStart, '{', '}');
+    const jsonEnd = end === -1 ? text.length : end;
+    const span: Span = { start: pos, end: jsonEnd, raw: text.slice(pos, jsonEnd) };
+    let args: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(text.slice(argsStart, jsonEnd)) as Record<string, unknown>;
+      const nested = jsonToCalls(parsed, span, true);
+      args = nested?.[0]?.args ?? scalarArgs(parsed);
+    } catch {
+      args = salvageJsonCall(text.slice(argsStart, jsonEnd), span)?.args ?? {};
+    }
+    return { name, args, end: consumeClosers(text, jsonEnd) };
+  }
+  // TOOL:phone(action=openApp, name=Facebook)
+  if (text[argsStart] === '(') {
+    const end = balancedEnd(text, argsStart, '(', ')');
+    const innerEnd = end === -1 ? text.length : end - 1;
+    const { args } = parseMarkupArgs(text.slice(argsStart + 1, innerEnd), false);
+    return { name, args, end: consumeClosers(text, end === -1 ? text.length : end) };
+  }
+  if (bracketed) {
+    const close = text.slice(p).search(/\]\]|\]/);
+    const regionEnd = close === -1 ? text.length : p + close;
+    const closeLen = close === -1 ? 0 : (text.startsWith(']]', regionEnd) ? 2 : 1);
+    const { args } = parseMarkupArgs(text.slice(p, regionEnd), false);
+    const finalArgs = Object.keys(args).length
+      ? args
+      : positionalArgs(name, text.slice(argsStart, regionEnd)) ?? args;
+    return { name, args: finalArgs, end: consumeClosers(text, regionEnd + closeLen) };
+  }
+  // Bare: args run to end of line / next wrapper / next marker.
+  const tail = text.slice(p);
+  const terminator = tail.search(
+    new RegExp(`\\n|\\[\\[?TOOL\\s*:|\\]\\]|${WRAPPER_SRC}`, 'i'),
+  );
+  const region = terminator === -1 ? tail : tail.slice(0, terminator);
+  const { args, consumed } = parseMarkupArgs(region, true);
+  if (consumed > 0) return { name, args, end: consumeClosers(text, p + bareArgsEnd(region, consumed)) };
+  const positional = positionalArgs(name, region);
+  if (positional) {
+    const restEnd = p + region.replace(/[\s.!?]+$/, '').length;
+    return { name, args: positional, end: consumeClosers(text, restEnd) };
+  }
+  // Unparseable tail after a tool that takes args is still markup (e.g. a
+  // half-streamed arg key, "TOOL:phone a") — strip it, never display it.
+  // No-arg tools leave following prose alone.
+  const noArgTools = new Set([
+    'list_apps', 'open_random_app', 'play_music', 'open_browser',
+    'notifications', 'list_notifications', 'pause', 'next', 'previous',
+    'restart', 'screenshot', 'read_screen', 'routines',
+  ]);
+  return {
+    name, args: {},
+    end: consumeClosers(text, noArgTools.has(name) ? nameEnd : p + region.length),
+  };
+}
+
+/** Parse `name=<tool> args…` / `<tool> args…` content after a wrapper. */
+function parseBareToolContent(text: string, pos: number): ParsedMarker | null {
+  const named = text.slice(pos).match(/^name\s*[:=]\s*"?([A-Za-z][A-Za-z0-9_-]*)"?\s*,?\s*/i);
+  let name: string;
+  let p: number;
+  if (named && KNOWN_TOOL_NAMES.has(normalizeToolName(named[1]))) {
+    name = normalizeToolName(named[1]);
+    p = pos + named[0].length;
+  } else {
+    const word = text.slice(pos).match(/^[A-Za-z][A-Za-z0-9_-]*/)?.[0];
+    if (!word || !KNOWN_TOOL_NAMES.has(normalizeToolName(word))) return null;
+    name = normalizeToolName(word);
+    p = pos + word.length;
+    // Require args / JSON / parens / terminator right after, so a wrapper
+    // followed by prose starting with e.g. "search" is not a call.
+    if (!/^\s*(?:[A-Za-z][A-Za-z0-9_-]*\s*[:=]|[{(\n]|$)/.test(text.slice(p)) &&
+        !WRAPPER_AT.test(text.slice(p).trimStart())) return null;
+  }
+  const argsStart = p + (text.slice(p).match(/^\s*/)?.[0].length ?? 0);
+  if (text[argsStart] === '{') {
+    const end = balancedEnd(text, argsStart, '{', '}');
+    const jsonEnd = end === -1 ? text.length : end;
+    const span: Span = { start: pos, end: jsonEnd, raw: text.slice(pos, jsonEnd) };
+    let args: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(text.slice(argsStart, jsonEnd)) as Record<string, unknown>;
+      args = jsonToCalls(parsed, span, true)?.[0]?.args ?? scalarArgs(parsed);
+    } catch {
+      args = salvageJsonCall(text.slice(argsStart, jsonEnd), span)?.args ?? {};
+    }
+    return { name, args, end: consumeClosers(text, jsonEnd) };
+  }
+  if (text[argsStart] === '(') {
+    const end = balancedEnd(text, argsStart, '(', ')');
+    const innerEnd = end === -1 ? text.length : end - 1;
+    const { args } = parseMarkupArgs(text.slice(argsStart + 1, innerEnd), false);
+    return { name, args, end: consumeClosers(text, end === -1 ? text.length : end) };
+  }
+  const tail = text.slice(p);
+  const terminator = tail.search(new RegExp(`\\n|\\]\\]|${WRAPPER_SRC}`, 'i'));
+  const region = terminator === -1 ? tail : tail.slice(0, terminator);
+  const { args, consumed } = parseMarkupArgs(region, true);
+  if (consumed > 0) return { name, args, end: consumeClosers(text, p + bareArgsEnd(region, consumed)) };
+  const positional = positionalArgs(name, region);
+  if (positional)
+    return { name, args: positional, end: consumeClosers(text, p + region.replace(/[\s.!?]+$/, '').length) };
+  // Wrapper-enclosed content is markup even when its args don't parse yet.
+  return { name, args: {}, end: consumeClosers(text, p + region.length) };
+}
+
+/**
+ * Parse a wrapper-led call: one or more wrapper tokens, an optional stray
+ * "name" prefix, then a TOOL: marker / JSON / name=<tool> / bare tool.
+ * Covers both reported leaks:
+ *   <|tool_call:start|>name TOOL:phone action=openApp name=Facebook
+ *   <|tool_call>call:tool_call:start|>name TOOL:phone …<tool_call|>
+ */
+function parseWrapperLedAt(text: string, pos: number): ToolMarkupCall[] | null {
+  let p = pos;
+  let sawWrapper = false;
+  for (;;) {
+    const wrapper = text.slice(p).match(WRAPPER_AT);
+    if (wrapper) {
+      sawWrapper = true;
+      p += wrapper[0].length;
+      p += text.slice(p).match(/^\s*/)?.[0].length ?? 0;
+      continue;
+    }
+    const namePrefix = text.slice(p).match(/^name\s*[:=]?\s*(?=(?:\[\[?)?TOOL\s*:)/i);
+    if (namePrefix && sawWrapper) {
+      p += namePrefix[0].length;
+      continue;
+    }
+    break;
+  }
+  if (!sawWrapper) return null;
+  const spanFrom = (end: number): Span => ({ start: pos, end, raw: text.slice(pos, end) });
+  const marker = parseToolMarkerAt(text, p);
+  if (marker) return [makeCall(marker.name, marker.args, spanFrom(marker.end))];
+  if (text[p] === '{') {
+    const end = balancedEnd(text, p, '{', '}');
+    const jsonEnd = end === -1 ? text.length : end;
+    const span = spanFrom(consumeClosers(text, jsonEnd));
+    if (end !== -1) {
+      try {
+        const calls = jsonToCalls(JSON.parse(text.slice(p, jsonEnd)), span, true);
+        if (calls) return calls;
+      } catch { /* fall through to salvage */ }
+    }
+    const salvaged = salvageJsonCall(text.slice(p, jsonEnd), span);
+    // Wrapper-enclosed JSON is markup even when it doesn't parse as a call.
+    return [salvaged ?? makeCall('', {}, span)];
+  }
+  if (text[p] === '(') {
+    // call:tool_call(name=phone, action=openApp, name=Facebook)
+    const end = balancedEnd(text, p, '(', ')');
+    const innerEnd = end === -1 ? text.length : end - 1;
+    const inner = text.slice(p + 1, innerEnd);
+    const toolMatch = inner.match(/(?:^|,)\s*(?:tool|name)\s*[:=]\s*"?([A-Za-z][A-Za-z0-9_-]*)"?/i);
+    if (toolMatch && KNOWN_TOOL_NAMES.has(normalizeToolName(toolMatch[1]))) {
+      const rest = inner.replace(toolMatch[0], ',');
+      const { args } = parseMarkupArgs(rest, false);
+      const callEnd = consumeClosers(text, end === -1 ? text.length : end);
+      return [makeCall(normalizeToolName(toolMatch[1]), args, spanFrom(callEnd))];
+    }
+    // Still arriving / unknown tool: markup, strip it.
+    return [makeCall('', {}, spanFrom(consumeClosers(text, end === -1 ? text.length : end)))];
+  }
+  const bare = parseBareToolContent(text, p);
+  if (bare) return [makeCall(bare.name, bare.args, spanFrom(bare.end))];
+  return null;
+}
+
+/** Scan model text for every tool-markup variant. */
+export function scanToolMarkup(text: string): ToolMarkupCall[] {
+  const calls: ToolMarkupCall[] = [];
+  let i = 0;
+  while (i < text.length) {
+    // Fenced block: a tool call only if the fence says so or the whole
+    // content is one; other code blocks are never scanned inside.
+    if (text.startsWith('```', i)) {
+      const fenceEnd = text.indexOf('```', i + 3);
+      const blockEnd = fenceEnd === -1 ? text.length : fenceEnd + 3;
+      const inner = text.slice(i + 3, fenceEnd === -1 ? text.length : fenceEnd);
+      const lang = inner.match(/^[A-Za-z_]*\n?/)?.[0] ?? '';
+      const body = inner.slice(lang.length).trim();
+      const span: Span = { start: i, end: blockEnd, raw: text.slice(i, blockEnd) };
+      let fenced: ToolMarkupCall[] | null = null;
+      if (/^(json|tool|tool_call)\s*\n?$/i.test(lang) || body.startsWith('{')) {
+        try { fenced = jsonToCalls(JSON.parse(body), span, true); } catch { fenced = null; }
+        if (!fenced && body.startsWith('{')) {
+          const salvaged = salvageJsonCall(body, span);
+          if (salvaged) fenced = [salvaged];
+        }
+      }
+      if (!fenced) {
+        const marker = parseToolMarkerAt(body, 0);
+        if (marker && marker.end >= body.length - 2)
+          fenced = [makeCall(marker.name, marker.args, span)];
+      }
+      if (fenced) calls.push(...fenced);
+      i = blockEnd;
+      continue;
+    }
+    const boundary = i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1]);
+    if (boundary && (text[i] === '<' || /^(?:call\s*:\s*)?tool_?call(?::|\s*\()/i.test(text.slice(i)))) {
+      const wrapped = parseWrapperLedAt(text, i);
+      if (wrapped) {
+        calls.push(...wrapped);
+        i = Math.max(...wrapped.map((c) => c.end));
+        continue;
+      }
+      const wrapper = text.slice(i).match(WRAPPER_AT);
+      if (wrapper) { i += wrapper[0].length; continue; } // standalone wrapper token
+    }
+    if (boundary) {
+      // Stray "name" prefix: "name TOOL:phone …"
+      const namePrefix = text.slice(i).match(/^name\s*[:=]?\s*(?=(?:\[\[?)?TOOL\s*:)/i);
+      if (namePrefix) {
+        const marker = parseToolMarkerAt(text, i + namePrefix[0].length);
+        if (marker) {
+          calls.push(makeCall(marker.name, marker.args,
+            { start: i, end: marker.end, raw: text.slice(i, marker.end) }));
+          i = marker.end;
+          continue;
+        }
+      }
+      // Line-start name=<tool> form.
+      if ((i === 0 || text[i - 1] === '\n') && /^name\s*[:=]/i.test(text.slice(i))) {
+        const bare = parseBareToolContent(text, i);
+        if (bare) {
+          calls.push(makeCall(bare.name, bare.args,
+            { start: i, end: bare.end, raw: text.slice(i, bare.end) }));
+          i = bare.end;
+          continue;
+        }
+      }
+      const marker = parseToolMarkerAt(text, i);
+      if (marker) {
+        calls.push(makeCall(marker.name, marker.args,
+          { start: i, end: marker.end, raw: text.slice(i, marker.end) }));
+        i = marker.end;
+        continue;
+      }
+    }
+    if (text[i] === '{') {
+      const end = balancedEnd(text, i, '{', '}');
+      if (end !== -1) {
+        const span: Span = { start: i, end, raw: text.slice(i, end) };
+        const standalone =
+          text.slice(0, i).trim() === '' && text.slice(end).trim() === '';
+        let parsed: ToolMarkupCall[] | null = null;
+        try { parsed = jsonToCalls(JSON.parse(text.slice(i, end)), span, standalone); }
+        catch { parsed = null; }
+        if (parsed) calls.push(...parsed);
+        i = end; // never scan inside a JSON object, tool or not
+        continue;
+      }
+      // Unterminated JSON: salvage/strip only if it claims to be a tool call.
+      const span: Span = { start: i, end: text.length, raw: text.slice(i) };
+      const salvaged = salvageJsonCall(text.slice(i), span);
+      if (salvaged) {
+        calls.push(salvaged);
+        i = text.length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return calls;
+}
+
+function canonicalMarker(call: ToolMarkupCall): string {
+  if (!call.name) return '';
+  const entries = Object.entries(call.args).sort(
+    ([a], [b]) => Number(FREE_TEXT_KEYS.has(a)) - Number(FREE_TEXT_KEYS.has(b)),
+  );
+  const rendered = entries
+    .map(([key, value]) =>
+      `${key}=${/[\s\]"']/.test(value) ? JSON.stringify(value) : value}`)
+    .join(' ');
+  return `[[TOOL:${call.name}${rendered ? ` ${rendered}` : ''}]]`;
+}
+
+/**
+ * Remove tool markup from text. Calls `shouldRemove` rejects are kept —
+ * rewritten in canonical [[TOOL:…]] form — so a later parser in the chain
+ * (device -> browse -> phone) still executes them instead of the first
+ * parser swallowing them. Standalone wrapper tokens always go.
+ */
+export function removeToolMarkup(
+  text: string,
+  shouldRemove: (call: ToolMarkupCall) => boolean = () => true,
+): string {
+  const calls = scanToolMarkup(text);
+  if (!calls.length) return stripStandaloneWrappers(text);
+  const groups = new Map<string, ToolMarkupCall[]>();
+  for (const call of calls) {
+    const key = `${call.start}:${call.end}`;
+    groups.set(key, [...(groups.get(key) ?? []), call]);
+  }
+  const spans = [...groups.values()].sort((a, b) => a[0].start - b[0].start);
+  let out = '';
+  let cursor = 0;
+  for (const group of spans) {
+    const { start, end } = group[0];
+    if (start < cursor) continue;
+    out += stripStandaloneWrappers(text.slice(cursor, start));
+    const kept = group.filter((call) => !shouldRemove(call) && call.name);
+    if (kept.length) out += kept.map(canonicalMarker).join(' ');
+    cursor = end;
+  }
+  out += stripStandaloneWrappers(text.slice(cursor));
+  return out;
+}
+
+/**
+ * Cut a trailing fragment that could still grow into tool markup, so
+ * streaming partials never display: "<|tool_ca", "[[TO", "call:tool_ca",
+ * a wrapper followed by a partial "name"/"TOOL", a half-typed JSON key…
+ */
+function cutPartialMarkupSuffix(text: string): string {
+  // Incomplete wrapper / angle token at the end.
+  const incomplete = text.match(/<\|[^<>\n]*$|<\/?\|?tool_?call[^<>\n]*$|<$/i);
+  if (incomplete?.index !== undefined) return text.slice(0, incomplete.index);
+  // Complete wrapper + partial name/TOOL prefix after it.
+  const wrappers = [...text.matchAll(new RegExp(WRAPPER_SRC, 'gi'))];
+  const last = wrappers[wrappers.length - 1];
+  if (last?.index !== undefined) {
+    const tail = text.slice(last.index + last[0].length).trim();
+    const partialIntroducer = [
+      'call:tool_call:start|>', 'call:tool_call:end|>', 'name', 'tool',
+      ...KNOWN_TOOL_NAMES,
+    ].some((target) => tail.length < target.length &&
+      target.startsWith(tail.toLowerCase()));
+    if (tail !== '' && (partialIntroducer ||
+        /^(?:too|tool:?)$/i.test(tail) ||
+        /^name\s*[:=]?\s*(?:T|TO|TOO|TOOL|TOOL:)?$/i.test(tail)))
+      return text.slice(0, last.index);
+  }
+  // Partial call:tool_call… / tool_call:start… introducer.
+  for (const target of ['call:tool_call:start|>', 'call:tool_call:end|>',
+    'call:tool_call', 'tool_call:start|>', 'tool_call:end|>']) {
+    for (let len = Math.min(target.length - 1, text.length); len >= 5; len -= 1) {
+      const suffix = text.slice(-len);
+      if (target.startsWith(suffix.toLowerCase()) &&
+          (text.length === len || !/[A-Za-z0-9_]/.test(text[text.length - len - 1])))
+        return text.slice(0, text.length - len);
+    }
+  }
+  // Partial bracket marker: "[", "[[", "[[TO", "[TOOL", …
+  const bracket = text.match(/\[\[?\s*(?:T(?:O(?:O(?:L:?)?)?)?)?$/i);
+  if (bracket?.index !== undefined &&
+      (bracket[0].includes('[') && (bracket[0].length >= 2 || /\bT/i.test(bracket[0]) ||
+        bracket.index === 0 || /\s/.test(text[bracket.index - 1] ?? ' '))))
+    return text.slice(0, bracket.index);
+  // Bare uppercase TOOL introducer still arriving.
+  const bareTool = text.match(/(?:^|\s)(?:TOO|TOOL:?)$/);
+  if (bareTool?.index !== undefined)
+    return text.slice(0, bareTool.index + (text[bareTool.index] === 'T' ? 0 : 1));
+  // Stray name prefix still arriving, at line start or before partial TOOL.
+  const namePartial = text.match(
+    /(?:^|\n)\s*name\s*[:=]?\s*(?:T(?:O(?:O(?:L:?)?)?)?)?$/i,
+  ) ?? text.match(/\sname\s*[:=]?\s+(?:T|TO|TOO|TOOL|TOOL:)$/i);
+  if (namePartial?.index !== undefined)
+    return text.slice(0, namePartial.index + (text[namePartial.index] === '\n' ? 1 : 0));
+  // name=<tool> form still arriving: "name=pho", "name=phone act"…
+  const nameEquals = text.match(/(?:^|\n)(\s*name\s*[:=]\s*"?([A-Za-z_]*)(?:\s+[A-Za-z_]*\s*[:=]?\s*)?)$/i);
+  if (nameEquals?.index !== undefined && nameEquals[2] &&
+      [...KNOWN_TOOL_NAMES].some((tool) => tool.startsWith(nameEquals[2].toLowerCase())))
+    return text.slice(0, nameEquals.index + (text[nameEquals.index] === '\n' ? 1 : 0));
+  // Half-typed JSON tool key: {"to , {"tool , {"name":"pho is salvaged by
+  // the scanner; this covers the key itself still arriving.
+  const jsonKey = text.match(/\{\s*"?(?:t|to|too|tool|tool_|tool_c|tool_ca|tool_cal|tool_call|f|fu|fun|func|funct|functi|functio|function|n|na|nam|name)?$/i);
+  if (jsonKey?.index !== undefined) return text.slice(0, jsonKey.index);
+  // Opening fence still arriving.
+  const fence = text.match(/```(?:j|js|jso|json|t|to|too|tool|tool_|tool_c|tool_ca|tool_cal|tool_call)?$/i);
+  if (fence?.index !== undefined) return text.slice(0, fence.index);
+  return text;
+}
+
+/** Hide complete or partial tool markup of every variant while streaming. */
+export function stripToolMarkup(text: string): string {
+  return removeToolMarkup(cutPartialMarkupSuffix(text))
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+const normalizeActionName = (raw: string) => raw.replace(/[_-]/g, '').toLowerCase();
 
 function toolToCommand(name: string, a: Record<string, string>): ParsedCommand | null {
   switch (name) {
@@ -760,18 +1482,25 @@ function toolToCommand(name: string, a: Record<string, string>): ParsedCommand |
     case 'open_app_and_play':
       return a.name ? { command: { kind: 'openAppAndPlay', name: a.name }, needsConfirm: false } : null;
     case 'media': {
-      const ok = ['play','pause','stop','next','previous','restart','rewind','fastForward','mute','unmute','volumeUp','volumeDown','playPause'];
-      return ok.includes(a.action)
-        ? { command: { kind: 'media', action: a.action }, needsConfirm: false } : null;
+      const ok: Record<string, string> = {
+        play: 'play', pause: 'pause', stop: 'stop', next: 'next',
+        previous: 'previous', restart: 'restart', rewind: 'rewind',
+        fastforward: 'fastForward', mute: 'mute', unmute: 'unmute',
+        volumeup: 'volumeUp', volumedown: 'volumeDown', playpause: 'playPause',
+      };
+      const action = ok[normalizeActionName(a.action ?? '')];
+      return action ? { command: { kind: 'media', action }, needsConfirm: false } : null;
     }
     case 'volume': {
       const percent = parseInt(a.percent ?? '', 10);
       return Number.isFinite(percent)
         ? { command: { kind: 'media', action: 'setVolume', percent: Math.min(100, Math.max(0, percent)) }, needsConfirm: false } : null;
     }
-    case 'flashlight':
-      return ['on','off','toggle'].includes(a.mode)
-        ? { command: { kind: 'flashlight', mode: a.mode as 'on'|'off'|'toggle' }, needsConfirm: false } : null;
+    case 'flashlight': {
+      const mode = (a.mode ?? '').toLowerCase();
+      return ['on','off','toggle'].includes(mode)
+        ? { command: { kind: 'flashlight', mode: mode as 'on'|'off'|'toggle' }, needsConfirm: false } : null;
+    }
     case 'timer': {
       const seconds = parseInt(a.seconds ?? '', 10);
       return seconds > 0 && seconds <= 24 * 3600
@@ -784,10 +1513,15 @@ function toolToCommand(name: string, a: Record<string, string>): ParsedCommand |
         ? { command: { kind: 'alarm', hour, minute, label: a.label || undefined }, needsConfirm: false } : null;
     }
     case 'settings':
-      return a.panel ? { command: { kind: 'settings', panel: a.panel }, needsConfirm: false } : null;
+      return a.panel ? { command: { kind: 'settings', panel: a.panel.toLowerCase() }, needsConfirm: false } : null;
+    case 'scroll': {
+      const direction = (a.direction ?? 'down').toLowerCase();
+      return ['up', 'down', 'left', 'right'].includes(direction)
+        ? { command: { kind: 'screen', action: 'scroll', direction }, needsConfirm: false } : null;
+    }
     case 'screen': {
       const ok = ['snapshot', 'click', 'longClick', 'type', 'clearText', 'focus', 'pressEnter', 'scroll', 'back', 'home', 'recents', 'notifications'];
-      const action = ok.find((x) => x.toLowerCase() === (a.action ?? 'snapshot').toLowerCase());
+      const action = ok.find((x) => normalizeActionName(x) === normalizeActionName(a.action ?? 'snapshot'));
       if (!action) return null;
       const index = parseInt(a.index ?? '', 10);
       const snapshotId = parseInt(a.snapshotId ?? '', 10);
@@ -823,28 +1557,40 @@ function toolToCommand(name: string, a: Record<string, string>): ParsedCommand |
         confirmPrompt: `Open messages to ${a.target} with "${a.body}" ready? You'll tap send yourself.`,
       } : null;
     default:
+      // phone/browse belong to their own parsers; routines/tap belong to
+      // the assistant-panel parser. Unknown markup is stripped, never run.
       return null;
   }
 }
 
-/** Strip tool markers from model text; return clean text + commands. */
-export function extractToolCalls(text: string): { clean: string; calls: ParsedCommand[] } {
+/**
+ * Strip device tool markers from model text; return clean text + commands.
+ * Phone/browse markers are preserved (canonicalised) in `clean` by default
+ * so the browse/phone parsers later in the chain still execute them —
+ * this parser must never consume them.
+ */
+export function extractToolCalls(
+  text: string,
+  opts: { preservePhoneBrowse?: boolean } = {},
+): { clean: string; calls: ParsedCommand[] } {
   const calls: ParsedCommand[] = [];
-  const clean = text.replace(TOOL_MARKER, (_m, name, rawArgs) => {
-    const parsed = toolToCommand(normalizeToolName(String(name)), parseToolArgs(String(rawArgs ?? '')));
+  for (const call of scanToolMarkup(text)) {
+    if (call.name === 'phone' || call.name === 'browse') continue;
+    const parsed = toolToCommand(call.name, call.args);
     if (parsed) calls.push(parsed);
-    return '';
-  }).replace(/\n{3,}/g, '\n\n').trim();
+  }
+  const clean = removeToolMarkup(
+    text,
+    (call) =>
+      !(opts.preservePhoneBrowse !== false &&
+        (call.name === 'phone' || call.name === 'browse')),
+  ).replace(/\n{3,}/g, '\n\n').trim();
   return { clean, calls };
 }
 
 /** Hide complete or partial tool markers while streaming. */
 export function stripToolMarkers(text: string): string {
-  return text
-    .replace(TOOL_MARKER, '')
-    .replace(/\[\[?TOOL:[^\]]*$/i, '')
-    .replace(/\[\[?T(?:O(?:O(?:L:?)?)?)?$/i, '')
-    .trim();
+  return stripToolMarkup(text);
 }
 
 export interface LearnedSkill {
@@ -873,6 +1619,31 @@ export function normalizePhrase(text: string): string {
     .trim();
 }
 
+/**
+ * Generic follow-ups ("try again", "again", "continue", "do it", "yes",
+ * "ok", …) refer to whatever just happened — they are never a skill.
+ * They must never match a stored skill and never be learned, or saying
+ * "try again" after any failure would replay some unrelated action.
+ */
+const GENERIC_FOLLOWUP_TOKENS = new Set([
+  'try', 'again', 'continue', 'do', 'it', 'that', 'this', 'go', 'ahead',
+  'keep', 'going', 'on', 'retry', 'repeat', 'same', 'once', 'more',
+  'another', 'one', 'next', 'yes', 'yeah', 'yep', 'yup', 'sure', 'ok',
+  'okay', 'k', 'kk', 'alright', 'right', 'correct', 'confirm', 'confirmed',
+  'proceed', 'carry', 'sounds', 'good', 'stop', 'cancel', 'no', 'nope',
+  'never', 'back', 'with', 'and', 'then', 'to', 'up', 'thing', 'time',
+]);
+
+export function isGenericFollowup(text: string): boolean {
+  const norm = normalizePhrase(text);
+  if (!norm) return true;
+  const tokens = norm.split(' ');
+  return tokens.length <= 4 && tokens.every((t) => GENERIC_FOLLOWUP_TOKENS.has(t));
+}
+
+const isQuestionOrNegation = (text: string): boolean =>
+  text.includes('?') || /\b(don'?t|do not|never|stop|cancel|not)\b/i.test(text);
+
 export function loadLearnedSkills(): LearnedSkill[] {
   try {
     const raw = JSON.parse(localStorage.getItem(SKILLS_KEY) ?? '[]');
@@ -882,15 +1653,22 @@ export function loadLearnedSkills(): LearnedSkill[] {
       'openBrowser', 'listApps', 'openAppAndPlay', 'media', 'flashlight',
       'timer', 'alarm', 'settings',
     ]);
-    return raw.filter(
-      (s) =>
-        s &&
-        typeof s.phrase === 'string' &&
-        Array.isArray(s.commands) &&
-        s.commands.length > 0 &&
-        // Never replay call/text/screen/reply from storage, whatever wrote it.
-        s.commands.every((c: any) => c && kinds.has(c.kind)),
-    );
+    const seen = new Set<string>();
+    const skills = raw.filter((s) => {
+      if (!s || typeof s.phrase !== 'string' || !Array.isArray(s.commands) ||
+          s.commands.length === 0) return false;
+      // Never replay call/text/screen/reply from storage, whatever wrote it.
+      if (!s.commands.every((c: any) => c && kinds.has(c.kind))) return false;
+      // Purge generic follow-ups and question/negation phrasings that an
+      // older build may have learned ("try again" -> open Facebook).
+      if (isGenericFollowup(s.phrase) || isQuestionOrNegation(s.phrase)) return false;
+      const norm = normalizePhrase(s.phrase);
+      if (!norm || seen.has(norm)) return false;
+      seen.add(norm);
+      return true;
+    }) as LearnedSkill[];
+    if (skills.length !== raw.length) saveLearnedSkills(skills); // purge for good
+    return skills;
   } catch {
     return [];
   }
@@ -902,31 +1680,31 @@ function saveLearnedSkills(skills: LearnedSkill[]) {
   } catch { /* storage full — skills are a bonus, never break chat */ }
 }
 
+const exactishKey = (text: string): string =>
+  normalizePhrase(text).replace(/\s+app$/, '');
+
 /**
- * Learned-skill match (instant, no model): exact after filler-stripping,
- * else a near-identical token set (Jaccard >= 0.85, same first word —
- * the verb). Questions and negations never fuzzy-match: "don't play
- * music on Metrolist" must not replay "play music on Metrolist".
+ * Learned-skill match (instant, no model): exact-ish only — identical
+ * after filler/case/punctuation normalisation (a trailing "app" may come
+ * or go), or the same words in a different order. No fuzzy similarity:
+ * "play music on Spotify" must never replay "play music on Metrolist".
+ * Generic follow-ups, questions, and negations never match.
  */
 export function matchLearnedSkill(text: string): LearnedSkill | null {
-  const norm = normalizePhrase(text);
-  if (!norm) return null;
-  if (text.includes('?') || /\b(don'?t|do not|never|stop|cancel|not)\b/i.test(text)) return null;
+  if (isGenericFollowup(text) || isQuestionOrNegation(text)) return null;
+  const key = exactishKey(text);
+  if (!key) return null;
   const skills = loadLearnedSkills();
-  const exact = skills.find((s) => normalizePhrase(s.phrase) === norm);
+  const exact = skills.find((s) => exactishKey(s.phrase) === key);
   if (exact) return exact;
-  const tokens = new Set(norm.split(' '));
-  if (tokens.size < 2) return null;
-  let best: LearnedSkill | null = null;
-  let bestScore = 0;
-  for (const s of skills) {
-    const other = new Set(normalizePhrase(s.phrase).split(' ').filter(Boolean));
-    if (!other.size || [...other][0] !== [...tokens][0]) continue;
-    const inter = [...tokens].filter((t) => other.has(t)).length;
-    const score = inter / (tokens.size + other.size - inter);
-    if (score > bestScore) { bestScore = score; best = s; }
-  }
-  return bestScore >= 0.85 ? best : null;
+  const tokens = key.split(' ');
+  if (tokens.length < 3) return null;
+  const sorted = [...tokens].sort().join(' ');
+  return (
+    skills.find(
+      (s) => exactishKey(s.phrase).split(' ').sort().join(' ') === sorted,
+    ) ?? null
+  );
 }
 
 /** Save phrasing -> commands as a skill. Call/text are never learned. */
@@ -940,6 +1718,10 @@ export function learnSkill(phrase: string, commands: DeviceCommand[]): LearnedSk
       c.kind !== 'replyNotification',
   );
   if (!phrase.trim() || safe.length === 0) return null;
+  // Generic follow-ups, questions, negations, and markup are not skills.
+  if (isGenericFollowup(phrase) || isQuestionOrNegation(phrase)) return null;
+  if (/TOOL\s*:|tool_?call/i.test(phrase)) return null;
+  if (normalizePhrase(phrase).length < 3) return null;
   const skills = loadLearnedSkills();
   const norm = normalizePhrase(phrase);
   const existing = skills.find((s) => normalizePhrase(s.phrase) === norm);

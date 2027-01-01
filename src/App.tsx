@@ -20,7 +20,7 @@ import {
   synthesizeSpeech,
   transcribeAudio,
 } from './api';
-import { classifyIntent, prefersCloud } from './router';
+import { classifyIntent, isCompoundPhoneTask, prefersCloud } from './router';
 import {
   DeviceCommand,
   executeDeviceCommand,
@@ -44,6 +44,8 @@ import {
   extractPhoneCalls,
   runPhoneAgentLoop,
   hasPhoneControl,
+  getPhoneControlStatus,
+  openPhoneAccessibilitySettings,
   ContactCandidate,
 } from './phone';
 import { actOnScreen, describeRoutine, listNotifications, listRoutines, runRoutine, snapshotUnderPanel, snapshotToPrompt, ScreenSnapshot, tryRunRoutinePhrase, onRoutineTriggered, handleRoutineTrigger } from './automation';
@@ -83,6 +85,22 @@ function extractMemories(text: string): { clean: string; saved: string[] } {
 
 /** Panel/screen tools from the main branch's agent loop (see toolsPrompt). */
 const EXTRA_TOOL = /\[\[TOOL:(notifications|routines|routine|screen|tap|scroll)(?: (?:id|index|direction)=([^\]]+))?\]\]/g;
+
+/**
+ * Visible text from raw model output: every known tool/memory marker
+ * stripped, plus any other [[…]] marker (complete or cut off at the
+ * end of a stream). Final-content fallbacks must go through this —
+ * raw result/streamed text can be nothing but a tool marker, and
+ * showing that markup to the user is never right.
+ */
+function stripToolMarkup(text: string): string {
+  return stripPhoneMarkers(stripBrowseMarkers(stripToolMarkers(extractMemories(text).clean)))
+    .replace(EXTRA_TOOL, '')
+    .replace(/\[\[[^\]]*\]\]/g, '')
+    .replace(/\[\[[^\]]*$/s, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 function buildSystemPrompt(settings: Settings, memories: Memory[], live = false): string {
   const memoryBlock =
@@ -129,14 +147,20 @@ function routedLabel(opts: {
   answeredBy: 'local' | 'cloud';
   usedFallback: boolean;
   laneLabel: string;
+  cloudFailures?: { laneLabel: string; reason: string }[];
 }): string | undefined {
   if (!opts.smart) return undefined;
   const lane = opts.laneLabel.split(' · ')[0];
   const what = INTENT_LABEL[opts.intent] ?? opts.intent;
   if (opts.preferCloud) {
-    return opts.answeredBy === 'cloud'
-      ? `Routed: ${what} → ${lane}`
-      : `Routed: ${what} → on-device (cloud unavailable)`;
+    if (opts.answeredBy === 'cloud') return `Routed: ${what} → ${lane}`;
+    // Say why cloud didn't answer, not just that it didn't.
+    const failures = opts.cloudFailures ?? [];
+    const why = failures.length
+      ? `cloud failed: ${failures[0].laneLabel.split(' · ')[0]}: ${failures[0].reason}` +
+        (failures.length > 1 ? ` (+${failures.length - 1} more lane${failures.length > 2 ? 's' : ''})` : '')
+      : 'cloud unavailable';
+    return `Routed: ${what} → on-device (${why})`;
   }
   if (opts.usedFallback) {
     return opts.localWouldAnswer && opts.answeredBy === 'cloud'
@@ -619,6 +643,95 @@ export default function App() {
           await speak(reply);
         }
       };
+      /**
+       * The visible accessibility phone loop, shared by the direct
+       * compound-task route below and the chat agent loop's phone
+       * tool: the model plans each step from a fresh screen snapshot;
+       * native enforces pause/takeover/kill switch, hard-manual
+       * payment/password/code blocks, and the approved-draft gate
+       * before any Send tap.
+       */
+      const runPhoneLoop = (goal: string, controller: AbortController) =>
+        runPhoneAgentLoop({
+          goal,
+          askModel: async (prompt) => {
+            const r = await chatWithFallback(
+              settingsRef.current,
+              buildSystemPrompt(settingsRef.current, memoriesRef.current),
+              [{ role: 'user', content: prompt }],
+              () => {},
+              (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
+              controller.signal,
+              { preferCloud: true },
+            );
+            return r.text;
+          },
+          onLog: (entry) =>
+            pushBrowserLog(
+              makeLog(
+                entry.kind === 'error'
+                  ? 'error'
+                  : entry.kind === 'done'
+                    ? 'done'
+                    : entry.kind === 'pause'
+                      ? 'takeover'
+                      : entry.kind === 'act'
+                        ? 'action'
+                        : 'info',
+                entry.text,
+              ),
+            ),
+          confirm: (prompt) =>
+            new Promise<boolean>((resolve) => {
+              phoneConfirmRef.current = resolve;
+              setPendingPhoneConfirm(prompt);
+              controller.signal.addEventListener(
+                'abort',
+                () => {
+                  if (phoneConfirmRef.current === resolve) {
+                    phoneConfirmRef.current = null;
+                    setPendingPhoneConfirm(null);
+                    resolve(false);
+                  }
+                },
+                { once: true },
+              );
+            }),
+          // Voice draft approval only when this request came in by
+          // voice: speak the exact readback, approve only on an
+          // explicit spoken yes. Overlay / in-app approval races in
+          // parallel either way. Returning false discards, so never
+          // pass this without a real listen.
+          ...(viaVoice && hasDeviceRecognition()
+            ? {
+                approveDraft: async (_draft: unknown, readback: string) => {
+                  await speak(readback);
+                  const rec = startDeviceRecognition();
+                  if (!rec) return false;
+                  const heard = await rec.result;
+                  return !!heard && /^(yes|yeah|yep|approve|send it|do it)[.!]?$/i.test(heard.trim());
+                },
+                approvalSource: 'voice' as const,
+              }
+            : {}),
+          chooseCandidate: (candidates) =>
+            new Promise<ContactCandidate | null>((resolve) => {
+              phoneChoiceRef.current = resolve;
+              setPendingPhoneChoice(candidates);
+              controller.signal.addEventListener(
+                'abort',
+                () => {
+                  if (phoneChoiceRef.current === resolve) {
+                    phoneChoiceRef.current = null;
+                    setPendingPhoneChoice(null);
+                    resolve(null);
+                  }
+                },
+                { once: true },
+              );
+            }),
+          signal: controller.signal,
+        });
       if (file) {
         if (pendingConfirm) {
           setNotice('Confirm or cancel the phone action first.');
@@ -678,6 +791,91 @@ export default function App() {
           return;
         }
         setPendingConfirm(null);
+      }
+      // Multi-step task inside another app ("open facebook navigate
+      // marketplace tab search cars"): straight to the accessibility
+      // phone loop. Not chat (the model tends to emit one openApp and
+      // stop), not the instant parser (it can only open the app), and
+      // not a learned single-step skill replay.
+      if (hasPhoneControl() && isCompoundPhoneTask(text)) {
+        stopSpeaking();
+        setInput('');
+        setBusy(true);
+        setOrbState('thinking');
+        const controller = new AbortController();
+        abortRef.current = controller;
+        const speakIfWanted = async (line: string) => {
+          const s = settingsRef.current;
+          if (s.replyStyle === 'always' || (viaVoice && s.replyStyle !== 'never')) {
+            await speak(line).catch(() => {});
+          }
+        };
+        try {
+          // The loop cannot see or tap anything without the
+          // accessibility service — check before starting it, and if
+          // it's off, open the settings page with the exact steps
+          // instead of failing mid-task.
+          const status = await getPhoneControlStatus().catch(() => null);
+          if (!status?.accessibility.enabled || !status.accessibility.running) {
+            let opened = true;
+            try {
+              await openPhoneAccessibilitySettings();
+            } catch {
+              opened = false;
+            }
+            const steps = [
+              status?.accessibility.enabled
+                ? "Lydia's accessibility service is switched on but not running yet, and I need it running to tap and search inside other apps."
+                : "I need Lydia's accessibility service turned on first — without it I can't see or tap inside other apps, so I can't do that multi-step task yet.",
+              '',
+              opened
+                ? 'I opened Android Accessibility settings for you. Then:'
+                : 'Open Android Settings → Accessibility, then:',
+              '1. Tap **Installed apps** (on some phones it says **Installed services**).',
+              '2. Tap **Lydia**.',
+              status?.accessibility.enabled
+                ? '3. Turn **Use Lydia** off, then back on (it may say **Use service**).'
+                : '3. Turn on **Use Lydia** (it may say **Use service**).',
+              '4. Tap **Allow** / **OK** on the confirmation.',
+              `5. Come back here and ask me again: “${text}”`,
+            ].join('\n');
+            appendExchange(steps, 'Phone control');
+            await speakIfWanted(
+              "I need Lydia's accessibility service turned on first. I opened Accessibility settings — the exact steps are in the chat.",
+            );
+            return;
+          }
+          if (!hasUsableChatProvider(settingsRef.current)) {
+            await refreshLocalState().catch(() => {});
+          }
+          if (!hasUsableChatProvider(settingsRef.current)) {
+            appendExchange(
+              'I can do that on your phone, but the phone loop needs a model to plan each step and no chat provider is set up yet. Choose one in Settings → Providers, then ask me again.',
+              'Phone control',
+            );
+            return;
+          }
+          const phoneResult = await runPhoneLoop(text, controller);
+          const reply =
+            stripToolMarkup(phoneResult.text) ||
+            (phoneResult.status === 'done'
+              ? 'Done.'
+              : `Phone control stopped (${phoneResult.status}) after ${phoneResult.steps} steps.`);
+          appendExchange(reply, 'Phone control');
+          await speakIfWanted(reply);
+        } catch (e: any) {
+          appendExchange(
+            controller.signal.aborted
+              ? 'Stopped.'
+              : stripToolMarkup(e?.message ?? '') || 'Phone control failed.',
+            'Phone control',
+          );
+        } finally {
+          abortRef.current = null;
+          setBusy(false);
+          setOrbState('idle');
+        }
+        return;
       }
       // Routines: exact trigger phrase runs its commands instantly.
       if (hasDeviceControl()) {
@@ -907,9 +1105,7 @@ export default function App() {
             loopHistory,
             (piece) => {
               streamed += piece;
-              const visible = stripPhoneMarkers(
-                stripBrowseMarkers(stripToolMarkers(extractMemories(streamed).clean)),
-              );
+              const visible = stripToolMarkup(streamed);
               if (queue) queue.push(visible);
               else patchAssistant({ content: visible });
             },
@@ -930,14 +1126,14 @@ export default function App() {
           const browseDone = browse.calls.find((a) => a.action === 'done');
           if (browseDone?.action === 'done') {
             clean = browseDone.text || clean;
-            await queue?.finish(clean);
+            await queue?.finish(stripToolMarkup(clean));
             break;
           }
           if (toolRes.calls.length === 0 && browse.calls.length === 0 && phone.calls.length === 0 && special.length === 0) {
-            await queue?.finish(clean);
+            await queue?.finish(stripToolMarkup(clean));
             break;
           }
-          await queue?.finish(clean);
+          await queue?.finish(stripToolMarkup(clean));
           const confirmCall = toolRes.calls.find((c) => c.needsConfirm);
           const runCalls = toolRes.calls.filter((c) => !c.needsConfirm);
           const results: string[] = [];
@@ -987,91 +1183,8 @@ export default function App() {
               );
             } else {
               phoneLoopRan = true;
-              // Area 5: visible accessibility agent loop. The chat model
-              // plans each step; native enforces pause/takeover/kill
-              // switch, hard-manual payment/password/code blocks, and
-              // the approved-draft gate before any Send tap.
               try {
-                const phoneResult = await runPhoneAgentLoop({
-                  goal: text,
-                  askModel: async (prompt) => {
-                    const r = await chatWithFallback(
-                      s,
-                      buildSystemPrompt(s, memoriesRef.current),
-                      [{ role: 'user', content: prompt }],
-                      () => {},
-                      (label) => setNotice(`First choice hit a limit — switched to ${label}.`),
-                      controller.signal,
-                      { preferCloud: true },
-                    );
-                    return r.text;
-                  },
-                  onLog: (entry) =>
-                    pushBrowserLog(
-                      makeLog(
-                        entry.kind === 'error'
-                          ? 'error'
-                          : entry.kind === 'done'
-                            ? 'done'
-                            : entry.kind === 'pause'
-                              ? 'takeover'
-                              : entry.kind === 'act'
-                                ? 'action'
-                                : 'info',
-                        entry.text,
-                      ),
-                    ),
-                  confirm: (prompt) =>
-                    new Promise<boolean>((resolve) => {
-                      phoneConfirmRef.current = resolve;
-                      setPendingPhoneConfirm(prompt);
-                      controller.signal.addEventListener(
-                        'abort',
-                        () => {
-                          if (phoneConfirmRef.current === resolve) {
-                            phoneConfirmRef.current = null;
-                            setPendingPhoneConfirm(null);
-                            resolve(false);
-                          }
-                        },
-                        { once: true },
-                      );
-                    }),
-                  // Voice draft approval only when this request came in
-                  // by voice: speak the exact readback, approve only on
-                  // an explicit spoken yes. Overlay / in-app approval
-                  // races in parallel either way. Returning false
-                  // discards, so never pass this without a real listen.
-                  ...(viaVoice && hasDeviceRecognition()
-                    ? {
-                        approveDraft: async (_draft: unknown, readback: string) => {
-                          await speak(readback);
-                          const rec = startDeviceRecognition();
-                          if (!rec) return false;
-                          const heard = await rec.result;
-                          return !!heard && /^(yes|yeah|yep|approve|send it|do it)[.!]?$/i.test(heard.trim());
-                        },
-                        approvalSource: 'voice' as const,
-                      }
-                    : {}),
-                  chooseCandidate: (candidates) =>
-                    new Promise<ContactCandidate | null>((resolve) => {
-                      phoneChoiceRef.current = resolve;
-                      setPendingPhoneChoice(candidates);
-                      controller.signal.addEventListener(
-                        'abort',
-                        () => {
-                          if (phoneChoiceRef.current === resolve) {
-                            phoneChoiceRef.current = null;
-                            setPendingPhoneChoice(null);
-                            resolve(null);
-                          }
-                        },
-                        { once: true },
-                      );
-                    }),
-                  signal: controller.signal,
-                });
+                const phoneResult = await runPhoneLoop(text, controller);
                 results.push(
                   `Phone control result (${phoneResult.status}, ${phoneResult.steps} steps): ${phoneResult.text}`,
                 );
@@ -1146,7 +1259,13 @@ export default function App() {
         }
         if (controller.signal.aborted) throw new Error('Stopped');
         patchAssistant({
-          content: clean || result.text,
+          // Never the raw reply: clean/result.text can be nothing but
+          // a tool marker, and markup must not reach the chat.
+          content:
+            stripToolMarkup(clean) ||
+            stripToolMarkup(result.text) ||
+            stripToolMarkup(allToolResults.join('\n\n')) ||
+            'Done.',
           lane: result.laneLabel,
           routed: routedLabel({
             smart,
@@ -1156,6 +1275,7 @@ export default function App() {
             answeredBy: result.answeredBy,
             usedFallback: result.usedFallback,
             laneLabel: result.laneLabel,
+            cloudFailures: result.cloudFailures,
           }),
           savedMemories: toSave.length ? toSave : undefined,
         });
@@ -1166,13 +1286,13 @@ export default function App() {
         setBusy(false);
         setOrbState('idle');
         if (controller.signal.aborted) {
-          patchAssistant({ content: streamed ? stripPhoneMarkers(stripBrowseMarkers(stripToolMarkers(extractMemories(streamed).clean))) : 'Stopped.' });
+          patchAssistant({ content: stripToolMarkup(streamed) || 'Stopped.' });
         } else {
           stopSpeaking();
           patchAssistant({
             content:
-              streamed ||
-              `${e?.message ?? 'Something went wrong.'}\n\nYou can check your key and models in Settings (the gear icon).`,
+              stripToolMarkup(streamed) ||
+              `${stripToolMarkup(e?.message ?? '') || 'Something went wrong.'}\n\nYou can check your key and models in Settings (the gear icon).`,
           });
         }
       }

@@ -97,8 +97,112 @@ const REASONING_PATTERNS: RegExp[] = [
   /\b(plan|strategy|roadmap)\b[^.!?\n]{0,40}\b(for|to)\b[^.!?\n]{0,60}\b(month|week|year|business|project|trip|move|build)\b/i,
 ];
 
+/** Verbs that mean "do something inside an app", not just open it. */
+const IN_APP_VERB =
+  '(?:navigate|tap|click|press|search|find|look\\s+for|look\\s+at|check|type|enter|scroll|swipe|select|choose|go\\s+to|head\\s+to|switch\\s+to)';
+
+/**
+ * A multi-step task inside another app: "open facebook navigate
+ * marketplace tab search cars", "open facebook and search cars in
+ * marketplace", "search cars in the facebook app", "control my phone
+ * and …". These must go straight to the accessibility phone loop —
+ * the instant parser can only open the app and then stop, and a chat
+ * model asked cold tends to emit that same single openApp and quit.
+ * Single actions stay out: "open facebook" (instant parser),
+ * "open spotify and play" (instant open-and-play; play is not an
+ * in-app verb here), explicit browser/web searches (browser lane),
+ * and how-to questions (chat).
+ */
+export function isCompoundPhoneTask(raw: string): boolean {
+  let t = raw.trim().replace(/\s+/g, ' ');
+  if (!t) return false;
+  // Polite / framing prefixes: the request underneath is what counts.
+  t = t
+    .replace(/^(?:hey\s+lydia|lydia|please)[, ]+/i, '')
+    .replace(/^(?:can|could|would|will)\s+you\s+(?:please\s+)?/i, '')
+    .replace(/^i(?:'d| would)?\s+(?:want|need|like)\s+you\s+to\s+/i, '')
+    .replace(/^on\s+my\s+phone[, ]+/i, '')
+    .replace(/^please\s+/i, '');
+  // Questions about doing it, and negations, are not requests to do it.
+  if (
+    /^(?:how|why|what|when|where|who|is|are|do|does|did|should|don'?t|do\s+not|never)\b/i.test(t) ||
+    /\bhow\s+(?:do|to|can)\b/i.test(t)
+  )
+    return false;
+  // Explicit browser / web work stays in the browser lane.
+  if (
+    /\b(?:in|using|with|on)\s+(?:your|the|my)\s+(?:built[- ]in\s+)?browser\b/i.test(t) ||
+    /\bbrowser\s+app\b/i.test(t) ||
+    /\bsearch\b[^.!?]*\b(?:online|on\s+the\s+(?:web|internet))\b/i.test(t)
+  )
+    return false;
+
+  // "Control my phone and <task>" / "use my phone to <task>": explicit
+  // phone control plus a substantive task after it. The lookahead
+  // keeps "use my phone number …" out; a bare "control my phone?"
+  // has no task and stays chat.
+  const control = t.match(
+    /\b(?:take\s+control\s+of|control|operate|drive|use)\s+(?:my|the)\s+phone(?=$|[\s,.:;!?]|\s+(?:and|then|to)\b)/i,
+  );
+  if (control && control.index !== undefined) {
+    const rest = `${t.slice(0, control.index)} ${t.slice(control.index + control[0].length)}`
+      .replace(/^\s*(?:and\s+then|and|then|to|,|:)\s*/i, '')
+      .trim();
+    if (
+      new RegExp(
+        `\\b(?:open|launch|start|check|call|text|message|send|post|play|pause|turn|set|show|read|${IN_APP_VERB})\\b`,
+        'i',
+      ).test(rest)
+    )
+      return true;
+  }
+
+  // "<in-app verb> … in/on/inside the <something> app":
+  // "search cars in the facebook app", "type hi in the messages app".
+  if (
+    new RegExp(
+      `\\b${IN_APP_VERB}\\b[^.!?]*\\b(?:in|on|inside)\\s+(?:the\\s+)?[\\w&.' -]{1,30}?\\bapp\\b`,
+      'i',
+    ).test(t) ||
+    new RegExp(
+      `^(?:in|on|inside)\\s+(?:the\\s+)?[\\w&.' -]{1,30}?\\bapp\\b[, ]+${IN_APP_VERB}\\b`,
+      'i',
+    ).test(t)
+  )
+    return true;
+
+  // "Open/launch/start/go to <app> [and|then|,] <in-app verb> …", and
+  // the juxtaposed form with no connector ("open facebook navigate
+  // marketplace tab search cars"). The lazy app segment stops at the
+  // first in-app verb, so multi-word app names still parse.
+  const open = t.match(
+    new RegExp(
+      `^(?:open|launch|start|go\\s+to|head\\s+to|switch\\s+to)\\s+(?:up\\s+)?(.+?)\\s*(?:,?\\s*(?:and\\s+then|then|and)\\s+|,\\s*|\\s+)${IN_APP_VERB}\\b`,
+      'i',
+    ),
+  );
+  if (!open) return false;
+  const app = open[1].trim().replace(/,$/, '');
+  const words = app.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 5) return false;
+  // Not an app: a chat/file/link to open, a physical thing, a domain
+  // (browser lane), or a question fragment.
+  if (/^(?:a|an)\b/i.test(app)) return false;
+  if (
+    /^(?:the\s+)?(?:browser|file|document|image|picture|link|website|webpage|page|chat|conversation|door|window|fridge|book|box|bag)\b/i.test(
+      app,
+    )
+  )
+    return false;
+  if (/\b[\w-]+\.(?:com|net|org|io|dev|app|co|tv|me|info)\b/i.test(app)) return false;
+  if (/\b(?:how|why|what|when|where|please)\b/i.test(app)) return false;
+  return true;
+}
+
 export function classifyIntent(text: string, viaVoice = false): RouteDecision {
   const t = text.trim();
+  if (isCompoundPhoneTask(t))
+    return { intent: 'screen', reason: 'multi-step task in an app' };
   if (IMAGE_PATTERNS.some((re) => re.test(t)))
     return { intent: 'image', reason: 'asks for a picture' };
   if (SCREEN_PATTERNS.some((re) => re.test(t)))

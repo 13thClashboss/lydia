@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { removeToolMarkup, scanToolMarkup, stripToolMarkup } from './deviceControl';
 import { REFUSAL_RECOVERY_PROMPT, looksLikeRefusal } from './router';
 
 /**
@@ -205,30 +206,22 @@ export function browseToolPrompt(): string {
 [[TOOL:browse action=scroll direction=down]] (or up)
 [[TOOL:browse action=back]] [[TOOL:browse action=forward]] [[TOOL:browse action=reload]] [[TOOL:browse action=snapshot]]
 [[TOOL:browse action=done text=your final answer based on the pages]]
-Rules: you CAN browse — never claim you cannot access the web or open pages. After each action you get a fresh snapshot (URL, title, page text, numbered clickable elements). Only click/type indexes from the LATEST snapshot. Put query/text/url last in the marker. Never type passwords or payment details — if a page needs login/payment, stop and tell the user to take over. Ask before buying, sending, deleting, or submitting anything irreversible. If you can answer from the snapshot, finish with action=done instead of clicking more.`;
+Rules: use the exact [[TOOL:browse …]] marker form only — never <tool_call> wrappers, JSON, or a name prefix. You CAN browse — never claim you cannot access the web or open pages. After each action you get a fresh snapshot (URL, title, page text, numbered clickable elements). Only click/type indexes from the LATEST snapshot. Put query/text/url last in the marker. Never type passwords or payment details — if a page needs login/payment, stop and tell the user to take over. Ask before buying, sending, deleting, or submitting anything irreversible. If you can answer from the snapshot, finish with action=done instead of clicking more.`;
 }
 export const BROWSE_TOOL_PROMPT = browseToolPrompt();
 
-const BROWSE_MARKER = /\[\[?TOOL:browse((?:\s+[a-zA-Z]+=[^\]]*?)?)\]?\]/gi;
-
-function parseBrowseArgs(raw: string): Record<string, string> {
-  const args: Record<string, string> = {};
-  // Value runs until the next " key=" or end; free-text values go last.
-  const re = /([a-zA-Z]+)=([\s\S]*?)(?=\s+[a-zA-Z]+=|$)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw.trim())) !== null)
-    args[m[1].toLowerCase()] = m[2].trim().replace(/^["']|["']$/g, '').trim();
-  return args;
-}
-
+// Marker parsing is shared with deviceControl.ts: canonical
+// [[TOOL:browse …]], single brackets, bare TOOL:browse, wrapper tokens
+// (<|tool_call:start|>, <tool_call>, call:tool_call, name prefixes), and
+// JSON tool calls all parse and strip the same way on every surface.
 function argsToAction(a: Record<string, string>): BrowseAction | null {
   const index = parseInt(a.index ?? '', 10);
-  switch ((a.action ?? '').toLowerCase()) {
+  switch ((a.action ?? '').replace(/[_-]/g, '').toLowerCase()) {
     case 'open':
       return { action: 'open', url: a.url || undefined, query: a.query || undefined };
     case 'navigate':
     case 'goto':
-    case 'open_url':
+    case 'openurl':
     case 'visit':
       if (!a.url && a.query) return { action: 'search', query: a.query };
       return a.url ? { action: 'navigate', url: normalizeBrowserInput(a.url) } : null;
@@ -247,7 +240,7 @@ function argsToAction(a: Record<string, string>): BrowseAction | null {
     case 'reload': return { action: 'reload' };
     case 'snapshot':
     case 'read':
-    case 'read_page': return { action: 'snapshot' };
+    case 'readpage': return { action: 'snapshot' };
     case 'close': return { action: 'close' };
     case 'wait': {
       const ms = parseInt(a.ms ?? '1000', 10);
@@ -260,23 +253,35 @@ function argsToAction(a: Record<string, string>): BrowseAction | null {
   }
 }
 
-/** Strip [[TOOL:browse …]] markers; return clean text + parsed actions. */
-export function extractBrowseCalls(text: string): { clean: string; calls: BrowseAction[] } {
+/**
+ * Strip browse markers; return clean text + parsed actions. Phone markers
+ * are preserved (canonicalised) in `clean` by default so the phone parser
+ * later in the chain still executes them; other tool markup is stripped.
+ * `preserveOthers: true` keeps every other tool for a later parser,
+ * `false` strips everything but the prose.
+ */
+export function extractBrowseCalls(
+  text: string,
+  opts: { preserveOthers?: boolean } = {},
+): { clean: string; calls: BrowseAction[] } {
   const calls: BrowseAction[] = [];
-  const clean = text
-    .replace(BROWSE_MARKER, (_m, rawArgs) => {
-      const parsed = argsToAction(parseBrowseArgs(String(rawArgs ?? '')));
-      if (parsed) calls.push(parsed);
-      return '';
-    })
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  for (const call of scanToolMarkup(text)) {
+    if (call.name !== 'browse') continue;
+    const parsed = argsToAction(call.args);
+    if (parsed) calls.push(parsed);
+  }
+  const clean = removeToolMarkup(text, (call) => {
+    if (call.name === 'browse' || call.name === '') return true;
+    if (opts.preserveOthers === true) return false;
+    if (opts.preserveOthers === false) return true;
+    return call.name !== 'phone';
+  }).replace(/\n{3,}/g, '\n\n').trim();
   return { clean, calls };
 }
 
-/** Hide complete or partial browse markers while streaming. */
+/** Hide complete or partial browse markers (every variant) while streaming. */
 export function stripBrowseMarkers(text: string): string {
-  return text.replace(BROWSE_MARKER, '').replace(/\[\[?TOOL:browse[^\]]*$/i, '').trim();
+  return stripToolMarkup(text);
 }
 
 export function describeBrowseAction(a: BrowseAction): string {
@@ -545,7 +550,7 @@ export async function runBrowserAgentLoop(opts: BrowserAgentOptions): Promise<Br
       ].join('\n');
 
       const reply = await opts.askModel(prompt);
-      const { clean, calls } = extractBrowseCalls(reply);
+      const { clean, calls } = extractBrowseCalls(reply, { preserveOthers: false });
       const action = calls[0];
       steps += 1;
 
