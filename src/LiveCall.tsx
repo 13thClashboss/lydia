@@ -1,4 +1,5 @@
 import { LiveVision } from './LiveVision';
+import { ControlEdgeGlow, isControlModeLaunch } from './ControlMode';
 import { useEffect, useRef, useState } from 'react';
 import Orb from './Orb';
 import { OrbState } from './types';
@@ -54,7 +55,8 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 /**
- * Live voice call with Gemini Live (gemini-live-1) over a raw WebSocket.
+ * Live voice call with Gemini Live (gemini-4-live: the free-tier Live
+ * model on BidiGenerateContent) over a raw WebSocket.
  * Streams mic audio up as 16 kHz PCM, plays reply audio (24 kHz PCM) back
  * through a scheduled queue so chunks join seamlessly, and supports
  * barge-in: talking over her flushes queued playback locally at once
@@ -71,6 +73,7 @@ export default function LiveCall({
   characterName,
   systemInstruction,
   onClose,
+  controlMode = false,
 }: {
   apiKey: string;
   onPhoneTask?: (text: string, signal: AbortSignal) => Promise<string>;
@@ -79,7 +82,10 @@ export default function LiveCall({
   systemInstruction: string;
   /** Called with the finished transcript turns when the call ends. */
   onClose: (turns: CallTurn[]) => void;
+  /** Control mode: compact transparent voice layer over the app on screen. */
+  controlMode?: boolean;
 }) {
+  const control = controlMode || isControlModeLaunch();
   const [status, setStatus] = useState<CallStatus>('connecting');
   const [muted, setMuted] = useState(false);
   const [error, setError] = useState('');
@@ -297,9 +303,13 @@ export default function LiveCall({
         ws.send(
           JSON.stringify({
             setup: {
-              model: 'models/gemini-live-1',
+              // gemini-live-1 is paid-tier only; gemini-4-live is the Live
+              // model that works with a free Gemini API key.
+              model: 'models/gemini-4-live',
               generationConfig: {
                 responseModalities: ['AUDIO'],
+                // UPPERCASE on BidiGenerateContent (lowercase closes with 1007).
+                thinkingConfig: { thinkingLevel: 'MINIMAL' },
                 speechConfig: {
                   voiceConfig: {
                     prebuiltVoiceConfig: { voiceName: voiceName || 'Kore' },
@@ -384,7 +394,7 @@ export default function LiveCall({
 
       ws.onerror = () => {
         fail(
-          'The live call connection hit a problem. This can happen if the free live-call quota for today is used up (about 20 sessions a day on the free tier), the Gemini key is wrong, or the connection dropped. Check your key in Settings → Providers, or try again later.',
+          'The live call connection hit a problem. Check your Gemini key in Settings → Providers, that the free live-call quota for today is not used up, and your connection — then try again. Local call (free, offline) always works in Settings → Models & voice.',
         );
       };
       ws.onclose = (event) => {
@@ -395,7 +405,7 @@ export default function LiveCall({
         }
         if (!readyRef.current || event.code !== 1000) {
           fail(
-            'The live call ended unexpectedly. On the free tier this is often the daily live-session limit (about 20 sessions a day) — or the Gemini key needs checking in Settings → Providers. Regular chat and voice messages still work.',
+            'The live call ended unexpectedly. On the free tier this is often the daily live-session limit — or the Gemini key needs checking in Settings → Providers. Regular chat, voice messages and the free local call still work.',
           );
         }
       };
@@ -504,6 +514,62 @@ export default function LiveCall({
           : status === 'speaking'
             ? `${characterName} is speaking — just talk to interrupt`
             : 'Listening — go ahead and talk';
+
+  if (control) {
+    const recent = turns.slice(-3);
+    return (
+      <div className="voice-screen voice-control fixed inset-0 z-50 flex flex-col justify-end items-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] bg-transparent">
+        <ControlEdgeGlow />
+        <div className="voice-control-sheet pointer-events-auto w-full max-w-md rounded-3xl px-4 pt-3 pb-1">
+          <p className="text-[11px] uppercase tracking-[.2em] text-neutral-300 text-center">
+            Control mode · {characterName} · Live
+          </p>
+          <div className="mt-1 flex items-center gap-3">
+            {readyRef.current && wsRef.current ? (
+              <LiveVision socket={wsRef.current}>
+                <Orb state={orbState} level={muted ? 0 : micLevel} size={92} />
+              </LiveVision>
+            ) : (
+              <Orb state={orbState} level={0} size={92} />
+            )}
+            <div ref={transcriptRef} className="flex-1 min-w-0 max-h-32 overflow-y-auto space-y-1" aria-label="Call transcript">
+              {recent.map((t, i) => (
+                <p
+                  key={i}
+                  className={
+                    'text-[13.5px] leading-snug ' +
+                    (t.role === 'user' ? 'text-neutral-400 text-right' : 'text-neutral-100')
+                  }
+                >
+                  {t.text}
+                </p>
+              ))}
+              {!partialUser && !partialAssistant && recent.length === 0 && status !== 'error' && (
+                <p className="text-neutral-400 text-[13.5px] leading-snug">
+                  Listening. Talk freely — “nevermind” cancels, “instead…” changes the plan.
+                </p>
+              )}
+              {partialAssistant && (
+                <p className="text-[13.5px] leading-snug text-neutral-100 opacity-80">{partialAssistant}</p>
+              )}
+              {partialUser && (
+                <p className="text-[13.5px] leading-snug text-neutral-400 text-right">{partialUser}</p>
+              )}
+            </div>
+          </div>
+          <p className="mt-1 text-[13px] text-neutral-300 text-center" aria-live="polite">
+            {statusText}
+          </p>
+          {error && (
+            <p className="mt-2 rounded-2xl bg-neutral-500/15 border border-neutral-400/30 text-neutral-100 text-xs px-3 py-2 leading-relaxed">
+              {error}
+            </p>
+          )}
+          <CallControls muted={muted} toggle={toggleMute} finish={finish} />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="voice-screen fixed inset-0 z-50 overflow-y-auto bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
