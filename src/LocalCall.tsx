@@ -10,7 +10,8 @@ import { synthesizeSpeech } from './api';
 import { classifyIntent, prefersCloud } from './router';
 import { executeDeviceCommand, hasDeviceControl, matchLearnedSkill, parseDeviceCommands, recordSkillUse, stripToolMarkers } from './deviceControl';
 import { nativeBrowseExecutor, stripBrowseMarkers } from './browserAgent';
-import { stripPhoneMarkers } from './phone';
+import { hasPhoneControl, stopPhoneTask, stripPhoneMarkers } from './phone';
+import { ControlEdgeGlow, isCancelPhrase, isControlModeLaunch } from './ControlMode';
 import {
   hasDeviceRecognition,
   isEchoOfSpeech,
@@ -64,12 +65,16 @@ export default function LocalCall({
   systemInstruction,
   onClose,
   remember,
+  controlMode = false,
 }: {
   settings: Settings;
   systemInstruction: string;
   remember: (facts: string[]) => void;
   onClose: (turns: CallTurn[]) => void;
+  /** Control mode: compact transparent voice layer over the app on screen. */
+  controlMode?: boolean;
 }) {
+  const control = controlMode || isControlModeLaunch();
   const [status, setStatus] = useState<CallStatus>('listening');
   const [muted, setMuted] = useState(false);
   const [error, setError] = useState('');
@@ -219,7 +224,9 @@ export default function LocalCall({
         if (!words.length) return;
         const stopWord =
           words.length <= 2 &&
-          ['stop', 'wait', 'pause', 'hold on', 'never mind'].includes(words.join(' '));
+          ['stop', 'wait', 'pause', 'hold on', 'never mind', 'nevermind', 'cancel', 'forget it'].includes(
+            words.join(' '),
+          );
         const speaking = statusRef.current === 'speaking';
         const substantive = speaking
           ? words.length >= 3 || partial.length >= 14
@@ -598,6 +605,16 @@ export default function LocalCall({
         }
         fastFailures = 0;
         setError('');
+        // Control mode / live call: a bare "nevermind" (or "cancel", "stop")
+        // cancels any phone task in flight and hands the mic straight back
+        // for the next instruction, with no wake word needed again.
+        if (isCancelPhrase(heard)) {
+          setPartialUser('');
+          stopAllSpeech();
+          if (hasPhoneControl()) void stopPhoneTask().catch(() => {});
+          await speakSentence('Okay.', generationRef.current);
+          continue;
+        }
         await runTurn(heard);
       }
     };
@@ -679,8 +696,69 @@ export default function LocalCall({
     );
   };
 
+  if (control) {
+    const recent = turns.slice(-3);
+    return (
+      <div className="voice-screen voice-control fixed inset-0 z-50 flex flex-col justify-end items-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] bg-transparent">
+        <ControlEdgeGlow />
+        <div className="voice-control-sheet pointer-events-auto w-full max-w-md rounded-3xl px-4 pt-3 pb-1">
+          <p className="text-[11px] uppercase tracking-[.2em] text-neutral-300 text-center">
+            Control mode · {characterName}
+          </p>
+          <div className="mt-1 flex items-center gap-3">
+            <button
+              className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-neutral-400/70"
+              onClick={interrupt}
+              aria-label={status === 'speaking' ? 'Interrupt and talk' : `${characterName} orb`}
+            >
+              <Orb state={orbState} level={0} size={92} />
+            </button>
+            <div ref={transcriptRef} className="flex-1 min-w-0 max-h-32 overflow-y-auto space-y-1" aria-label="Call transcript">
+              {recent.map((t, i) => (
+                <p
+                  key={i}
+                  className={
+                    'text-[13.5px] leading-snug ' +
+                    (t.role === 'user' ? 'text-neutral-400 text-right' : 'text-neutral-100')
+                  }
+                >
+                  {t.text}
+                </p>
+              ))}
+              {!partialUser && !partialAssistant && !speakingSentence && recent.length === 0 && (
+                <p className="text-neutral-400 text-[13.5px] leading-snug">
+                  Listening. Say it like you're talking to a person — “nevermind” cancels, “instead…” changes the plan.
+                </p>
+              )}
+              {partialAssistant && (
+                <p className="text-[13.5px] leading-snug text-neutral-100 opacity-80">{renderPartialAssistant()}</p>
+              )}
+              {partialUser && (
+                <p className="text-[13.5px] leading-snug text-neutral-400 text-right">{partialUser}</p>
+              )}
+            </div>
+          </div>
+          <p className="mt-1 text-[13px] text-neutral-300 text-center" aria-live="polite">
+            {statusText}
+          </p>
+          {error && (
+            <p className="mt-2 rounded-2xl bg-neutral-500/15 border border-neutral-400/30 text-neutral-100 text-xs px-3 py-2 leading-relaxed">
+              {error}
+            </p>
+          )}
+          <CallControls
+            muted={muted}
+            toggle={toggleMute}
+            finish={finish}
+            interrupt={status === 'speaking' || status === 'thinking' ? interrupt : undefined}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="voice-screen fixed inset-0 z-50 bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
+    <div className="voice-screen fixed inset-0 z-50 overflow-y-auto bg-night-950/97 backdrop-blur flex flex-col items-center px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))]">
       <p className="text-sm text-neutral-400">Voice call</p>
       <h2 className="text-2xl font-bold mt-1">{characterName}</h2>
       <button
